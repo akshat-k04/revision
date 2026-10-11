@@ -71,8 +71,9 @@ export function Fails({ children }: { children: ReactNode }) {
 }
 
 /**
- * One failure case, stated properly: what the problem actually asks, the rule
- * that looks right, and what kills it.
+ * One failure case. The summary line is what you revise from; the full
+ * statement, spec and counterexample sit behind the disclosure so the topic
+ * page stays scannable.
  */
 export function Fail({
   name,
@@ -84,17 +85,20 @@ export function Fail({
   children: ReactNode;
 }) {
   return (
-    <div className="rounded-lg border border-pitfall-border bg-pitfall-bg px-4 py-3">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <p className="m-0 font-semibold text-pitfall">{name}</p>
-        <p className="m-0 font-mono text-[11px] text-fg-faint">
-          tempting rule: <span className="text-fg-muted">{tempting}</span>
-        </p>
-      </div>
-      <div className="mt-1.5 text-[14px] text-fg [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+    <details className="group/fail rounded-lg border border-pitfall-border bg-pitfall-bg">
+      <summary className="flex cursor-pointer list-none flex-wrap items-baseline gap-x-3 gap-y-1 px-4 py-3 select-none marker:content-none">
+        <span aria-hidden className="text-pitfall transition-transform group-open/fail:rotate-90">
+          ▸
+        </span>
+        <span className="font-semibold text-pitfall">{name}</span>
+        <span className="font-mono text-[11px] text-fg-faint">
+          tempting: <span className="text-fg-muted">{tempting}</span>
+        </span>
+      </summary>
+      <div className="border-t border-pitfall-border px-4 py-3 text-[14px] [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
         {children}
       </div>
-    </div>
+    </details>
   );
 }
 
@@ -143,11 +147,17 @@ export function Spec({
  * Wrap a fenced ```text block; MDX drops `{...}` expressions that span a
  * blank line, so a fence is the only reliable way to keep the formatting.
  */
-export function Example({ children }: { children: ReactNode }) {
+export function Example({
+  children,
+  label = "Example",
+}: {
+  children: ReactNode;
+  label?: string;
+}) {
   return (
     <div className="my-4 overflow-hidden rounded-md border border-border-base bg-bg-sunken">
       <p className="m-0 border-b border-border-base px-3.5 py-1.5 font-mono text-[10px] tracking-[0.08em] text-fg-faint uppercase">
-        Example
+        {label}
       </p>
       <div className="[&_figure]:m-0 [&_figure]:overflow-visible [&_figure]:rounded-none [&_figure]:border-0 [&_pre]:py-2.5">
         {children}
