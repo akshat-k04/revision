@@ -34,64 +34,71 @@ Three words carry the rest of the table:
 ```cpp
 // ── SEGMENT TREE ── point update, range query. Change ONLY merge() and IDENT.
 //
-//    treeIndx = this node's slot in t         [ini, end] = range this node OWNS
-//    indx     = position in the original array   [l, r]  = range being ASKED about
+//    indx    = this node's slot in t          [ini, end] = range this node OWNS
+//    arrIndx = position in the original array   [l, r]   = range being ASKED about
+//
+//    0-indexed tree: root is 0, children of indx are 2*indx+1 and 2*indx+2
 //
 struct SegTree {
-    int n; vector<long long> t;
+    vector<long long> t;
+    int n;
 
     static long long merge(long long a, long long b) { return a + b; }
-    static constexpr long long IDENT = 0;          // merge(x, IDENT) == x, so a
-                                                   // non-contributing node returns it
+    static constexpr long long IDENT = 0;       // merge(x, IDENT) == x, so a
+                                                // non-contributing node returns it
 
-    SegTree(const vector<long long>& a) : n(a.size()), t(4 * n) { build(1, 0, n - 1, a); }
+    SegTree(vector<long long>& a) {
+        n = a.size();
+        t.resize(4 * n);
+        build(0, n - 1, a, 0);
+    }
 
-    void build(int treeIndx, int ini, int end, const vector<long long>& a) {
-        if (ini == end) {                          // leaf: owns exactly one element
-            t[treeIndx] = a[ini];
+    void build(int ini, int end, vector<long long>& a, int indx) {
+        if (ini == end) {                       // leaf: owns exactly one element
+            t[indx] = a[ini];
             return;
         }
-        int mid = (ini + end) / 2;                 // split the range in half
-        build(2 * treeIndx,     ini,     mid, a);  // left child owns  [ini, mid]
-        build(2 * treeIndx + 1, mid + 1, end, a);  // right child owns [mid+1, end]
-        t[treeIndx] = merge(t[2 * treeIndx], t[2 * treeIndx + 1]);
+        int mid = (ini + end) / 2;
+        build(ini,     mid, a, 2 * indx + 1);   // left child owns  [ini, mid]
+        build(mid + 1, end, a, 2 * indx + 2);   // right child owns [mid+1, end]
+        t[indx] = merge(t[2 * indx + 1], t[2 * indx + 2]);
         // ↑ PULL UP: a parent's answer is always its two children merged
     }
 
-    void update(int treeIndx, int ini, int end, int indx, long long value) {
-        if (ini == end) {                          // reached the leaf holding indx
-            t[treeIndx] = value;
+    void update(int arrIndx, long long value, int ini, int end, int indx) {
+        if (ini == end) {                       // reached the leaf holding arrIndx
+            t[indx] = value;
             return;
         }
         int mid = (ini + end) / 2;
-        if (indx <= mid) update(2 * treeIndx,     ini,     mid, indx, value);  // it's left
-        else             update(2 * treeIndx + 1, mid + 1, end, indx, value);  // it's right
-        t[treeIndx] = merge(t[2 * treeIndx], t[2 * treeIndx + 1]);
+        if (arrIndx <= mid) update(arrIndx, value, ini,     mid, 2 * indx + 1);
+        else                update(arrIndx, value, mid + 1, end, 2 * indx + 2);
+        t[indx] = merge(t[2 * indx + 1], t[2 * indx + 2]);
         // ↑ PULL UP: only nodes on the root→leaf path changed, so only they re-merge
     }
 
-    long long query(int treeIndx, int ini, int end, int l, int r) {
+    long long query(int l, int r, int ini, int end, int indx) {
 
-        // ── NO MATCH ── this node's range is completely outside [l, r].
+        // ── NO OVERLAP ── this node's range lies completely outside [l, r].
         //    It must contribute nothing, so hand back the identity.
-        if (r < ini || end < l) return IDENT;
+        if (l > end || r < ini) return IDENT;
 
-        // ── COMPLETE MATCH ── this node's range sits entirely inside [l, r].
-        //    t[treeIndx] is already the answer for this whole range,
-        //    so take it and STOP — never descend past a complete match.
-        if (l <= ini && end <= r) return t[treeIndx];
+        // ── TOTAL OVERLAP ── this node's range sits entirely inside [l, r].
+        //    t[indx] is already the answer for this whole range,
+        //    so take it and STOP — never descend past a total overlap.
+        if (l <= ini && r >= end) return t[indx];
 
-        // ── PARTIAL MATCH ── [l, r] covers only part of this node, so the
-        //    stored value is too much. Split, ask both children, merge
-        //    whatever they report. Each child re-enters the same 3 cases.
+        // ── PARTIAL OVERLAP ── [l, r] covers only part of this node, so the
+        //    stored value is too much. Split, ask both children, merge what
+        //    they report. Each child re-enters the same 3 cases.
         int mid = (ini + end) / 2;
-        return merge(query(2 * treeIndx,     ini,     mid, l, r),
-                     query(2 * treeIndx + 1, mid + 1, end, l, r));
+        return merge(query(l, r, ini,     mid, 2 * indx + 1),
+                     query(l, r, mid + 1, end, 2 * indx + 2));
     }
 
-    // wrappers so callers never type (1, 0, n-1)
-    void update(int indx, long long value) { update(1, 0, n - 1, indx, value); }
-    long long query(int l, int r)          { return query(1, 0, n - 1, l, r); }
+    // wrappers so callers never type (0, n-1, 0)
+    void update(int arrIndx, long long value) { update(arrIndx, value, 0, n - 1, 0); }
+    long long query(int l, int r)             { return query(l, r, 0, n - 1, 0); }
 };
 ```
 
@@ -130,70 +137,80 @@ node boundaries still pass, so it survives small tests and dies on the judge.
 <Template name="Lazy propagation" note="range update + range query">
 
 ```cpp
-// Same 3 query cases as above, plus ONE rule:
-//   a node may be left "owing" an update, recorded in lz[].
-//   Correct the node NOW, correct its children LATER.
+// Same 3 cases as above, plus ONE helper: propagate().
+//   A node may be left "owing" an update, recorded in lazy[].
+//   propagate() settles that debt: pay it into this node, hand it to the children.
+//   Call it FIRST in both update() and query() — then the node is always current.
 struct LazySeg {
-    int n; vector<long long> t, lz;           // lz[treeIndx] = add this subtree still owes
+    vector<long long> t, lazy;
+    int n;
 
-    LazySeg(const vector<long long>& a) : n(a.size()), t(4 * n), lz(4 * n, 0) {
-        build(1, 0, n - 1, a);
+    LazySeg(vector<long long>& a) {
+        n = a.size();
+        t.resize(4 * n);
+        lazy.resize(4 * n, 0);
+        build(0, n - 1, a, 0);
     }
 
-    void build(int treeIndx, int ini, int end, const vector<long long>& a) {
-        if (ini == end) { t[treeIndx] = a[ini]; return; }
-        int mid = (ini + end) / 2;
-        build(2 * treeIndx,     ini,     mid, a);
-        build(2 * treeIndx + 1, mid + 1, end, a);
-        t[treeIndx] = t[2 * treeIndx] + t[2 * treeIndx + 1];
-    }
-
-    void apply(int treeIndx, int ini, int end, long long add) {
-        t[treeIndx]  += add * (end - ini + 1);   // adding `add` to (end-ini+1) elements
-                                                 // raises their SUM by add × length.
-                                                 // For a min-tree this would just be += add.
-        lz[treeIndx] += add;                     // children don't know yet — remember it
-    }
-
-    void push(int treeIndx, int ini, int end) {  // hand the debt down one level
-        if (!lz[treeIndx]) return;               // nothing owed, nothing to do
-        int mid = (ini + end) / 2;
-        apply(2 * treeIndx,     ini,     mid, lz[treeIndx]);
-        apply(2 * treeIndx + 1, mid + 1, end, lz[treeIndx]);
-        lz[treeIndx] = 0;                        // debt settled with the children
-    }
-
-    void update(int treeIndx, int ini, int end, int l, int r, long long add) {
-        if (r < ini || end < l) return;                       // NO MATCH
-
-        if (l <= ini && end <= r) {                           // COMPLETE MATCH
-            apply(treeIndx, ini, end, add);                   // tag it and STOP —
-            return;                                           // this is what makes it O(log n)
+    void build(int ini, int end, vector<long long>& a, int indx) {
+        if (ini == end) {
+            t[indx] = a[ini];
+            return;
         }
-        push(treeIndx, ini, end);                             // PARTIAL: about to look at
-                                                              // children, so settle up first
         int mid = (ini + end) / 2;
-        update(2 * treeIndx,     ini,     mid, l, r, add);
-        update(2 * treeIndx + 1, mid + 1, end, l, r, add);
-        t[treeIndx] = t[2 * treeIndx] + t[2 * treeIndx + 1];  // pull up
+        build(ini,     mid, a, 2 * indx + 1);
+        build(mid + 1, end, a, 2 * indx + 2);
+        t[indx] = t[2 * indx + 1] + t[2 * indx + 2];
     }
 
-    long long query(int treeIndx, int ini, int end, int l, int r) {
-        if (r < ini || end < l)   return 0;                   // NO MATCH (0 = sum's identity)
-        if (l <= ini && end <= r) return t[treeIndx];         // COMPLETE MATCH
-        push(treeIndx, ini, end);                             // PARTIAL: push before descending
-        int mid = (ini + end) / 2;
-        return query(2 * treeIndx,     ini,     mid, l, r)
-             + query(2 * treeIndx + 1, mid + 1, end, l, r);
+    void propagate(int ini, int end, int indx) {
+        if (lazy[indx] == 0) return;                   // nothing owed
+
+        t[indx] += lazy[indx] * (end - ini + 1);       // adding `lazy` to (end-ini+1)
+                                                       // elements raises their SUM by
+                                                       // lazy × length. A min-tree would
+                                                       // just be += lazy, no factor.
+        if (ini != end) {                              // not a leaf — children owe it now
+            lazy[2 * indx + 1] += lazy[indx];
+            lazy[2 * indx + 2] += lazy[indx];
+        }
+        lazy[indx] = 0;                                // debt settled here
     }
 
-    void update(int l, int r, long long add) { update(1, 0, n - 1, l, r, add); }
-    long long query(int l, int r)            { return query(1, 0, n - 1, l, r); }
+    void update(int l, int r, long long value, int ini, int end, int indx) {
+        propagate(ini, end, indx);                     // always settle before deciding
+
+        if (l > end || r < ini) return;                // NO OVERLAP
+
+        if (l <= ini && r >= end) {                    // TOTAL OVERLAP
+            lazy[indx] += value;                       // tag it…
+            propagate(ini, end, indx);                 // …and cash it in immediately
+            return;                                    // STOP — this is what keeps it O(log n)
+        }
+        int mid = (ini + end) / 2;                     // PARTIAL OVERLAP
+        update(l, r, value, ini,     mid, 2 * indx + 1);
+        update(l, r, value, mid + 1, end, 2 * indx + 2);
+        t[indx] = t[2 * indx + 1] + t[2 * indx + 2];   // children are current, so pull up
+    }
+
+    long long query(int l, int r, int ini, int end, int indx) {
+        propagate(ini, end, indx);                     // same first line as update()
+
+        if (l > end || r < ini)   return 0;            // NO OVERLAP (0 = sum's identity)
+        if (l <= ini && r >= end) return t[indx];      // TOTAL OVERLAP
+
+        int mid = (ini + end) / 2;                     // PARTIAL OVERLAP
+        return query(l, r, ini,     mid, 2 * indx + 1)
+             + query(l, r, mid + 1, end, 2 * indx + 2);
+    }
+
+    void update(int l, int r, long long value) { update(l, r, value, 0, n - 1, 0); }
+    long long query(int l, int r)              { return query(l, r, 0, n - 1, 0); }
 };
 ```
 
-Push **before** descending, pull **after** returning. A tag you forget to push is the only way
-lazy propagation ever breaks.
+`propagate()` is the first line of both `update()` and `query()` — settle the debt before you
+look at anything. A tag you forget to propagate is the only way this ever breaks.
 
 </Template>
 
@@ -203,7 +220,8 @@ lazy propagation ever breaks.
 // Node indx covers a block of length (indx & -indx) ENDING at indx.
 //   indx = 8 (1000) covers 8 elements · 6 (110) covers 2 · 7 (111) covers 1
 struct BIT {
-    int n; vector<long long> t;                // 1-indexed; t[0] unused
+    int n; vector<long long> t;                // 1-indexed inside (0 & -0 == 0 would stall
+                                               // both loops); the API takes 0-indexed
 
     BIT(int n) : n(n), t(n + 1, 0) {}
 
