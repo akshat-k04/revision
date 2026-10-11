@@ -1,26 +1,289 @@
 @import "tailwindcss";
+@plugin "@tailwindcss/typography";
 
+/* Class-based dark mode, so the header toggle can override the OS setting. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ---------------------------------------------------------------
+   Palette. Light is the base definition; the two blocks below only
+   redefine tokens, never introduce new ones.
+   --------------------------------------------------------------- */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
+  --bg: #fbfbfd;
+  --bg-raised: #ffffff;
+  --bg-sunken: #f2f3f7;
+  --fg: #16181d;
+  --fg-muted: #5b6273;
+  --fg-faint: #8b92a4;
+  --border: #e3e5ec;
+  --border-strong: #cdd1dc;
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --accent: #4f46e5;
+  --accent-fg: #ffffff;
+  --accent-soft: #eef0fe;
+
+  --insight: #b45309;
+  --insight-bg: #fef6e7;
+  --insight-border: #f0c884;
+
+  --pitfall: #b42318;
+  --pitfall-bg: #fef1f0;
+  --pitfall-border: #f3b5b0;
+
+  --proof: #047857;
+  --proof-bg: #ecf8f3;
+  --proof-border: #9ad9bf;
+
+  --easy: #047857;
+  --medium: #b45309;
+  --hard: #b42318;
+
+  --shadow-card: 0 1px 2px rgb(16 18 29 / 0.04), 0 4px 16px rgb(16 18 29 / 0.04);
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+  :root:not(.light) {
+    --bg: #0d0f14;
+    --bg-raised: #14171e;
+    --bg-sunken: #0a0c10;
+    --fg: #e7e9ef;
+    --fg-muted: #9aa2b4;
+    --fg-faint: #6b7385;
+    --border: #232733;
+    --border-strong: #353b4b;
+
+    --accent: #8b87ff;
+    --accent-fg: #11131a;
+    --accent-soft: #1d1f3a;
+
+    --insight: #f0b454;
+    --insight-bg: #241c0e;
+    --insight-border: #5c4520;
+
+    --pitfall: #f78b82;
+    --pitfall-bg: #26120f;
+    --pitfall-border: #5e2a24;
+
+    --proof: #5ed6a4;
+    --proof-bg: #0c1f18;
+    --proof-border: #1f5240;
+
+    --easy: #5ed6a4;
+    --medium: #f0b454;
+    --hard: #f78b82;
+
+    --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 16px rgb(0 0 0 / 0.25);
   }
 }
 
+:root.dark {
+  --bg: #0d0f14;
+  --bg-raised: #14171e;
+  --bg-sunken: #0a0c10;
+  --fg: #e7e9ef;
+  --fg-muted: #9aa2b4;
+  --fg-faint: #6b7385;
+  --border: #232733;
+  --border-strong: #353b4b;
+
+  --accent: #8b87ff;
+  --accent-fg: #11131a;
+  --accent-soft: #1d1f3a;
+
+  --insight: #f0b454;
+  --insight-bg: #241c0e;
+  --insight-border: #5c4520;
+
+  --pitfall: #f78b82;
+  --pitfall-bg: #26120f;
+  --pitfall-border: #5e2a24;
+
+  --proof: #5ed6a4;
+  --proof-bg: #0c1f18;
+  --proof-border: #1f5240;
+
+  --easy: #5ed6a4;
+  --medium: #f0b454;
+  --hard: #f78b82;
+
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 16px rgb(0 0 0 / 0.25);
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-bg-raised: var(--bg-raised);
+  --color-bg-sunken: var(--bg-sunken);
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-faint: var(--fg-faint);
+  --color-border-base: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-insight: var(--insight);
+  --color-insight-bg: var(--insight-bg);
+  --color-insight-border: var(--insight-border);
+  --color-pitfall: var(--pitfall);
+  --color-pitfall-bg: var(--pitfall-bg);
+  --color-pitfall-border: var(--pitfall-border);
+  --color-proof: var(--proof);
+  --color-proof-bg: var(--proof-bg);
+  --color-proof-border: var(--proof-border);
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+html {
+  scroll-behavior: smooth;
+  /* Headings land below the sticky header when jumped to from the TOC. */
+  scroll-padding-top: 5.5rem;
+}
+
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+
+/* ---------------------------------------------------------------
+   Shiki dual-theme code blocks (emitted by rehype-pretty-code).
+   --------------------------------------------------------------- */
+code[data-theme],
+code[data-theme] span {
+  color: var(--shiki-light);
+  background-color: var(--shiki-light-bg);
+}
+
+:root.dark code[data-theme],
+:root.dark code[data-theme] span {
+  color: var(--shiki-dark);
+  background-color: var(--shiki-dark-bg);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) code[data-theme],
+  :root:not(.light) code[data-theme] span {
+    color: var(--shiki-dark);
+    background-color: var(--shiki-dark-bg);
+  }
+}
+
+figure[data-rehype-pretty-code-figure] pre {
+  padding: 1rem 0;
+  overflow-x: auto;
+  background: var(--bg-sunken);
+  font-size: 0.8125rem;
+  line-height: 1.75;
+}
+
+figure[data-rehype-pretty-code-figure] code {
+  display: grid;
+  background: transparent !important;
+  counter-reset: line;
+}
+
+figure[data-rehype-pretty-code-figure] code > [data-line] {
+  padding: 0 1.25rem;
+  border-left: 2px solid transparent;
+}
+
+/* Lines flagged with {1,4-6} in the fence meta — used to point at the
+   line that actually carries the algorithm's invariant. */
+figure[data-rehype-pretty-code-figure] code > [data-highlighted-line] {
+  background: var(--accent-soft);
+  border-left-color: var(--accent);
+}
+
+figure[data-rehype-pretty-code-figure] code[data-line-numbers] > [data-line]::before {
+  counter-increment: line;
+  content: counter(line);
+  display: inline-block;
+  width: 1.5rem;
+  margin-right: 1.25rem;
+  text-align: right;
+  color: var(--fg-faint);
+}
+
+/* ---------------------------------------------------------------
+   Prose: the reading column for MDX bodies.
+   --------------------------------------------------------------- */
+.prose-handbook {
+  --tw-prose-body: var(--fg);
+  --tw-prose-headings: var(--fg);
+  --tw-prose-bold: var(--fg);
+  --tw-prose-links: var(--accent);
+  --tw-prose-counters: var(--fg-faint);
+  --tw-prose-bullets: var(--border-strong);
+  --tw-prose-hr: var(--border);
+  --tw-prose-quotes: var(--fg-muted);
+  --tw-prose-quote-borders: var(--border-strong);
+  --tw-prose-captions: var(--fg-muted);
+  --tw-prose-th-borders: var(--border-strong);
+  --tw-prose-td-borders: var(--border);
+}
+
+.prose-handbook :where(h2) {
+  margin-top: 3rem;
+  margin-bottom: 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--border);
+  font-size: 1.25rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.prose-handbook :where(h3) {
+  margin-top: 2rem;
+  font-size: 1.0625rem;
+  font-weight: 650;
+}
+
+/* Inline code only — fenced blocks are styled by the figure rules above. */
+.prose-handbook :where(code):not(pre code) {
+  padding: 0.15em 0.4em;
+  border: 1px solid var(--border);
+  border-radius: 0.3rem;
+  background: var(--bg-sunken);
+  font-size: 0.875em;
+  font-weight: 500;
+}
+
+.prose-handbook :where(code):not(pre code)::before,
+.prose-handbook :where(code):not(pre code)::after {
+  content: none;
+}
+
+.prose-handbook :where(pre) {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.prose-handbook :where(table) {
+  font-size: 0.875rem;
+}
+
+.prose-handbook :where(thead th) {
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+
+/* Anchor links injected by rehype-autolink-headings. */
+.heading-anchor {
+  margin-left: 0.4rem;
+  color: var(--fg-faint);
+  opacity: 0;
+  text-decoration: none;
+  transition: opacity 0.12s;
+}
+
+:where(h2, h3):hover > .heading-anchor {
+  opacity: 1;
 }

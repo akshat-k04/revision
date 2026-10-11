@@ -1,0 +1,218 @@
+---
+title: Fractional Knapsack
+order: 3
+difficulty: easy
+oneLiner: "When items are divisible, density is the only thing that matters — fill with the densest first and cut the last one to fit."
+time: "O(n log n)"
+timeNote: "sorting by value density dominates"
+space: "O(1)"
+spaceNote: "excluding the sort"
+tags: [sorting, exchange-argument, ratios]
+prerequisites: [sorting, comparators]
+---
+
+## The problem
+
+You have a knapsack of capacity `W` and `n` items, item `i` having value `v[i]` and weight `w[i]`.
+You may take **any fraction** of an item, receiving that fraction of its value. Maximise the total
+value you carry.
+
+```
+W = 50
+items:  (value 60, weight 10)   (value 100, weight 20)   (value 120, weight 30)
+Answer: 240   →  all of item 1, all of item 2, two-thirds of item 3
+```
+
+The word "fraction" is doing enormous work. Delete it and this becomes 0/1 knapsack, greedy
+collapses, and you need DP. Everything below hangs on that one word.
+
+## The observation
+
+<Insight>
+Capacity is the scarce resource, and it is **continuous**. So the right unit of comparison is not
+value per item but value **per kilogram** — the density `v[i] / w[i]`. Because you can take
+arbitrary fractions, every kilogram of capacity can be filled independently of every other, so
+filling each kilogram with the most valuable kilogram still available is optimal by construction.
+</Insight>
+
+## How you'd get there
+
+<Reasoning>
+<Step title="Notice that the usual sort keys are wrong">
+Sorting by value descending fails: an item worth 100 that weighs 50 loses to two items worth 60
+each weighing 10. Sorting by weight ascending fails just as easily — light and worthless is still
+worthless. Neither key mentions both numbers, and the problem obviously depends on both.
+</Step>
+
+<Step title="Find the unit the problem is actually denominated in">
+You are not buying items, you are spending capacity. Capacity is measured in kilograms. So price
+every item in the currency of the resource: how much value does one kilogram of this item buy you?
+That is `v[i] / w[i]`.
+</Step>
+
+<Step title="Use divisibility to decouple the kilograms">
+Imagine the knapsack as `W` separate one-kilogram slots. Because items are divisible, a slot can be
+filled with a kilogram of *any* item, independently of what the other slots hold. There is no
+interaction between slots at all. When choices do not interact, filling each one with the best
+available option is trivially optimal — there is nothing to trade off.
+</Step>
+
+<Step title="Order the slots and the items the same way">
+Sort items by density descending. Pour them in. Every kilogram of capacity gets filled with the
+densest material still available, which is precisely the per-slot optimum from step 3.
+</Step>
+
+<Step title="Handle the boundary">
+Exactly one item can get cut: the one you are pouring when the capacity runs out. Take
+`remaining / w[i]` of it. Everything before it was taken whole, everything after is untouched.
+</Step>
+
+<Step title="Check what breaks if you remove divisibility">
+Now the slots *do* interact — taking any of an item means taking all of it, so a dense-but-heavy
+item can lock out two lighter items that together beat it. Step 3 collapses, and with it the whole
+argument. That is 0/1 knapsack, and it needs DP.
+</Step>
+</Reasoning>
+
+## The algorithm
+
+1. Compute `v[i] / w[i]` for each item.
+2. Sort items by that ratio, descending.
+3. Walk the sorted list with `remaining = W`. If `w[i] <= remaining`, take the whole item: add
+   `v[i]`, subtract `w[i]`. Otherwise take the fraction `remaining / w[i]`, add
+   `v[i] * remaining / w[i]`, and stop.
+4. The accumulated value is the answer.
+
+## Why it's correct
+
+<Proof title="Exchange argument">
+Let the items be sorted so that `v1/w1 >= v2/w2 >= ...`. Let `G` be the greedy packing and `O` an
+optimal one, each described by the fraction `x[i]` in `[0,1]` of item `i` that it takes.
+
+Suppose `O != G`. Let `i` be the smallest index where they differ. Greedy takes as much of item `i`
+as it possibly can, so `x_O[i] < x_G[i]`, meaning `O` leaves some of item `i` behind. Since greedy
+and `O` agree on all items before `i` and both fill the knapsack to capacity (any optimal solution
+must — otherwise add more of anything), `O` must compensate with some later item `j > i`, taking
+`x_O[j] > 0`.
+
+**The swap.** Move a small weight `d > 0` of item `j` out of `O` and put `d` of item `i` in. The
+total weight is unchanged, so the solution stays feasible. The value changes by
+
+```
+d * (v_i / w_i)  -  d * (v_j / w_j)  =  d * (v_i/w_i - v_j/w_j)  >=  0
+```
+
+because `i` comes before `j` in density order. So `O` did not get worse, and it now agrees with
+greedy further along. Repeat finitely many times and `O` becomes `G` without ever losing value —
+so `G` is optimal.
+
+Note exactly where divisibility is used: the swap moves an *arbitrarily small* weight `d`. Under
+0/1 constraints you can only move whole items, the weights no longer cancel, and the argument dies.
+</Proof>
+
+## Complexity
+
+<Complexity time="O(n log n)" space="O(1)">
+<Cost what="Computing n density ratios" cost="O(n)" />
+<Cost what="Sorting by density" cost="O(n log n)" />
+<Cost what="Single pass filling the knapsack" cost="O(n)" />
+<Cost what="State across the pass (remaining, total)" cost="O(1)" />
+
+Sorting dominates. Worth contrasting with its non-divisible sibling: 0/1 knapsack is
+`O(n * W)` time and `O(W)` space by DP — pseudo-polynomial, so it degrades badly as `W` grows,
+while this stays `O(n log n)` regardless of `W`. One word in the statement is the difference
+between a sort and a DP table.
+</Complexity>
+
+## Code
+
+```cpp showLineNumbers {11-13,19-28}
+#include <bits/stdc++.h>
+using namespace std;
+
+struct Item {
+    double value;
+    double weight;
+};
+
+double fractionalKnapsack(vector<Item> items, double W) {
+    // Compare densities without dividing: v1/w1 > v2/w2  <=>  v1*w2 > v2*w1.
+    // Avoids precision loss and division by zero on weightless items.
+    sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        return a.value * b.weight > b.value * a.weight;
+    });
+
+    double total = 0.0;
+    double remaining = W;
+
+    for (const Item& it : items) {
+        if (remaining <= 0) break;
+
+        if (it.weight <= remaining) {
+            total += it.value;            // whole item fits
+            remaining -= it.weight;
+        } else {
+            total += it.value * (remaining / it.weight);   // cut to fit
+            remaining = 0;
+        }
+    }
+    return total;
+}
+```
+
+The cross-multiplied comparator on lines 11–13 is worth keeping as a habit: it is exact for integer
+inputs and immune to a zero weight, where `v/w` would produce infinity or NaN and corrupt the sort.
+
+## Dry run
+
+<Trace input="W = 50, items (60,10), (100,20), (120,30)">
+
+Densities: `60/10 = 6.0`, `100/20 = 5.0`, `120/30 = 4.0` — already in descending order.
+
+| Item | value | weight | density | `remaining` before | Action | Value added | `remaining` after |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 60 | 10 | 6.0 | 50 | take whole | 60 | 40 |
+| 2 | 100 | 20 | 5.0 | 40 | take whole | 100 | 20 |
+| 3 | 120 | 30 | 4.0 | 20 | take 20/30 | 80 | 0 |
+
+Total = `60 + 100 + 80 = 240`.
+
+Compare with 0/1 on the same input: you could not cut item 3, so the best whole-item packing is
+items 1 and 2 for `160`, or items 1 and 3 for `180`. Greedy's `240` is unreachable — which is the
+counterexample proving this approach does not transfer.
+
+</Trace>
+
+## Pitfalls
+
+<Pitfall>
+- **Applying it to 0/1 knapsack.** The single most common error. If the statement says "take it or
+  leave it", this algorithm overestimates. Check for the word "fraction" or "divisible" before you
+  write a line.
+- **Integer division.** `v[i] / w[i]` on `int` truncates, so items with densities 7.9 and 7.1 both
+  compare as 7 and sort arbitrarily. Use the cross-multiplied comparator, or cast to `double`.
+- **Overflow in the comparator.** `a.value * b.weight` on large `long long` inputs can overflow. Use
+  `long double`, or `__int128` when the inputs are integral.
+- **Accumulating in `float`.** Over thousands of items the rounding drifts visibly. Use `double` at
+  minimum.
+- **Forgetting to break.** Once `remaining` hits zero the loop should stop; otherwise a later item
+  with weight 0 could still be "taken".
+</Pitfall>
+
+## Variants
+
+- **Maximise units on a truck** (LeetCode 1710). Fractional knapsack with boxes, where density is
+  units-per-box. Same sort, same scan.
+- **Minimise cost to buy `W` units.** Flip the comparator to ascending cost density. Identical
+  structure.
+- **Bounded quantities per item.** Cap each item at its available amount — the greedy is unchanged,
+  you just clamp the fraction.
+- **0/1 knapsack.** Not a variant so much as a different algorithm: `dp[w] = max(dp[w], dp[w - w_i] + v_i)`
+  iterating weights downward. Fractional still earns its keep there as an upper bound for
+  branch-and-bound pruning.
+
+## Practice
+
+- [LeetCode 1710 — Maximum Units on a Truck](https://leetcode.com/problems/maximum-units-on-a-truck/)
+- [GFG — Fractional Knapsack](https://www.geeksforgeeks.org/fractional-knapsack-problem/)
+- [LeetCode 502 — IPO](https://leetcode.com/problems/ipo/) (greedy with a heap, same "pick the best available" shape)

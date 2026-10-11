@@ -1,0 +1,233 @@
+---
+title: Job Sequencing with Deadlines
+order: 4
+difficulty: medium
+oneLiner: "Take the most profitable jobs first and schedule each as late as its deadline allows, so early slots stay free for tighter jobs."
+time: "O(n log n)"
+timeNote: "with a min-heap, or with DSU slot-finding"
+space: "O(n)"
+spaceNote: "the heap, or the DSU parent array"
+tags: [sorting, heap, dsu, exchange-argument, scheduling]
+prerequisites: [sorting, priority queues, disjoint set union]
+---
+
+## The problem
+
+You have `n` jobs. Job `i` takes exactly **one unit of time**, earns profit `p[i]`, and must be
+finished by deadline `d[i]`. A single machine runs one job per unit of time, starting at time 1.
+Maximise total profit.
+
+A job scheduled in slot `t` counts only if `t <= d[i]`. Jobs you cannot fit are simply dropped.
+
+```
+job:       a    b    c    d    e
+deadline:  2    1    2    1    3
+profit:   100   19   27   25   15
+Answer: 142  →  slot 1: d(25), slot 2: a(100), slot 3: e(15)
+```
+
+Unlike [activity selection](/greedy/activity-selection/), jobs here carry different values — so
+counting is not enough and the sort key has to change.
+
+## The observation
+
+<Insight>
+Two separate greedy decisions, and they point in opposite directions along the timeline.
+
+**Which jobs:** every job occupies the same amount of machine time, so profit alone ranks them.
+Take the most profitable first.
+
+**Which slot:** schedule each accepted job in the **latest** free slot at or before its deadline.
+Any earlier slot would do equally well for *this* job, but early slots are the scarce ones — only
+they can serve jobs with tight deadlines. Burning a slot you did not need is the only way this
+greedy can hurt itself.
+</Insight>
+
+## How you'd get there
+
+<Reasoning>
+<Step title="Split the problem in two">
+There are two interleaved questions — which jobs to accept, and where to put them. Trying to answer
+both at once is why this problem feels harder than activity selection. Answer them separately: fix
+an acceptance rule, then ask what the best placement rule is given it.
+</Step>
+
+<Step title="Settle the acceptance order">
+All jobs take exactly one time unit. So accepting a job costs the same no matter which job it is —
+one slot — and the only thing that varies is profit. Sort by profit descending. (If durations
+varied, this would be false and the problem would become much harder.)
+</Step>
+
+<Step title="Reject 'earliest free slot'">
+Try scheduling each accepted job as early as possible. Take jobs `a(d=2, p=100)` and
+`b(d=1, p=19)`. Greedy takes `a` first and puts it in slot 1. Now `b` has deadline 1, slot 1 is
+gone, and `b` is dropped — total 100. Scheduling `a` at slot 2 instead would have kept both, for
+119. So earliest-free is wrong.
+</Step>
+
+<Step title="Derive 'latest free slot'">
+That counterexample says it all: a job with a loose deadline should get out of the way of jobs with
+tight ones. Since every slot is interchangeable from the job's own point of view, placing it as
+late as its deadline permits is free for the job and maximally generous to everyone else.
+</Step>
+
+<Step title="Make slot-finding fast">
+Scanning backwards from `d[i]` for a free slot is `O(maxDeadline)` per job, so `O(n * maxD)`
+overall — fine for small deadlines, bad otherwise. Two ways out:
+
+- **DSU.** Let `find(t)` return the latest free slot at or before `t`. After filling slot `s`, union
+  it to `s-1`, so future queries skip the whole filled run at once. Near-constant per query.
+- **Min-heap.** Flip the whole thing around — see below.
+</Step>
+
+<Step title="The heap reformulation">
+Instead of placing jobs late, sort by **deadline ascending** and keep a min-heap of the profits you
+have accepted. Push each job's profit. If the heap size ever exceeds the current deadline, you have
+accepted more jobs than can fit — pop the *smallest* profit. The heap always holds the best feasible
+set seen so far. Same answer, `O(n log n)`, no DSU, and it extends to jobs with varying durations.
+</Step>
+</Reasoning>
+
+## The algorithm
+
+**DSU version:**
+
+1. Sort jobs by profit, descending.
+2. Initialise DSU over slots `0 .. maxDeadline`, each its own parent.
+3. For each job: `s = find(d[i])`. If `s > 0`, place the job at slot `s`, add `p[i]`, and
+   `union(s, s-1)` so slot `s` now resolves to the next free slot below it.
+4. Sum of placed profits is the answer.
+
+**Heap version:**
+
+1. Sort jobs by deadline, ascending.
+2. For each job: push `p[i]` onto a min-heap.
+3. If `heap.size() > d[i]`, pop the minimum — that job is the cheapest one to sacrifice.
+4. The heap's contents are the chosen jobs; their sum is the answer.
+
+## Why it's correct
+
+<Proof title="Exchange argument, on both decisions">
+**The acceptance rule.** Let `G` be greedy's job set and `O` an optimal one, and suppose they
+differ. Take the highest-profit job `g` in `G \ O`. Greedy accepted `g`, so at that moment a slot
+was free at or before `d[g]`.
+
+If `O` has a free slot at or before `d[g]`, insert `g` there — `O` strictly improves, contradicting
+optimality. Otherwise every slot up to `d[g]` is occupied in `O`; all of those jobs were considered
+by greedy before `g` or have lower profit than `g` (greedy goes in descending profit order). Pick
+any such job `o` with `p[o] <= p[g]` and swap `g` in for `o`. Feasibility holds because `g` lands in
+a slot at or before `d[g]`, and the profit does not drop. `O` now agrees with `G` on one more job.
+Induct.
+
+**The placement rule.** Suppose an optimal schedule puts job `j` at slot `s`, while slot `s' > s`
+is free with `s' <= d[j]`. Moving `j` from `s` to `s'` keeps it feasible and changes no profit, so
+the schedule is still optimal — and now slot `s` is free for something tighter. So there is always
+an optimal schedule in which every job sits at the latest slot it can, which is exactly what greedy
+produces. Placing late is therefore never a mistake.
+</Proof>
+
+## Complexity
+
+<Complexity time="O(n log n)" space="O(n)">
+<Cost what="Sorting the jobs" cost="O(n log n)" />
+<Cost what="Heap version — n pushes and at most n pops" cost="O(n log n)" />
+<Cost what="DSU version — 2n find/union with path compression" cost="O(n α(n)) ≈ O(n)" />
+<Cost what="Heap storage / DSU parent array" cost="O(n) / O(maxDeadline)" />
+
+Both versions are dominated by the sort. The naive backward-scan version is `O(n * maxDeadline)`,
+which is only acceptable when deadlines are bounded by a small constant — a common trap in
+tutorials that quote it as "`O(n^2)`" and quietly assume `maxDeadline <= n`.
+
+Space differs in a way that matters: the DSU array is sized by `maxDeadline`, so a single job with
+deadline `10^9` makes it unusable. The heap is sized by `n` regardless, which is why it is the
+better default.
+</Complexity>
+
+## Code
+
+```cpp showLineNumbers {13-15,19-24}
+#include <bits/stdc++.h>
+using namespace std;
+
+struct Job {
+    int deadline;
+    int profit;
+};
+
+// Heap formulation: O(n log n) time, O(n) space, no dependence on maxDeadline.
+long long maxProfit(vector<Job> jobs) {
+    sort(jobs.begin(), jobs.end(),
+         [](const Job& a, const Job& b) { return a.deadline < b.deadline; });
+
+    // Min-heap of accepted profits. Invariant: after processing a job with
+    // deadline d, the heap holds the most profitable feasible set among all
+    // jobs seen so far, and its size never exceeds d.
+    priority_queue<int, vector<int>, greater<int>> accepted;
+    long long total = 0;
+
+    for (const Job& j : jobs) {
+        accepted.push(j.profit);
+        total += j.profit;
+
+        if ((int)accepted.size() > j.deadline) {
+            total -= accepted.top();   // drop the cheapest job we hold
+            accepted.pop();
+        }
+    }
+    return total;
+}
+```
+
+The `if` on line 23 is the whole algorithm: by the time you are looking at a job with deadline `d`,
+you have seen every job that could possibly occupy slots `1..d`, so holding more than `d` of them is
+infeasible and the cheapest one is always the right sacrifice.
+
+## Dry run
+
+<Trace input="a(d=2,p=100) b(d=1,p=19) c(d=2,p=27) d(d=1,p=25) e(d=3,p=15) — sorted by deadline: b, d, a, c, e">
+
+| Job | deadline | profit | Heap after push | size > deadline? | Popped | Heap after | Total |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| b | 1 | 19 | `[19]` | 1 > 1 → no | — | `[19]` | 19 |
+| d | 1 | 25 | `[19, 25]` | 2 > 1 → yes | 19 | `[25]` | 25 |
+| a | 2 | 100 | `[25, 100]` | 2 > 2 → no | — | `[25, 100]` | 125 |
+| c | 2 | 27 | `[25, 27, 100]` | 3 > 2 → yes | 25 | `[27, 100]` | 127 |
+| e | 3 | 15 | `[15, 27, 100]` | 3 > 3 → no | — | `[15, 27, 100]` | 142 |
+
+Final heap `{15, 27, 100}` → profit **142**.
+
+Note the heap discarded `b(19)` and later `d(25)` — jobs it had already accepted. That ability to
+*un-accept* is what lets a deadline-ascending sweep match the profit-descending greedy.
+
+</Trace>
+
+## Pitfalls
+
+<Pitfall>
+- **Scanning backwards for a free slot and calling it `O(n^2)`.** It is `O(n * maxDeadline)`. Those
+  coincide only when deadlines are capped at `n` — which many statements guarantee and many do not.
+- **Sizing the DSU by `n` instead of `maxDeadline`.** Out-of-bounds the moment a deadline exceeds
+  the job count.
+- **Deadlines indexed from 0.** Slots start at time 1 here. An off-by-one silently drops the
+  highest-profit job in the `d = 1` case.
+- **Overflowing `int` on the total.** `n` up to `10^5` with profits up to `10^4` exceeds a 32-bit
+  int. Accumulate in `long long`.
+- **Assuming unit duration.** If jobs take different times, neither greedy is valid — that is a
+  scheduling problem needing DP or flow.
+</Pitfall>
+
+## Variants
+
+- **Course Schedule III** (LeetCode 630). Jobs with durations and deadlines, maximise count — the
+  same min-heap trick, popping the longest course instead of the cheapest.
+- **Return the schedule, not the profit.** Use the DSU version; the slot index falls out of `find`.
+- **Minimise total lateness.** Different objective, different greedy — sort by deadline and run
+  earliest-deadline-first.
+- **Machines in parallel (`k` machines).** The heap-size bound becomes `k * d[i]`. Same code, one
+  constant changed.
+
+## Practice
+
+- [LeetCode 630 — Course Schedule III](https://leetcode.com/problems/course-schedule-iii/)
+- [GFG — Job Sequencing Problem](https://www.geeksforgeeks.org/job-sequencing-problem/)
+- [LeetCode 1834 — Single-Threaded CPU](https://leetcode.com/problems/single-threaded-cpu/)
