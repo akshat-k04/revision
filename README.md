@@ -110,6 +110,7 @@ f = [4, 5, 6]
 | `<Crux>` | Hidden. The idea in 2–4 lines, ending with complexity. Takes `label`. |
 | `<Logic>` | Hidden. Numbered construction reasoning — use instead of `<Crux>` where the point is *how you build the code*, not a one-line trick. |
 | `<Code>` | Hidden. One fenced ```cpp block. |
+| `<Template name="..." note="..." open>` | Collapsible block on a topic page. The `name` becomes its anchor id, and it is picked up automatically by the sidebar and ⌘K — so anything substantial belongs in one. |
 | `<Rules>` / `<Rule>` | Auto-numbered rule cards on a topic page. |
 | `<Fails>` / `<Fail>` | Where the technique breaks. Each `<Fail>` states the problem, names the tempting rule, and gives a concrete counterexample. |
 | `<Note>` | One-line aside. |

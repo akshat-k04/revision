@@ -54,9 +54,35 @@ export interface TopicMeta {
   order: number;
 }
 
+/** A named template block on a topic page, exposed so the nav can link to it. */
+export interface TemplateRef {
+  slug: string;
+  name: string;
+}
+
+/** Must match the id the <Template> component derives from its name. */
+export function templateSlug(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, "")
+    .trim()
+    .replace(/\s+/g, "-");
+}
+
+function extractTemplates(body: string): TemplateRef[] {
+  const out: TemplateRef[] = [];
+  const re = /<Template\s+name="([^"]+)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(body)) !== null) {
+    out.push({ name: m[1], slug: templateSlug(m[1]) });
+  }
+  return out;
+}
+
 export interface Topic extends TopicMeta {
   /** Rules + template. Kept short by design. */
   body: string;
+  templates: TemplateRef[];
   questions: Question[];
 }
 
@@ -104,6 +130,7 @@ export function getTopics(): Topic[] {
         part: (data.part as PartId) ?? "patterns",
         order: Number(data.order ?? 999),
         body: content,
+        templates: extractTemplates(content),
         questions: loadQuestions(slug),
       };
     })
@@ -125,7 +152,7 @@ export function getTopic(slug: string): Topic | undefined {
 
 /** Flat index for the Cmd+K palette — topics and questions in one list. */
 export interface SearchEntry {
-  kind: "topic" | "question";
+  kind: "topic" | "template" | "question";
   title: string;
   topicTitle: string;
   href: string;
@@ -140,6 +167,14 @@ export function getSearchIndex(): SearchEntry[] {
       topicTitle: topic.title,
       href: `/${topic.slug}/`,
     });
+    for (const tpl of topic.templates) {
+      out.push({
+        kind: "template",
+        title: tpl.name,
+        topicTitle: topic.title,
+        href: `/${topic.slug}/#${tpl.slug}`,
+      });
+    }
     for (const q of topic.questions) {
       out.push({
         kind: "question",

@@ -31,6 +31,8 @@ Three words carry the rest of the table:
 
 ## Templates
 
+<Template name="Segment tree" note="the master template — everything else is a variation" open>
+
 ```cpp
 // ── SEGMENT TREE ── point update, range query. Change ONLY merge() and IDENT.
 //
@@ -101,6 +103,8 @@ struct SegTree {
     long long query(int l, int r)             { return query(l, r, 0, n - 1, 0); }
 };
 ```
+
+</Template>
 
 <Template name="Swapping merge / IDENT" note="sum · min · max · gcd · or · and">
 

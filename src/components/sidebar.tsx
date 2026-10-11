@@ -7,6 +7,7 @@ import { useState } from "react";
 export interface NavTopic {
   slug: string;
   title: string;
+  templates: { slug: string; title: string }[];
   questions: { slug: string; title: string }[];
 }
 
@@ -14,6 +15,38 @@ export interface NavPart {
   id: string;
   title: string;
   topics: NavTopic[];
+}
+
+function AnchorGroup({
+  label,
+  items,
+  onNavigate,
+}: {
+  label: string;
+  items: { slug: string; title: string }[];
+  onNavigate?: () => void;
+}) {
+  if (items.length === 0) return null;
+  return (
+    <div>
+      <p className="mb-0.5 pl-3 font-mono text-[10px] tracking-[0.08em] text-fg-faint uppercase">
+        {label}
+      </p>
+      <ul className="space-y-px border-l border-border-base">
+        {items.map((item) => (
+          <li key={item.slug}>
+            <a
+              href={`#${item.slug}`}
+              onClick={onNavigate}
+              className="-ml-px block border-l border-transparent py-1 pl-3 text-[13px] text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
+            >
+              {item.title}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 function TopicLinks({ topics, onNavigate }: { topics: NavTopic[]; onNavigate?: () => void }) {
@@ -37,21 +70,12 @@ function TopicLinks({ topics, onNavigate }: { topics: NavTopic[]; onNavigate?: (
               {topic.title}
             </Link>
 
-            {/* Questions are anchors on the topic page, not separate routes. */}
-            {active && topic.questions.length > 0 && (
-              <ul className="mt-1 mb-2 ml-2 space-y-px border-l border-border-base">
-                {topic.questions.map((q) => (
-                  <li key={q.slug}>
-                    <a
-                      href={`#${q.slug}`}
-                      onClick={onNavigate}
-                      className="-ml-px block border-l border-transparent py-1 pl-3 text-[13px] text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
-                    >
-                      {q.title}
-                    </a>
-                  </li>
-                ))}
-              </ul>
+            {/* Templates and problems are both anchors on the topic page. */}
+            {active && (
+              <div className="mt-1 mb-2 ml-2 space-y-2">
+                <AnchorGroup label="Templates" items={topic.templates} onNavigate={onNavigate} />
+                <AnchorGroup label="Problems" items={topic.questions} onNavigate={onNavigate} />
+              </div>
             )}
           </div>
         );

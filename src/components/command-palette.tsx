@@ -146,11 +146,11 @@ export function CommandPalette({ entries }: { entries: SearchEntry[] }) {
                         entry.kind === "topic" ? "text-accent" : "text-fg-faint"
                       }`}
                     >
-                      {entry.kind === "topic" ? "topic" : "q"}
+                      {entry.kind === "topic" ? "topic" : entry.kind === "template" ? "tpl" : "q"}
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-sm font-medium">{entry.title}</span>
-                      {entry.kind === "question" && (
+                      {entry.kind !== "topic" && (
                         <span className="block truncate text-xs text-fg-faint">
                           {entry.topicTitle}
                         </span>

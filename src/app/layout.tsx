@@ -5,6 +5,7 @@ import { getTopicsByPart, getSearchIndex } from "@/lib/content";
 import { Sidebar, MobileNav } from "@/components/sidebar";
 import { CommandPalette } from "@/components/command-palette";
 import { ThemeToggle, THEME_INIT_SCRIPT } from "@/components/theme-toggle";
+import { OpenOnHash } from "@/components/open-on-hash";
 import "./globals.css";
 
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "swap" });
@@ -26,6 +27,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     topics: part.topics.map((t) => ({
       slug: t.slug,
       title: t.title,
+      templates: t.templates.map((x) => ({ slug: x.slug, title: x.name })),
       questions: t.questions.map((q) => ({ slug: q.slug, title: q.title })),
     })),
   }));
@@ -36,6 +38,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className={`${inter.variable} ${jetbrains.variable} antialiased`}>
+        <OpenOnHash />
         <header className="sticky top-0 z-50 border-b border-border-base bg-bg/85 backdrop-blur">
           <div className="mx-auto flex h-14 max-w-[80rem] items-center gap-3 px-6">
             <Link href="/" className="flex items-center gap-2.5 font-semibold tracking-tight">

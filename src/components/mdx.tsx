@@ -72,6 +72,15 @@ export function UseWhen({ children }: { children: ReactNode }) {
   );
 }
 
+/** Must match templateSlug() in lib/content.ts — the nav links to this id. */
+function slugifyName(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, "")
+    .trim()
+    .replace(/\s+/g, "-");
+}
+
 /** A named, collapsible code template on a topic page. */
 export function Template({
   name,
@@ -86,8 +95,9 @@ export function Template({
 }) {
   return (
     <details
+      id={slugifyName(name)}
       open={open}
-      className="group/tpl my-2.5 overflow-hidden rounded-lg border border-border-base bg-bg-raised"
+      className="group/tpl my-2.5 scroll-mt-20 overflow-hidden rounded-lg border border-border-base bg-bg-raised"
     >
       <summary className="flex cursor-pointer list-none flex-wrap items-baseline gap-x-3 gap-y-1 px-4 py-2.5 select-none marker:content-none hover:bg-bg-sunken/50">
         <span aria-hidden className="text-accent transition-transform group-open/tpl:rotate-90">
