@@ -2,274 +2,60 @@
 title: Huffman Coding
 order: 5
 difficulty: medium
-oneLiner: "Repeatedly merge the two rarest symbols, so the rarest end up deepest and the commonest get the shortest codes."
+statement: "Symbol frequencies. Build a prefix-free binary code minimising sum of freq × code length."
+example: "a5 b9 c12 d13 e16 f45  →  224 bits  (f=0, c=100, d=101, e=111, a=1100, b=1101)"
 time: "O(n log n)"
-timeNote: "n − 1 merges, each two pops and a push on a heap"
 space: "O(n)"
-spaceNote: "the heap and the 2n − 1 tree nodes"
-tags: [heap, trees, exchange-argument, encoding]
-prerequisites: [priority queues, binary trees]
 ---
 
-## The problem
+<Crux>
 
-You are given `n` symbols with frequencies `f[1..n]`. Assign each symbol a binary code such that no
-code is a prefix of another — a **prefix-free code**, so the stream decodes unambiguously without
-separators. Minimise the total encoded length:
+Min-heap. Pop the **two smallest**, push their sum as an internal node, repeat `n-1` times.
 
-```
-cost  =  sum over symbols of  f[i] * length(code[i])
-```
+Code length = leaf depth, so the rarest symbols belong deepest — and they can always be made
+siblings there. Siblings move together, so collapse them into one symbol of weight `f(x)+f(y)` and
+recurse.
 
-```
-symbol:  a    b    c    d    e    f
-freq:    5    9   12   13   16   45
-Answer: 224 bits   →  f=0 (1 bit), c=100, d=101, a=1100, b=1101, e=111
-```
+Beware: `priority_queue` defaults to a **max**-heap — you need `greater`. Single-symbol alphabet
+gets the empty code; special-case it to `"0"`.
 
-Every prefix-free code corresponds exactly to a binary tree with symbols at the **leaves** —
-left edge = 0, right edge = 1, and `length(code[i])` is simply the depth of leaf `i`. So the
-problem is: build the binary tree that minimises the frequency-weighted sum of leaf depths.
+`O(n log n)` · `O(n)` nodes. Linear if frequencies arrive sorted (two-queue trick).
 
-## The observation
+</Crux>
 
-<Insight>
-Depth is the cost, and the deepest position in any tree is the one that hurts least if it is
-occupied by a rare symbol. So the two **least frequent** symbols should sit at the greatest depth —
-and since the deepest internal node has two children, they can be made **siblings** there.
+<Code>
 
-Once they are siblings, they always move together. So replace the pair by a single fictional symbol
-with frequency `f[i] + f[j]`, and you have the identical problem with one fewer symbol. That is the
-greedy choice and the optimal substructure in one move.
-</Insight>
-
-## How you'd get there
-
-<Reasoning>
-<Step title="Translate codes into trees">
-Prefix-freeness is awkward to reason about as strings. But "no codeword is a prefix of another"
-means exactly "no codeword's node is an ancestor of another's" — that is, all symbols are leaves.
-Now the constraint is structural and the cost is just weighted depth. Every decision you make is
-about tree shape.
-</Step>
-
-<Step title="Try to build top-down, and fail">
-The instinct is to split symbols into two balanced-frequency halves, recurse, and assign 0 and 1.
-That is the Shannon–Fano code. It is decent but not optimal — balancing frequencies at the top does
-not guarantee the right depths at the bottom, and there are inputs where it loses. The reason is
-that you are committing to the shape of the tree before knowing what the deep levels need.
-</Step>
-
-<Step title="Reverse the direction">
-If top-down commits too early, go bottom-up. Which decision can you make with certainty *now*,
-knowing nothing about the rest of the tree? Not what sits at the root — but you can say something
-about the leaves: whatever the optimal tree looks like, its deepest level is the most expensive
-real estate, and the symbols you least want there are the rarest.
-</Step>
-
-<Step title="Make the two rarest siblings">
-In a full binary tree, the deepest node has a sibling at the same depth. If the two rarest symbols
-are not already there, you can swap them in without increasing the cost — swapping a rarer symbol
-to a deeper slot and a commoner one upward can only help. So *some* optimal tree has the two rarest
-symbols as siblings at maximum depth.
-</Step>
-
-<Step title="Collapse and recurse">
-Siblings share a parent, so from the rest of the tree's point of view they behave as one unit with
-frequency `f[i] + f[j]`. Replace them with that merged symbol. The problem is now identical with
-`n-1` symbols, and the optimal tree for the smaller problem extends to an optimal tree for the
-original.
-</Step>
-
-<Step title="Read off the data structure">
-"Repeatedly take the two smallest, insert their sum" is the definition of a min-heap workload.
-`n-1` merges, each two pops and one push: `O(n log n)`.
-</Step>
-</Reasoning>
-
-## The algorithm
-
-1. Create a leaf node per symbol and push all `n` into a min-heap keyed by frequency.
-2. Repeat `n - 1` times:
-   - Pop the two smallest nodes, `x` and `y`.
-   - Create an internal node with frequency `f(x) + f(y)`, children `x` (edge 0) and `y` (edge 1).
-   - Push it back.
-3. The single remaining node is the root. A symbol's code is the sequence of edge labels from root
-   to its leaf.
-
-The tree has `n` leaves and `n - 1` internal nodes — every internal node is created by exactly one
-merge.
-
-## Why it's correct
-
-<Proof title="Exchange argument, in two lemmas">
-**Lemma 1 (the greedy choice is safe).** Let `x` and `y` be the two lowest-frequency symbols. There
-is an optimal tree in which they are siblings at maximum depth.
-
-Take any optimal tree `T`. Let `a` and `b` be two siblings at maximum depth (a full binary tree
-always has such a pair — take the deepest leaf; its sibling is a leaf at the same depth, since an
-internal node there would be deeper). Swap `x` with `a`. The change in cost is
-
-```
-(f(a) - f(x)) * (depth(a) - depth(x))
-```
-
-Both factors are non-negative: `f(x) <= f(a)` because `x` is one of the two smallest, and
-`depth(a) >= depth(x)` because `a` is at maximum depth. So the cost does not increase. Swap `y`
-with `b` the same way. The result is still optimal and has `x, y` as deepest siblings.
-
-**Lemma 2 (optimal substructure).** Let `T'` be an optimal tree for the alphabet with `x, y`
-replaced by a merged symbol `z` of frequency `f(x) + f(y)`. Expanding `z` into an internal node with
-children `x` and `y` yields an optimal tree `T` for the original alphabet.
-
-The costs differ by a fixed amount. In `T`, symbols `x` and `y` sit one level below where `z` sits
-in `T'`, so
-
-```
-cost(T) = cost(T') + f(x) + f(y)
-```
-
-That additive term does not depend on the tree's shape. So minimising `cost(T')` minimises
-`cost(T)`. If some better `T` existed, collapsing its `x, y` pair would give a `T'` better than
-optimal — a contradiction.
-
-The two lemmas together are exactly the greedy choice property and optimal substructure, so the
-induction closes and Huffman's tree is optimal.
-</Proof>
-
-## Complexity
-
-<Complexity time="O(n log n)" space="O(n)">
-<Cost what="Heapifying n leaf nodes" cost="O(n)" />
-<Cost what="n − 1 merges, each 2 pops + 1 push" cost="O(n log n)" />
-<Cost what="Walking the tree to emit codes" cost="O(n + total code length)" />
-<Cost what="Tree nodes (n leaves + n − 1 internal)" cost="O(n)" />
-<Cost what="Heap storage" cost="O(n)" />
-
-Merging dominates at `O(n log n)`.
-
-There is a linear-time variant worth knowing: if the frequencies arrive **already sorted**, keep two
-FIFO queues — one of the original leaves, one of the merged nodes. Merged nodes are generated in
-non-decreasing frequency order, so the smallest available item is always at the head of one of the
-two queues. Each merge is `O(1)`, giving `O(n)` total with no heap at all.
-</Complexity>
-
-## Code
-
-```cpp showLineNumbers {19,24-31}
-#include <bits/stdc++.h>
-using namespace std;
-
+```cpp
 struct Node {
-    long long freq;
-    char symbol;        // meaningful only at leaves
-    Node *left, *right;
-
-    Node(long long f, char s) : freq(f), symbol(s), left(nullptr), right(nullptr) {}
-    Node(Node* l, Node* r) : freq(l->freq + r->freq), symbol(0), left(l), right(r) {}
+    long long freq; char sym; Node *l, *r;
+    Node(long long f, char s) : freq(f), sym(s), l(nullptr), r(nullptr) {}
+    Node(Node* a, Node* b) : freq(a->freq + b->freq), sym(0), l(a), r(b) {}
 };
-
 struct ByFreq {
     bool operator()(const Node* a, const Node* b) const {
-        // '>' makes priority_queue a MIN-heap.
-        if (a->freq != b->freq) return a->freq > b->freq;
-        // Tie-break so the tree is deterministic across runs.
-        return a->symbol > b->symbol;
+        if (a->freq != b->freq) return a->freq > b->freq;  // '>' ⇒ MIN-heap
+        return a->sym > b->sym;                            // deterministic ties
     }
 };
 
-Node* buildHuffmanTree(const vector<pair<char, long long>>& symbols) {
-    priority_queue<Node*, vector<Node*>, ByFreq> heap;
-    for (const auto& [sym, freq] : symbols) heap.push(new Node(freq, sym));
+Node* build(const vector<pair<char,long long>>& syms) {
+    priority_queue<Node*, vector<Node*>, ByFreq> h;
+    for (auto& [s, f] : syms) h.push(new Node(f, s));
 
-    // n - 1 merges collapse n leaves into a single root.
-    while (heap.size() > 1) {
-        Node* x = heap.top(); heap.pop();   // smallest
-        Node* y = heap.top(); heap.pop();   // second smallest
-        heap.push(new Node(x, y));          // x on the 0 edge, y on the 1 edge
+    while (h.size() > 1) {                                 // n-1 merges
+        Node* x = h.top(); h.pop();
+        Node* y = h.top(); h.pop();
+        h.push(new Node(x, y));                            // x on 0, y on 1
     }
-    return heap.top();
+    return h.top();
 }
 
-void emitCodes(Node* node, string path, map<char, string>& out) {
-    if (!node) return;
-    if (!node->left && !node->right) {
-        // Single-symbol alphabet: the root is a leaf and would get the empty
-        // code, which encodes nothing. Give it one bit.
-        out[node->symbol] = path.empty() ? "0" : path;
-        return;
-    }
-    emitCodes(node->left,  path + "0", out);
-    emitCodes(node->right, path + "1", out);
+void codes(Node* n, string path, map<char,string>& out) {
+    if (!n) return;
+    if (!n->l && !n->r) { out[n->sym] = path.empty() ? "0" : path; return; }
+    codes(n->l, path + "0", out);
+    codes(n->r, path + "1", out);
 }
 ```
 
-## Dry run
-
-<Trace input="a=5  b=9  c=12  d=13  e=16  f=45">
-
-| Merge | Two smallest popped | New node pushed | Heap after |
-| --- | --- | --- | --- |
-| 1 | a(5), b(9) | **14** = a+b | 12, 13, **14**, 16, 45 |
-| 2 | c(12), d(13) | **25** = c+d | 14, 16, **25**, 45 |
-| 3 | 14, e(16) | **30** = 14+16 | 25, **30**, 45 |
-| 4 | 25, 30 | **55** | 45, **55** |
-| 5 | f(45), 55 | **100** = root | **100** |
-
-Resulting codes and cost:
-
-| Symbol | freq | code | bits | freq × bits |
-| --- | --- | --- | --- | --- |
-| f | 45 | `0` | 1 | 45 |
-| c | 12 | `100` | 3 | 36 |
-| d | 13 | `101` | 3 | 39 |
-| a | 5 | `1100` | 4 | 20 |
-| b | 9 | `1101` | 4 | 36 |
-| e | 16 | `111` | 3 | 48 |
-| | | | | **224 bits** |
-
-A fixed-length code over 6 symbols needs 3 bits each, costing `100 * 3 = 300` bits. Huffman saves
-25%, entirely by giving the frequent `f` a 1-bit code and pushing the rare `a` and `b` to depth 4.
-
-</Trace>
-
-## Pitfalls
-
-<Pitfall>
-- **Using `less` and getting a max-heap.** `priority_queue` defaults to a *max*-heap. You need
-  `greater` (or an inverted comparator) or you will merge the two most frequent symbols and produce
-  a worse-than-fixed-length code.
-- **The single-symbol alphabet.** With one distinct symbol the root *is* the leaf, the recursion
-  assigns the empty string, and the encoded output is zero bits long — undecodable. Special-case it
-  to `"0"`, as the code above does.
-- **Non-deterministic ties.** Equal frequencies can be popped in any order, so two runs can produce
-  different (equally optimal) trees. Harmless for compression ratio, fatal if you compare output
-  against a fixed expected string in a test. Add an explicit tie-break.
-- **Overflowing `int` on internal node frequencies.** The root's frequency is the sum of all input
-  frequencies. Use `long long`.
-- **Forgetting to ship the tree.** The decoder cannot reconstruct the code from the bitstream alone.
-  The serialised tree or frequency table must travel with the data — which is why Huffman only pays
-  off above a certain input size.
-- **Leaking the nodes.** The example uses raw `new` for clarity; use `unique_ptr` or an arena in
-  real code.
-</Pitfall>
-
-## Variants
-
-- **Canonical Huffman.** Keep only the code *lengths*, then regenerate codes in a fixed order. The
-  decoder needs just the length table, which is far smaller than a serialised tree. This is what
-  DEFLATE, JPEG and PNG actually ship.
-- **Adaptive Huffman (FGK, Vitter).** Updates the tree as symbols stream in, so no prior frequency
-  pass and no table to transmit.
-- **Length-limited Huffman (package-merge).** Caps the maximum code length — required by real
-  formats where a code must fit in a fixed-width lookup. No longer a simple greedy.
-- **`k`-ary Huffman.** Merge `k` nodes at a time instead of 2. Pad with zero-frequency dummies so
-  that `(n - 1) mod (k - 1) == 0`.
-- **Minimum cost to connect ropes / sticks.** Huffman with the tree thrown away — the answer is just
-  the sum of merge costs. Same heap loop, far more common as an interview question.
-
-## Practice
-
-- [LeetCode 1167 — Minimum Cost to Connect Sticks](https://leetcode.com/problems/minimum-cost-to-connect-sticks/) (Huffman in disguise)
-- [GFG — Huffman Coding](https://www.geeksforgeeks.org/huffman-coding-greedy-algo-3/)
-- [LeetCode 2208 — Minimum Operations to Halve Array Sum](https://leetcode.com/problems/minimum-operations-to-halve-array-sum/) (same heap-driven greedy shape)
+</Code>

@@ -3,150 +3,84 @@ import Link from "next/link";
 import type { MDXComponents } from "mdx/types";
 
 /* ------------------------------------------------------------------ *
- * Callouts
+ * Reveals — nothing on a question card is visible until asked for.
+ * Plain <details>, so this works with zero client JS.
  * ------------------------------------------------------------------ */
 
-function Callout({
+function Reveal({
   label,
   tone,
   children,
 }: {
   label: string;
-  tone: "insight" | "pitfall" | "proof";
+  tone: "crux" | "code";
   children: ReactNode;
 }) {
-  const styles = {
-    insight: "bg-insight-bg border-insight-border text-insight",
-    pitfall: "bg-pitfall-bg border-pitfall-border text-pitfall",
-    proof: "bg-proof-bg border-proof-border text-proof",
-  }[tone];
+  const accent = tone === "crux" ? "var(--insight)" : "var(--accent)";
 
   return (
-    <aside className={`my-6 rounded-lg border px-5 py-4 ${styles}`}>
-      <p className="m-0 mb-2 font-mono text-[11px] font-semibold tracking-[0.08em] uppercase">
+    <details className="group/reveal">
+      <summary
+        className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] font-semibold tracking-wide uppercase transition-colors select-none marker:content-none hover:bg-bg-sunken"
+        style={{ color: accent, borderColor: accent }}
+      >
+        <span aria-hidden className="transition-transform group-open/reveal:rotate-90">
+          ▸
+        </span>
         {label}
-      </p>
-      <div className="text-fg [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">{children}</div>
-    </aside>
-  );
-}
-
-/** The single observation the whole algorithm hinges on. */
-export function Insight({ children, label = "The observation" }: { children: ReactNode; label?: string }) {
-  return (
-    <Callout label={label} tone="insight">
-      {children}
-    </Callout>
-  );
-}
-
-/** Edge cases, overflow traps, off-by-ones — the things that fail in an interview. */
-export function Pitfall({ children, label = "Watch out" }: { children: ReactNode; label?: string }) {
-  return (
-    <Callout label={label} tone="pitfall">
-      {children}
-    </Callout>
-  );
-}
-
-/** Collapsible correctness argument — open it when you want the rigour. */
-export function Proof({ children, title = "Why this is correct" }: { children: ReactNode; title?: string }) {
-  return (
-    <details className="group my-6 rounded-lg border border-proof-border bg-proof-bg px-5 py-4">
-      <summary className="cursor-pointer font-mono text-[11px] font-semibold tracking-[0.08em] text-proof uppercase marker:content-none">
-        <span className="inline-block transition-transform group-open:rotate-90">▸</span> {title}
       </summary>
-      <div className="mt-3 text-fg [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">{children}</div>
+      <div className="mt-3 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">{children}</div>
     </details>
   );
 }
 
-/* ------------------------------------------------------------------ *
- * The reasoning chain — the differentiating section of every page.
- * Each <Step> is one move from "obvious brute force" to "the algorithm".
- * ------------------------------------------------------------------ */
-
-export function Reasoning({ children }: { children: ReactNode }) {
-  return <ol className="my-6 list-none space-y-0 p-0 [counter-reset:step]">{children}</ol>;
+/** The one-or-two-line idea. Never more — if it needs a paragraph, it isn't a crux. */
+export function Crux({ children }: { children: ReactNode }) {
+  return <Reveal label="Crux" tone="crux">{children}</Reveal>;
 }
 
-export function Step({ title, children }: { title: string; children: ReactNode }) {
+/** The implementation. Hidden so you write it yourself first. */
+export function Code({ children }: { children: ReactNode }) {
+  return <Reveal label="Code" tone="code">{children}</Reveal>;
+}
+
+/* ------------------------------------------------------------------ *
+ * Topic page furniture
+ * ------------------------------------------------------------------ */
+
+/** The 2–3 things worth re-reading before a round of practice. */
+export function Rules({ children }: { children: ReactNode }) {
+  return <ol className="my-5 list-none space-y-2.5 p-0 [counter-reset:rule]">{children}</ol>;
+}
+
+export function Rule({ children }: { children: ReactNode }) {
   return (
-    <li className="relative list-none py-4 pl-11 [counter-increment:step] last:pb-0">
-      {/* numbered node */}
+    <li className="relative list-none rounded-lg border border-border-base bg-bg-raised py-3 pr-4 pl-11 text-[15px] [counter-increment:rule]">
       <span
         aria-hidden
-        className="absolute top-4 left-0 flex size-7 items-center justify-center rounded-full border border-border-strong bg-bg-raised font-mono text-xs font-semibold text-fg-muted before:content-[counter(step)]"
+        className="absolute top-3 left-3.5 font-mono text-sm font-bold text-accent before:content-[counter(rule)]"
       />
-      {/* rail connecting the nodes */}
-      <span
-        aria-hidden
-        className="absolute top-12 bottom-0 left-[13px] w-px bg-border-base [li:last-child>&]:hidden"
-      />
-      <p className="m-0 mb-1.5 font-semibold">{title}</p>
-      <div className="text-fg-muted [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">{children}</div>
+      <span className="[&>*:first-child]:mt-0 [&>*:last-child]:mb-0">{children}</span>
     </li>
   );
 }
 
-/* ------------------------------------------------------------------ *
- * Complexity, stated as a derivation rather than a verdict.
- * ------------------------------------------------------------------ */
-
-export function Complexity({
-  time,
-  space,
-  children,
-}: {
-  time: string;
-  space: string;
-  children: ReactNode;
-}) {
+/** Compact "greedy dies here" style table. */
+export function Fails({ children }: { children: ReactNode }) {
   return (
-    <div className="my-6 overflow-hidden rounded-lg border border-border-base">
-      <div className="flex flex-wrap gap-x-10 gap-y-3 border-b border-border-base bg-bg-sunken px-5 py-4">
-        <div>
-          <p className="m-0 font-mono text-[11px] tracking-[0.08em] text-fg-faint uppercase">Time</p>
-          <p className="m-0 font-mono text-lg font-semibold">{time}</p>
-        </div>
-        <div>
-          <p className="m-0 font-mono text-[11px] tracking-[0.08em] text-fg-faint uppercase">
-            Space
-          </p>
-          <p className="m-0 font-mono text-lg font-semibold">{space}</p>
-        </div>
-      </div>
-      <div className="px-5 py-4 text-sm [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+    <div className="my-5 overflow-x-auto rounded-lg border border-pitfall-border">
+      <div className="[&_table]:my-0 [&_table]:w-full [&_td]:px-4 [&_td]:py-2 [&_th]:px-4 [&_th]:py-2">
         {children}
       </div>
     </div>
   );
 }
 
-/** One line of the complexity derivation: which part of the code costs what. */
-export function Cost({ what, cost }: { what: string; cost: string }) {
+export function Note({ children }: { children: ReactNode }) {
   return (
-    <div className="flex items-baseline justify-between gap-4 border-b border-border-base py-2 last:border-0">
-      <span className="text-fg-muted">{what}</span>
-      <span className="font-mono text-sm font-medium whitespace-nowrap">{cost}</span>
-    </div>
-  );
-}
-
-/* ------------------------------------------------------------------ *
- * Dry run
- * ------------------------------------------------------------------ */
-
-export function Trace({ children, input }: { children: ReactNode; input?: string }) {
-  return (
-    <div className="my-6 overflow-hidden rounded-lg border border-border-base">
-      {input && (
-        <p className="m-0 border-b border-border-base bg-bg-sunken px-5 py-2.5 font-mono text-xs text-fg-muted">
-          {input}
-        </p>
-      )}
-      <div className="overflow-x-auto px-1 [&_table]:my-0 [&_table]:w-full">{children}</div>
-    </div>
+    <p className="my-4 border-l-2 border-pitfall pl-3 text-sm text-fg-muted [&>*:first-child]:mt-0">
+      {children}
+    </p>
   );
 }
 
@@ -162,18 +96,15 @@ function Anchor({ href = "", ...rest }: React.ComponentProps<"a">) {
 
 export const mdxComponents: MDXComponents = {
   a: Anchor,
-  // Tables can be wider than the reading column; only they may scroll sideways.
   table: (props: React.ComponentProps<"table">) => (
-    <div className="my-6 overflow-x-auto">
+    <div className="my-5 overflow-x-auto">
       <table {...props} />
     </div>
   ),
-  Insight,
-  Pitfall,
-  Proof,
-  Reasoning,
-  Step,
-  Complexity,
-  Cost,
-  Trace,
+  Crux,
+  Code,
+  Rules,
+  Rule,
+  Fails,
+  Note,
 };

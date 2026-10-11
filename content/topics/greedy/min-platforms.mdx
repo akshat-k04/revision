@@ -1,205 +1,39 @@
 ---
-title: Minimum Number of Platforms
+title: Minimum Platforms
 order: 2
 difficulty: easy
-oneLiner: "The answer is the largest number of trains present at the same instant — so count overlaps, never assign platforms."
+statement: "Arrival and departure times of n trains. Fewest platforms so no train waits."
+example: "arr 900 940 950 1100 1500 1800\ndep 910 1200 1120 1130 1900 2000  →  3"
 time: "O(n log n)"
-timeNote: "two independent sorts, then a linear merge"
 space: "O(1)"
-spaceNote: "sorting in place, no event array"
-tags: [intervals, sorting, sweep-line, two-pointers]
-prerequisites: [sorting, two-pointers]
 ---
 
-## The problem
+<Crux>
 
-Given arrival times `arr[]` and departure times `dep[]` for `n` trains at a station, find the
-minimum number of platforms needed so that no train ever waits.
+Answer = **max trains present at one instant**. Never assign platforms, just count overlap.
 
-A train occupies a platform for the closed interval `[arrival, departure]`. Two trains can share a
-platform only if their intervals do not overlap.
+Sort `arr` and `dep` **independently** — the pairing doesn't matter, only the multisets. Two
+pointers: arrival `+1`, departure `-1`, track the peak.
 
-```
-arr = [ 900, 940, 950, 1100, 1500, 1800]
-dep = [ 910, 1200, 1120, 1130, 1900, 2000]
-Answer: 3
-```
+`O(n log n)` two sorts · `O(1)` state
 
-This is the mirror image of [activity selection](/greedy/activity-selection/): same input shape,
-same sort-by-time instinct, opposite question. There you had one room and maximised how many fit.
-Here you must fit everything and minimise rooms.
+</Crux>
 
-## The observation
+<Code>
 
-<Insight>
-You never have to decide *which* platform a train goes to. If at some instant `k` trains are
-simultaneously present, you need at least `k` platforms — and `k` platforms are always enough,
-because a train only ever needs a platform while it is present. So the answer is exactly the
-**maximum number of intervals overlapping at any single instant**, and that is a counting problem,
-not an assignment problem.
-</Insight>
-
-## How you'd get there
-
-<Reasoning>
-<Step title="Resist the urge to simulate">
-The instinct is to keep a list of platforms, each with the time it frees up, and assign each train
-to the first free one. That works — it is essentially a min-heap over platform free-times, costing
-`O(n log n)` time and `O(n)` space. But it is answering a harder question than was asked. You were
-asked *how many*, not *which*.
-</Step>
-
-<Step title="Turn 'how many' into a lower bound">
-If three trains are all at the station at 11:00, no scheduling cleverness can serve them with two
-platforms. So `max simultaneous trains` is a hard lower bound on the answer.
-</Step>
-
-<Step title="Show the lower bound is achievable">
-Suppose the maximum overlap is `k`. Walk the timeline and hand each arriving train any platform
-that is currently free. Can you ever get stuck with all `k` busy and a new train arriving? If you
-could, that instant would have `k+1` trains present — contradicting that the maximum overlap is
-`k`. So `k` platforms always suffice. Lower bound meets upper bound: the answer **is** the maximum
-overlap.
-</Step>
-
-<Step title="Reduce to counting events">
-Now there are no platforms left in the problem at all, only a counter. Every arrival is a `+1`
-event, every departure is a `-1` event. Sweep the timeline in chronological order, maintain a
-running count, and report the maximum it ever reaches.
-</Step>
-
-<Step title="Realise the pairing does not matter">
-Here is the step that surprises people: you can sort `arr[]` and `dep[]` **separately**, destroying
-which departure belongs to which arrival. That is legal because the running count at time `t` is
-`(number of arrivals <= t) - (number of departures < t)`, and both of those depend only on the
-*multiset* of times, not on the pairing. So two independent sorts and a merge-style two-pointer
-walk give the same answer with no event array at all.
-</Step>
-</Reasoning>
-
-## The algorithm
-
-1. Sort `arr[]` ascending. Sort `dep[]` ascending, independently.
-2. Two pointers `i` over arrivals, `j` over departures. Counters `current = 0`, `best = 0`.
-3. While `i < n`: if `arr[i] <= dep[j]` the next event is an arrival — increment `current`, advance
-   `i`, update `best`. Otherwise the next event is a departure — decrement `current`, advance `j`.
-4. `best` is the answer.
-
-The loop can stop as soon as `i` runs out: once every train has arrived, the count only falls.
-
-## Why it's correct
-
-<Proof title="Why max-overlap is both necessary and sufficient">
-**Necessary.** Let `t` be an instant with `k` trains present. Each needs its own platform at `t`,
-so any valid schedule uses at least `k`. Hence `answer >= max overlap`.
-
-**Sufficient.** Assign platforms by sweeping time and giving each arriving train an arbitrary free
-platform. Suppose at some arrival all `k` platforms are busy. "Busy" means each holds a train that
-has arrived and not yet departed, so at that instant there are `k` trains present plus the arriving
-one — an overlap of `k+1`, contradicting the definition of `k`. So the sweep never gets stuck and
-`k` platforms suffice. Hence `answer <= max overlap`.
-
-Both directions give `answer = max overlap`, and the two-pointer sweep computes exactly that.
-</Proof>
-
-## Complexity
-
-<Complexity time="O(n log n)" space="O(1)">
-<Cost what="Sorting arrivals" cost="O(n log n)" />
-<Cost what="Sorting departures" cost="O(n log n)" />
-<Cost what="Two-pointer merge over both arrays" cost="O(n)" />
-<Cost what="State across the sweep (current, best, i, j)" cost="O(1)" />
-
-Two sorts of `n` elements is still `O(n log n)` — constants, not a different class. The merge
-touches each of the `2n` events exactly once. Nothing is allocated, so auxiliary space is constant
-when the sort is in place.
-
-The min-heap simulation gets the same `O(n log n)` time but pays `O(n)` space for the heap, and the
-sweep-with-an-event-array version pays `O(n)` for the event list. This version pays neither.
-</Complexity>
-
-## Code
-
-```cpp showLineNumbers {10,14-21}
-#include <bits/stdc++.h>
-using namespace std;
-
+```cpp
 int minPlatforms(vector<int> arr, vector<int> dep) {
     int n = arr.size();
-    // Independent sorts: the pairing is irrelevant, only the multisets matter.
     sort(arr.begin(), arr.end());
-    sort(dep.begin(), dep.end());
+    sort(dep.begin(), dep.end());                     // independently!
 
-    int current = 0, best = 0;
-    int i = 0, j = 0;
-
+    int cur = 0, best = 0, i = 0, j = 0;
     while (i < n) {
-        // invariant: `current` = trains present just after the last processed event
-        if (arr[i] <= dep[j]) {       // '<=' : a train arriving exactly as another
-            ++current;                //        departs still needs its own platform
-            ++i;
-            best = max(best, current);
-        } else {
-            --current;
-            ++j;
-        }
+        if (arr[i] <= dep[j]) { ++cur; ++i; best = max(best, cur); }
+        else                  { --cur; ++j; }
     }
     return best;
 }
 ```
 
-## Dry run
-
-<Trace input="arr = [900, 940, 950, 1100, 1500, 1800]   dep = [910, 1120, 1130, 1200, 1900, 2000]  (both sorted)">
-
-| Step | `arr[i]` | `dep[j]` | Event | `current` | `best` |
-| --- | --- | --- | --- | --- | --- |
-| 1 | 900 | 910 | arrival 900 | 1 | 1 |
-| 2 | 940 | 910 | departure 910 | 0 | 1 |
-| 3 | 940 | 1120 | arrival 940 | 1 | 1 |
-| 4 | 950 | 1120 | arrival 950 | 2 | 2 |
-| 5 | 1100 | 1120 | arrival 1100 | **3** | **3** |
-| 6 | 1500 | 1120 | departure 1120 | 2 | 3 |
-| 7 | 1500 | 1130 | departure 1130 | 1 | 3 |
-| 8 | 1500 | 1200 | departure 1200 | 0 | 3 |
-| 9 | 1500 | 1900 | arrival 1500 | 1 | 3 |
-| 10 | 1800 | 1900 | arrival 1800 | 2 | 3 |
-
-`i` is exhausted; loop ends. Answer **3**, peaking at 11:00 when the 940, 950 and 1100 trains are
-all at the station.
-
-</Trace>
-
-## Pitfalls
-
-<Pitfall>
-- **Using `<` instead of `<=` on the arrival test.** If a train arrives at exactly the moment
-  another departs, do they share a platform? Most versions of this problem say no — the arriving
-  train needs its own. `arr[i] <= dep[j]` encodes "no". Flipping it changes the answer on touching
-  intervals.
-- **Looping `while (i < n && j < n)`.** Harmless here but confusing: `j` can never outrun `i`, since
-  a train cannot depart before it arrives, so `j < n` is implied. Loop on `i` alone.
-- **Sorting pairs together.** Sorting `(arrival, departure)` as pairs and keeping them paired is
-  the instinct, and it breaks this algorithm — the two-pointer sweep *requires* the two sorted
-  sequences to be independent.
-- **Times given as "9:40" strings.** Convert to minutes-since-midnight first. Comparing `940` and
-  `1120` as integers works only because the HHMM encoding happens to be monotonic; it stops working
-  the moment you need durations.
-</Pitfall>
-
-## Variants
-
-- **Meeting Rooms II** (LeetCode 253). Identical problem, intervals instead of two arrays. The
-  min-heap formulation is the usual answer there; this sweep is faster in practice.
-- **Maximum number of overlapping intervals.** Literally the same quantity — this problem with the
-  story removed.
-- **Return the actual platform assignment.** Now you *do* need the heap: pop the platform with the
-  earliest free time, assign, push back with the new free time.
-- **Car pooling / capacity constraint** (LeetCode 1094). Same sweep, but events carry a weight and
-  you check the running sum against a capacity instead of maximising it.
-
-## Practice
-
-- [LeetCode 253 — Meeting Rooms II](https://leetcode.com/problems/meeting-rooms-ii/)
-- [LeetCode 1094 — Car Pooling](https://leetcode.com/problems/car-pooling/)
-- [GFG — Minimum Platforms](https://www.geeksforgeeks.org/minimum-number-platforms-required-railwaybus-station/)
+</Code>

@@ -1,9 +1,8 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getTopics, getTopic, getTopicDoc } from "@/lib/content";
-import { Mdx, extractToc } from "@/lib/mdx";
-import { Toc } from "@/components/toc";
-import { Breadcrumbs, DifficultyTag, ComplexityPill } from "@/components/ui";
+import { getTopics, getTopic, getTopicNeighbours } from "@/lib/content";
+import { Mdx } from "@/lib/mdx";
+import { QuestionCard } from "@/components/question-card";
 
 export function generateStaticParams() {
   return getTopics().map((t) => ({ topic: t.slug }));
@@ -20,61 +19,88 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
   const topic = getTopic(slug);
   if (!topic) notFound();
 
-  const doc = getTopicDoc(slug);
-  const toc = extractToc(doc.body);
+  const { prev, next } = getTopicNeighbours(slug);
 
   return (
-    <>
-      <main className="min-w-0 flex-1 py-12 lg:px-10">
-        <Breadcrumbs trail={[{ label: "Home", href: "/" }, { label: topic.title }]} />
+    <main className="min-w-0 flex-1 py-10 lg:px-8">
+      <header className="max-w-3xl">
+        <h1 className="text-2xl font-semibold tracking-tight">{topic.title}</h1>
+        <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>
+      </header>
 
-        <h1 className="text-3xl font-semibold tracking-tight text-balance">{topic.title}</h1>
-        <p className="mt-3 max-w-2xl text-fg-muted">{topic.oneLiner}</p>
+      {/* Rules + template. Deliberately short. */}
+      <section className="prose-handbook prose mt-8 max-w-3xl">
+        <Mdx source={topic.body} />
+      </section>
 
-        <article className="prose-handbook prose mt-8 max-w-2xl">
-          <Mdx source={doc.body} />
-        </article>
+      {topic.questions.length > 0 && (
+        <section className="mt-12 max-w-3xl">
+          <h2 className="mb-1 text-lg font-semibold tracking-tight">Problems</h2>
+          <p className="mb-5 text-sm text-fg-muted">
+            Work out the approach before opening anything.
+          </p>
 
-        {topic.algos.length > 0 && (
-          <section className="mt-14 max-w-2xl">
-            <h2 className="mb-1 text-xl font-semibold tracking-tight">Algorithms in this topic</h2>
-            <p className="mb-5 text-sm text-fg-muted">
-              Worked through in order — each one builds on the pattern before it.
-            </p>
+          <div className="space-y-3">
+            {topic.questions.map((q, i) => (
+              <QuestionCard key={q.slug} question={q} index={i} />
+            ))}
+          </div>
+        </section>
+      )}
 
-            <ul className="space-y-3">
-              {topic.algos.map((algo, i) => (
-                <li key={algo.slug}>
-                  <Link
-                    href={`/${topic.slug}/${algo.slug}/`}
-                    className="group block rounded-xl border border-border-base bg-bg-raised p-5 transition-colors hover:border-border-strong"
-                    style={{ boxShadow: "var(--shadow-card)" }}
-                  >
-                    <div className="flex items-baseline gap-3">
-                      <span className="font-mono text-xs text-fg-faint">
-                        {String(i + 1).padStart(2, "0")}
-                      </span>
-                      <h3 className="font-semibold tracking-tight group-hover:text-accent">
-                        {algo.title}
-                      </h3>
-                      <span className="ml-auto">
-                        <DifficultyTag level={algo.difficulty} />
-                      </span>
-                    </div>
-                    <p className="mt-2 pl-8 text-sm text-fg-muted">{algo.oneLiner}</p>
-                    <div className="mt-3 flex flex-wrap gap-2 pl-8">
-                      <ComplexityPill kind="time" value={algo.time} title={algo.timeNote} />
-                      <ComplexityPill kind="space" value={algo.space} title={algo.spaceNote} />
-                    </div>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          </section>
+      {/* Complexity recap — the one place it's fine to see them all at once. */}
+      {topic.questions.length > 0 && (
+        <section className="mt-12 max-w-3xl">
+          <h2 className="mb-4 text-lg font-semibold tracking-tight">Complexity recap</h2>
+          <div className="overflow-x-auto rounded-xl border border-border-base">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-border-base bg-bg-sunken text-left">
+                  <th className="px-4 py-2.5 font-medium text-fg-muted">Problem</th>
+                  <th className="px-4 py-2.5 font-medium text-fg-muted">Time</th>
+                  <th className="px-4 py-2.5 font-medium text-fg-muted">Space</th>
+                </tr>
+              </thead>
+              <tbody>
+                {topic.questions.map((q) => (
+                  <tr key={q.slug} className="border-b border-border-base last:border-0">
+                    <td className="px-4 py-2.5">
+                      <a href={`#${q.slug}`} className="hover:text-accent">
+                        {q.title}
+                      </a>
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-xs">{q.time}</td>
+                    <td className="px-4 py-2.5 font-mono text-xs">{q.space}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      <nav className="mt-12 grid max-w-3xl gap-3 sm:grid-cols-2">
+        {prev ? (
+          <Link
+            href={`/${prev.slug}/`}
+            className="rounded-lg border border-border-base p-3 transition-colors hover:border-border-strong"
+          >
+            <span className="font-mono text-[11px] text-fg-faint">← Previous topic</span>
+            <p className="mt-0.5 text-sm font-medium">{prev.title}</p>
+          </Link>
+        ) : (
+          <span />
         )}
-      </main>
-
-      <Toc entries={toc} />
-    </>
+        {next && (
+          <Link
+            href={`/${next.slug}/`}
+            className="rounded-lg border border-border-base p-3 text-right transition-colors hover:border-border-strong sm:col-start-2"
+          >
+            <span className="font-mono text-[11px] text-fg-faint">Next topic →</span>
+            <p className="mt-0.5 text-sm font-medium">{next.title}</p>
+          </Link>
+        )}
+      </nav>
+    </main>
   );
 }

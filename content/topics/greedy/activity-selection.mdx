@@ -2,199 +2,35 @@
 title: Activity Selection
 order: 1
 difficulty: easy
-oneLiner: "Fit the most non-overlapping activities into one room by always taking the one that frees it up soonest."
+statement: "n activities with start and finish times, one room. Pick the most non-overlapping ones."
+example: "(1,4) (3,5) (0,6) (5,7) (3,9) (5,9) (6,10) (8,11)  →  3"
 time: "O(n log n)"
-timeNote: "sorting dominates; the scan is linear"
 space: "O(1)"
-spaceNote: "excluding the sort and the output"
-tags: [intervals, sorting, exchange-argument]
-prerequisites: [sorting, comparators]
 ---
 
-## The problem
+<Crux>
 
-You are given `n` activities, each with a start time `s[i]` and a finish time `f[i]`. One person
-can do only one activity at a time. Pick the largest possible set of activities that do not
-overlap.
+Sort by **finish** time, take if `start >= lastFinish`.
 
-Note what is being maximised: the **count** of activities, not their total duration and not any
-notion of value. That word is what makes this greedy.
+Every activity is worth 1, so the only cost is timeline burned — earliest finish burns least.
+Shortest-duration and earliest-start both have one-line counterexamples.
 
-```
-Activities:  A(1,4)  B(3,5)  C(0,6)  D(5,7)  E(3,9)  F(5,9)  G(6,10)  H(8,11)
-Answer:      A, D, H   →  3 activities
-```
+`O(n log n)` sort · `O(1)` state
 
-## The observation
+</Crux>
 
-<Insight>
-When you are counting activities rather than valuing them, every activity is worth exactly the
-same: one. So the only thing that distinguishes a choice is **how much of the timeline it costs
-you**. The activity that finishes earliest leaves the longest usable remainder, and it can never be
-worse than any alternative — because whatever you could have scheduled after that alternative, you
-can still schedule after the earlier-finishing one.
-</Insight>
+<Code>
 
-## How you'd get there
+```cpp
+int maxActivities(vector<pair<int,int>> a) {          // {start, finish}
+    sort(a.begin(), a.end(),
+         [](auto& x, auto& y){ return x.second < y.second; });
 
-<Reasoning>
-<Step title="Start from brute force and see what it costs">
-Try every subset, discard the ones with an overlap, keep the biggest. That is `2^n` subsets. For
-`n = 20` that is already a million, for `n = 50` it is hopeless. There are far too many subsets and
-almost all of them are infeasible, which suggests we are generating in the wrong order.
-</Step>
-
-<Step title="Ask what a choice actually costs">
-Picking an activity does two things: it adds 1 to the count, and it blocks part of the timeline.
-The first part is identical for every activity. So a choice is only ever about the second part —
-how much of the future you burn. That reframes the problem from "which activities are good" to
-"which activity burns the least future".
-</Step>
-
-<Step title="Try the obvious sort keys and kill the bad ones">
-Three candidates, and the first two die to a one-line counterexample:
-
-- **Shortest duration first.** Take `(0,10)`, `(9,11)`, `(10,20)`. The shortest is `(9,11)`, which
-  blocks *both* of the others. Greedy gets 1, optimal gets 2.
-- **Earliest start first.** Take `(0,100)`, `(1,2)`, `(3,4)`. Earliest start is `(0,100)`, which
-  eats the entire timeline. Greedy gets 1, optimal gets 2.
-- **Earliest finish first.** No counterexample presents itself, and there is a reason — see below.
-</Step>
-
-<Step title="Pin down why earliest-finish survives">
-"Burns the least future" has a precise meaning: after committing to an activity, the usable part
-of the timeline is everything after its finish time. Maximising that remainder means minimising the
-finish time. So "earliest finish" is not one heuristic among three — it is the direct translation
-of the cost we identified in step 2.
-</Step>
-
-<Step title="Reduce to a scan">
-Once sorted by finish time, you never need to look backwards. Keep one number — the finish time of
-the last activity you took — and accept an activity whenever its start is not before that. One
-pass, constant memory.
-</Step>
-</Reasoning>
-
-## The algorithm
-
-1. Sort all activities by finish time, ascending.
-2. Keep a variable `lastFinish`, initially `-infinity`.
-3. Walk the sorted list. For each activity, if `s[i] >= lastFinish`, take it and set
-   `lastFinish = f[i]`.
-4. The number of activities taken is the answer.
-
-## Why it's correct
-
-<Proof title="Exchange argument">
-Let `G = g1, g2, ...` be the activities greedy picks, in order, and let `O = o1, o2, ...` be any
-optimal solution, also sorted by finish time.
-
-**Claim:** `finish(g1) <= finish(o1)`.
-
-Greedy picks the globally earliest-finishing activity, and `o1` is some activity, so this is
-immediate.
-
-**The swap.** Build `O'` from `O` by replacing `o1` with `g1`. Is `O'` still feasible? The only
-activity `g1` could clash with is `o2`, and since `finish(g1) <= finish(o1) <= start(o2)`, it does
-not. So `O'` is feasible, and it has the same size as `O` — therefore `O'` is also optimal, and it
-agrees with greedy on the first choice.
-
-**Induct.** After removing `g1` and every activity that overlaps it, what remains is the same
-problem on a smaller set, and greedy's behaviour on it is unchanged. Repeating the swap at each
-position turns `O` into `G` without ever shrinking it. Hence `|G| = |O|`, and greedy is optimal.
-</Proof>
-
-## Complexity
-
-<Complexity time="O(n log n)" space="O(1)">
-<Cost what="Sorting by finish time" cost="O(n log n)" />
-<Cost what="Single pass over the sorted list" cost="O(n)" />
-<Cost what="State kept across the pass (lastFinish)" cost="O(1)" />
-<Cost what="Sort scratch space (introsort, in-place)" cost="O(log n) stack" />
-
-The sort strictly dominates: `O(n log n) + O(n) = O(n log n)`. The scan itself is linear and the
-only state is a single integer, so the auxiliary space is constant — if the input already arrives
-sorted by finish time, the whole thing is `O(n)` time and `O(1)` space.
-</Complexity>
-
-## Code
-
-```cpp showLineNumbers {9,14-17}
-#include <bits/stdc++.h>
-using namespace std;
-
-int maxActivities(vector<pair<int, int>> acts) {   // {start, finish}
-    // Sort by finish time. This single line IS the algorithm; the rest is bookkeeping.
-    sort(acts.begin(), acts.end(),
-         [](const auto& a, const auto& b) { return a.second < b.second; });
-
-    int lastFinish = INT_MIN;   // invariant: finish time of the last activity taken
-    int count = 0;
-
-    for (const auto& [start, finish] : acts) {
-        // Non-overlapping means the next activity starts no earlier than the room is freed.
-        // Use '>' here instead if an activity ending at t blocks one starting at t.
-        if (start >= lastFinish) {
-            ++count;
-            lastFinish = finish;
-        }
-    }
-    return count;
+    int last = INT_MIN, cnt = 0;
+    for (auto& [s, f] : a)
+        if (s >= last) { ++cnt; last = f; }           // '>' if touching = conflict
+    return cnt;
 }
 ```
 
-The highlighted lines are the whole invariant: `lastFinish` always holds the finish time of the
-most recently accepted activity, and an activity is accepted exactly when it does not reach back
-before it.
-
-## Dry run
-
-<Trace input="A(1,4) B(3,5) C(0,6) D(5,7) E(3,9) F(5,9) G(6,10) H(8,11) — already sorted by finish">
-
-| Activity | start | finish | `lastFinish` before | `start >= lastFinish`? | Taken | `lastFinish` after |
-| --- | --- | --- | --- | --- | --- | --- |
-| A | 1 | 4 | −∞ | yes | ✅ | 4 |
-| B | 3 | 5 | 4 | no | ❌ | 4 |
-| C | 0 | 6 | 4 | no | ❌ | 4 |
-| D | 5 | 7 | 4 | yes | ✅ | 7 |
-| E | 3 | 9 | 7 | no | ❌ | 7 |
-| F | 5 | 9 | 7 | no | ❌ | 7 |
-| G | 6 | 10 | 7 | no | ❌ | 7 |
-| H | 8 | 11 | 7 | yes | ✅ | 11 |
-
-</Trace>
-
-Result: `A, D, H` — three activities. Note that greedy skipped `C(0,6)`, the longest-available
-early option, and that skipping it was exactly right.
-
-## Pitfalls
-
-<Pitfall>
-- **Sorting by the wrong element.** `sort(acts.begin(), acts.end())` on a `pair<int,int>` sorts by
-  *start* time, which is the counterexample from step 3 above. You must pass the comparator.
-- **Closed versus half-open intervals.** If an activity ending at `t` conflicts with one starting
-  at `t`, the test is `start > lastFinish`. Read the problem statement carefully — this flips the
-  answer on touching intervals and is the single most common wrong submission.
-- **Initialising `lastFinish` to 0.** Fine only if times are guaranteed non-negative. Use `INT_MIN`
-  so negative or shifted timelines still work.
-- **Trying to also maximise total busy time.** Different problem, different answer, and greedy on
-  finish time does not solve it.
-</Pitfall>
-
-## Variants
-
-- **Return the activities, not just the count.** Push the index into a vector instead of
-  incrementing. Same complexity.
-- **Minimum removals to make intervals non-overlapping** (LeetCode 435). The complement: the answer
-  is `n` minus the activity-selection answer. Identical code.
-- **`k` rooms instead of one.** Now you are partitioning rather than selecting — see
-  [minimum platforms](/greedy/min-platforms/).
-- **Activities carry a value and you maximise total value.** Greedy dies here. Sort by finish time
-  and run DP with binary search for the last compatible activity: `O(n log n)`. Covered on the
-  [interval scheduling family](/greedy/interval-scheduling-family/) page.
-
-## Practice
-
-- [LeetCode 435 — Non-overlapping Intervals](https://leetcode.com/problems/non-overlapping-intervals/)
-- [LeetCode 452 — Minimum Arrows to Burst Balloons](https://leetcode.com/problems/minimum-number-of-arrows-to-burst-balloons/)
-- [GFG — Activity Selection](https://www.geeksforgeeks.org/activity-selection-problem-greedy-algo-1/)
+</Code>

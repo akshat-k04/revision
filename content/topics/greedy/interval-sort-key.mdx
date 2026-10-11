@@ -1,0 +1,62 @@
+---
+title: Which Sort Key? (interval family)
+order: 6
+difficulty: medium
+statement: "For each objective below, name the sort key and the greedy rule — without looking."
+example: "max non-overlapping · min removals · min arrows to stab all · min rooms\nmerge overlapping · min intervals covering [0,T] · max total VALUE"
+time: "O(n log n)"
+space: "O(1)"
+---
+
+<Crux>
+
+**Keeping a subset → sort by END. Building a span → sort by START.**
+
+| Objective | Sort | Rule |
+| --- | --- | --- |
+| Max non-overlapping | end ↑ | take if `start >= lastEnd` |
+| Min removals (LC 435) | end ↑ | `n` − the above |
+| Min arrows (LC 452) | end ↑ | same loop, `start > lastEnd` (touching still hits) |
+| Min rooms | both, independent | max simultaneous overlap |
+| Merge (LC 56) | start ↑ | extend `end` with `max`, else emit |
+| Min cover of `[0,T]` (LC 1024) | start ↑ | jump to furthest reach |
+| **Max total value** | end ↑ | ❌ greedy fails → DP |
+
+Weighted dies because values decouple "most intervals" from "most earned":
+`A(0,10)=100  B(0,3)=1  C(4,10)=1` → greedy takes B+C=2, optimal is A=100.
+
+</Crux>
+
+<Code>
+
+```cpp
+// --- the first three are ONE function -----------------------------
+int countGreedy(vector<pair<int,int>> iv, bool touching) {
+    sort(iv.begin(), iv.end(),
+         [](auto& a, auto& b){ return a.second < b.second; });
+    int kept = 0; long long last = LLONG_MIN;
+    for (auto& [s, e] : iv) {
+        bool ok = touching ? (s > last) : (s >= last);
+        if (ok) { ++kept; last = e; }
+    }
+    return kept;              // 435: n - kept    452: kept arrows
+}
+
+// --- weighted: DP, not greedy -------------------------------------
+long long weighted(vector<array<long long,3>> iv) {   // {start, end, value}
+    sort(iv.begin(), iv.end(),
+         [](auto& a, auto& b){ return a[1] < b[1]; });
+    int n = iv.size();
+    vector<long long> ends(n), dp(n + 1, 0);
+    for (int i = 0; i < n; ++i) ends[i] = iv[i][1];
+
+    for (int i = 0; i < n; ++i) {
+        int p = upper_bound(ends.begin(), ends.begin() + i, iv[i][0]) - ends.begin();
+        dp[i+1] = max(dp[i],                  // skip
+                      dp[p] + iv[i][2]);      // take + best compatible prefix
+    }
+    return dp[n];
+}
+```
+
+</Code>

@@ -1,8 +1,9 @@
 import type { Metadata } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import Link from "next/link";
-import { getTopics } from "@/lib/content";
+import { getTopics, getSearchIndex } from "@/lib/content";
 import { Sidebar, MobileNav } from "@/components/sidebar";
+import { CommandPalette } from "@/components/command-palette";
 import { ThemeToggle, THEME_INIT_SCRIPT } from "@/components/theme-toggle";
 import "./globals.css";
 
@@ -14,16 +15,16 @@ const jetbrains = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: {
-    default: "DSA Handbook",
-    template: "%s · DSA Handbook",
-  },
-  description:
-    "Data structures and algorithms explained from the idea down to the code — the thinking, the complexity derivation, and a C++ implementation for each.",
+  title: { default: "DSA Revision", template: "%s · DSA Revision" },
+  description: "Rules, templates and problems for revising data structures and algorithms.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
-  const topics = getTopics();
+  const nav = getTopics().map((t) => ({
+    slug: t.slug,
+    title: t.title,
+    questions: t.questions.map((q) => ({ slug: q.slug, title: q.title })),
+  }));
 
   return (
     <html lang="en" suppressHydrationWarning>
@@ -32,7 +33,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body className={`${inter.variable} ${jetbrains.variable} antialiased`}>
         <header className="sticky top-0 z-50 border-b border-border-base bg-bg/85 backdrop-blur">
-          <div className="mx-auto flex h-14 max-w-[90rem] items-center gap-4 px-6">
+          <div className="mx-auto flex h-14 max-w-[80rem] items-center gap-3 px-6">
             <Link href="/" className="flex items-center gap-2.5 font-semibold tracking-tight">
               <span
                 aria-hidden
@@ -40,18 +41,19 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               >
                 ƒ
               </span>
-              DSA Handbook
+              <span className="hidden sm:inline">DSA Revision</span>
             </Link>
 
             <div className="ml-auto flex items-center gap-2">
+              <CommandPalette entries={getSearchIndex()} />
               <ThemeToggle />
-              <MobileNav topics={topics} />
+              <MobileNav topics={nav} />
             </div>
           </div>
         </header>
 
-        <div className="mx-auto flex max-w-[90rem] gap-0 px-6">
-          <Sidebar topics={topics} />
+        <div className="mx-auto flex max-w-[80rem] px-6">
+          <Sidebar topics={nav} />
           {children}
         </div>
       </body>

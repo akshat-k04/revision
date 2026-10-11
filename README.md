@@ -1,10 +1,9 @@
-# DSA Handbook
+# DSA Revision
 
-A structured replacement for [dsa-one-page](https://dsa-one-page.vercel.app/). The old site dumped
-one markdown blob per topic. This one gives every algorithm the same five-part treatment:
-**concept → the thinking that gets you there → complexity derivation → C++ → dry run.**
+A revision site, not a textbook. Each topic is **one page**: 2–3 rules, a code template with worked
+instantiations, then problems whose crux and code stay hidden until you ask.
 
-Next.js 16 (App Router) · MDX content · static export · C++ code samples.
+Next.js 16 · MDX · static export · C++.
 
 ```bash
 pnpm install
@@ -12,103 +11,87 @@ pnpm dev      # http://localhost:3000
 pnpm build    # static site in ./out
 ```
 
+**⌘K / Ctrl+K** opens the jump palette — fuzzy-matches topics and problems, arrows + enter to go.
+
 ## Content model
 
-All content lives in `content/topics/<topic-slug>/`. Nothing in `src/` needs touching to add
-material — drop in an `.mdx` file and it appears in the nav, the topic page and the build.
+Everything lives in `content/topics/<topic>/`. Add an `.mdx` file and it shows up in the sidebar,
+the palette, the page and the complexity recap. No code changes.
 
 ```
-content/topics/
-  greedy/
-    _topic.mdx                      # the topic overview page
-    activity-selection.mdx          # one algorithm per file
-    min-platforms.mdx
-    ...
+content/topics/greedy/
+  _topic.mdx                 # rules + template  (keep it short)
+  activity-selection.mdx     # one problem per file
+  min-platforms.mdx
+  ...
 ```
 
-Ordering, titles and the complexity chips all come from frontmatter — the file name only sets the
-URL slug.
+Questions are anchors on the topic page, not separate routes — so a whole topic revises in one
+scroll.
 
-### Topic frontmatter — `_topic.mdx`
+### Topic file — `_topic.mdx`
 
 ```yaml
 ---
 title: Greedy Algorithms
 slug: greedy
-order: 1                 # position in the sidebar and home grid
-oneLiner: "One sentence on what the technique does."
-trigger: "When to reach for it — shown on the home page card."
+order: 1                  # sidebar position
+oneLiner: "Sort by the right key, then one linear scan."
 ---
 ```
 
-### Algorithm frontmatter
+Body is `## Rules`, `## Template`, `## Using it`, and optionally `## Where greedy dies`. Keep the
+whole file under ~70 lines; if it is growing, the material belongs in a problem's crux instead.
+
+### Problem file
 
 ```yaml
 ---
 title: Activity Selection
-order: 1                 # position within the topic
-difficulty: easy         # easy | medium | hard
-oneLiner: "One sentence stating the approach, not the problem."
-time: "O(n log n)"
-timeNote: "sorting dominates"      # tooltip on the complexity chip
+order: 1
+difficulty: easy          # easy | medium | hard
+statement: "One or two lines. Enough to attempt, never enough to give away."
+example: "(1,4) (3,5) (0,6)  →  3"     # \n for multi-line
+time: "O(n log n)"        # shown only in the recap table, never on the card
 space: "O(1)"
-spaceNote: "excluding the sort"
-tags: [intervals, sorting]
-prerequisites: [sorting, comparators]
 ---
+
+<Crux>
+2–4 lines: the rule, why it works, the trap. Then complexity.
+</Crux>
+
+<Code>
+
+```cpp
+// the implementation
 ```
 
-### Section convention
+</Code>
+```
 
-Each algorithm page uses the same `##` headings, in this order. They drive the on-page table of
-contents, so keep them consistent:
+`<Crux>` and `<Code>` render as collapsed `<details>` — plain HTML, no client JS, nothing revealed
+until clicked.
 
-| Heading | Purpose |
-| --- | --- |
-| `## The problem` | Statement plus a tiny concrete example |
-| `## The observation` | The single idea it hinges on — wrap in `<Insight>` |
-| `## How you'd get there` | The reasoning chain — `<Reasoning>` + `<Step>` |
-| `## The algorithm` | Numbered steps in plain words |
-| `## Why it's correct` | `<Proof>` — exchange argument, invariant, etc. |
-| `## Complexity` | `<Complexity>` + `<Cost>` rows — a derivation, not a verdict |
-| `## Code` | A fenced ```cpp block |
-| `## Dry run` | `<Trace>` wrapping a markdown table |
-| `## Pitfalls` | `<Pitfall>` — the things that fail in an interview |
-| `## Variants` | Nearby problems and how the skeleton bends |
-| `## Practice` | Links out |
-
-## MDX components
-
-Available in any content file without importing:
+## Components
 
 | Component | Use |
 | --- | --- |
-| `<Insight>` | The key observation. Optional `label`. |
-| `<Pitfall>` | Edge cases and traps. Optional `label`. |
-| `<Proof title="...">` | Collapsible correctness argument. |
-| `<Reasoning>` / `<Step title="...">` | Auto-numbered reasoning chain with a connecting rail. |
-| `<Complexity time="..." space="...">` | Header chips plus a derivation body. |
-| `<Cost what="..." cost="..." />` | One line of the derivation. |
-| `<Trace input="...">` | Dry-run wrapper; put a markdown table inside. |
-
-### Code fences
-
-Fenced blocks are highlighted at build time by Shiki (dual light/dark themes, zero client JS):
-
-````
-```cpp showLineNumbers {9,14-17}
-````
-
-`showLineNumbers` adds the gutter; the brace list highlights those lines — use it to point at the
-line carrying the invariant.
+| `<Crux>` | Hidden. The idea in 2–4 lines, ending with complexity. |
+| `<Code>` | Hidden. One fenced ```cpp block. |
+| `<Rules>` / `<Rule>` | Auto-numbered rule cards on a topic page. |
+| `<Fails>` | Compact "where this breaks" table. |
+| `<Note>` | One-line aside. |
 
 ## Authoring notes
 
-MDX treats `{` and `<` in prose as JSX syntax. Write `` `a < b` `` and `` `arr[i]` `` in backticks,
-or use words. Inside fenced code blocks there is no such restriction.
+- MDX reads `{` and `<` in prose as JSX. Write `` `a < b` `` in backticks. No restriction inside
+  fenced code.
+- The "Using it" section should be **code with trailing comments mapping to the template**, not
+  prose. One instantiation per distinct shape.
+- Keep a crux short enough that reading it is faster than re-deriving it. That is the whole test.
 
 ## Verifying the C++
 
-Every code sample on the site compiles and reproduces the exact number claimed in its dry run. The
-samples use `#include <bits/stdc++.h>`, which is GCC-only — substitute real headers when checking
-under Apple clang.
+Code samples are extracted straight from the `.mdx` files, compiled, and checked against the
+`example:` value in their own frontmatter. Samples omit `#include` lines for brevity; the harness
+supplies them.

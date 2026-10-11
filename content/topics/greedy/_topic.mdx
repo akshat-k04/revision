@@ -2,133 +2,66 @@
 title: Greedy Algorithms
 slug: greedy
 order: 1
-oneLiner: "Build the answer one irrevocable choice at a time, always taking what looks best right now."
-trigger: "You can order the input so that the best local choice is provably never a mistake."
+oneLiner: "Sort by the right key, then one linear scan."
 ---
 
-A greedy algorithm builds a solution incrementally. At every step it takes the option that looks
-best *by some local rule*, commits to it, and never reconsiders. No backtracking, no table of
-subproblems, no second guessing.
+## Rules
 
-That is the entire mechanic. It is trivial to code and almost always the first thing you think of.
-The difficulty is never writing a greedy algorithm — it is knowing whether yours is **right**.
+<Rules>
+<Rule>
+**The sort key is the algorithm.** Find it and the rest is a linear scan. Two keys cover almost
+everything: sort by **end** when you keep a subset (select, stab, remove), by **start** when you
+build a span (merge, cover, sweep).
+</Rule>
+<Rule>
+**Exchange argument, or counterexample.** Swap optimal's first differing choice for greedy's — if
+the value never drops, greedy is right. There is no third state; "it passed the sample" is not one.
+</Rule>
+<Rule>
+**Per-item values kill greedy.** All items worth the same (you're counting) → greedy. Items carry
+different values → DP.
+</Rule>
+</Rules>
 
-## The two things that must be true
-
-A greedy algorithm is correct exactly when the problem has both of these properties. If you can
-name them for your problem, you are safe. If you cannot, your greedy is a guess.
-
-### Greedy choice property
-
-There exists an optimal solution that *contains* the first choice your rule makes. Not "your rule
-happens to work on the samples" — there must exist some optimal answer that agrees with your first
-pick. This is what lets you commit without backtracking.
-
-### Optimal substructure
-
-After you commit to that first choice, what remains is a smaller instance of the *same* problem,
-and an optimal solution to the remainder plus your choice is optimal overall. This is what lets you
-recurse.
-
-<Insight label="The real distinction">
-Optimal substructure alone gives you **dynamic programming** — you still have to try every choice
-and take the best. The greedy choice property is the extra gift: it says you do not have to try
-every choice, because one specific choice is always safe. Greedy is DP where you can prove the
-`max` over choices is always attained at a known one.
-</Insight>
-
-## The two proof techniques
-
-Almost every greedy correctness proof you will ever write is one of these two. Learn the shapes and
-you can prove or break a greedy rule in a couple of minutes.
-
-### Exchange argument
-
-The workhorse. You assume an optimal solution that *disagrees* with your greedy, then show you can
-swap one of its choices for the greedy choice without making the solution worse. Repeat the swap
-and you transform the optimal solution into the greedy one, which means the greedy one was optimal
-too.
-
-The skeleton is always:
-
-1. Let `G` be the greedy solution and `O` an optimal one. Let `i` be the first index where they
-   differ.
-2. Show that replacing `O`'s choice at `i` with `G`'s choice keeps `O` feasible.
-3. Show the swap does not reduce `O`'s value.
-4. The swapped solution is still optimal but agrees with `G` one step further. Induct.
-
-Use it for: activity selection, fractional knapsack, job sequencing, Huffman.
-
-### Greedy stays ahead
-
-You define a measurable quantity, then prove by induction that after every step the greedy
-partial solution is at least as good as any other partial solution by that measure. Since greedy
-is never behind at any step, it is not behind at the end.
-
-Use it when there is a natural "progress" metric — number of items placed so far, earliest finish
-time reached so far.
-
-## When greedy fails
-
-This matters more than the successes, because a wrong greedy *looks* right on small inputs.
-
-| Problem | Greedy rule that looks obvious | Why it breaks |
-| --- | --- | --- |
-| 0/1 knapsack | Take highest value-per-weight first | You cannot take a fraction, so a single heavy-but-dense item can block two items that together beat it. Needs DP. |
-| Longest path in a graph | Always walk to the heaviest neighbour | A cheap edge now can open a far richer region later. No optimal substructure. |
-| Coin change, arbitrary denominations | Take the largest coin that fits | With coins 1, 3, 4 and target 6, greedy gives 4+1+1 = 3 coins; optimal is 3+3 = 2. Works only for *canonical* systems. |
-| Weighted interval scheduling | Earliest finish time first | Finishing early is worthless if the interval you skipped was worth ten times as much. Needs DP. |
-
-<Pitfall label="The trap">
-Every one of those greedy rules produces the right answer on most small hand-made examples. "I
-tried it on the sample and it passed" is not evidence. Either produce the exchange argument, or
-produce a counterexample — there is no third state.
-</Pitfall>
-
-## How to recognise a greedy problem
-
-Signals, roughly in order of how reliable they are:
-
-- The problem asks for a **maximum count** or a **minimum count** of something, not an optimal
-  *combination* of values.
-- Sorting the input by one key makes the problem feel almost solved. The sort key *is* the greedy
-  rule, and finding it is usually the whole puzzle.
-- Items are **divisible**, or choices are **independent** of each other in cost.
-- There is an obvious "resource" that frees up over time — a room, a machine, a deadline.
-- The constraints are large enough (`n` up to a million) that an `O(n^2)` DP is out anyway.
-
-The strongest tell is the second one. For most greedy problems the entire intellectual content is
-*choosing what to sort by*, and everything after the sort is a single linear scan.
-
-## The skeleton
-
-Nearly every greedy solution in this topic collapses to this shape:
+## Template
 
 ```cpp
-sort(items.begin(), items.end(), byTheRightKey);
-
-State state = initial;
-Result result = empty;
-
-for (const auto& item : items) {
-    if (isCompatible(item, state)) {   // the only decision point
-        result.add(item);
-        state.update(item);            // commit — never revisited
-    }
-}
-return result;
+sort(a.begin(), a.end(), byKey);      // the only real decision
+State st = init;
+for (auto& x : a)
+    if (ok(x, st)) { take(x); update(st, x); }
 ```
 
-The variations are only ever: what you sort by, what `state` carries, and what `isCompatible`
-checks. When you read the pages below, read them as five instantiations of this one template.
+## Using it
 
-## How the pages below fit together
+```cpp
+// ---- keep a subset → sort by END ----------------------------------
+// activity selection: max non-overlapping
+sort(a.begin(), a.end(), [](auto& x, auto& y){ return x.fin < y.fin; }); // byKey : finish asc
+int last = INT_MIN, cnt = 0;                                             // st    : last finish
+for (auto& [s, f] : a)
+    if (s >= last) { ++cnt; last = f; }                                  // ok    : no overlap
+                                                                         // update: last = f
 
-The first two share a sort key (finish/event time) but answer opposite questions — "how many fit"
-versus "how many resources do I need". The middle two are about *value per unit of a budget*, one
-divisible and one not. Huffman is the odd one out: its greedy choice builds a tree bottom-up rather
-than scanning a sorted list, and it is the clearest example of the exchange argument doing real
-work.
+// ---- build a span → sort by START ---------------------------------
+// merge intervals: union of overlapping
+sort(a.begin(), a.end());                                                // byKey : start asc
+vector<pair<int,int>> out;                                               // st    : last emitted
+for (auto& [s, e] : a)
+    if (!out.empty() && s <= out.back().second)                          // ok    : touches prev
+        out.back().second = max(out.back().second, e);                   // update: EXTEND, not =
+    else out.push_back({s, e});                                          //         (1,100)(2,3)
+```
 
-The last page pulls the interval problems back together and shows how changing the objective by a
-single word decides which greedy rule survives.
+## Where greedy dies
+
+<Fails>
+
+| Problem | The tempting rule | Breaks because |
+| --- | --- | --- |
+| 0/1 knapsack | best value/weight first | can't split — one dense item blocks two lighter ones |
+| Coin change, arbitrary coins | largest coin that fits | coins 1,3,4 target 6 → greedy 4+1+1, optimal 3+3 |
+| Weighted intervals | earliest finish first | finishing early is worthless if you skipped the valuable one |
+| Longest path | heaviest neighbour | a cheap edge now can open a richer region later |
+
+</Fails>

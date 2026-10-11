@@ -3,60 +3,41 @@ import { getTopics } from "@/lib/content";
 
 export default function HomePage() {
   const topics = getTopics();
-  const algoCount = topics.reduce((n, t) => n + t.algos.length, 0);
+  const total = topics.reduce((n, t) => n + t.questions.length, 0);
 
   return (
-    <main className="min-w-0 flex-1 py-12 lg:pl-10">
-      <section className="max-w-2xl">
-        <p className="font-mono text-[11px] font-semibold tracking-[0.1em] text-accent uppercase">
-          Data structures &amp; algorithms
-        </p>
-        <h1 className="mt-3 text-3xl font-semibold tracking-tight text-balance sm:text-4xl">
-          Not a list of solutions. A record of how to think.
-        </h1>
-        <p className="mt-4 text-fg-muted">
-          Every algorithm here is built up the same way: the problem, the one observation it hinges
-          on, the reasoning that gets you from brute force to the trick, a complexity derivation
-          that shows where each factor comes from, and then the C++.
-        </p>
-        <p className="mt-6 font-mono text-xs text-fg-faint">
-          {topics.length} topic{topics.length === 1 ? "" : "s"} · {algoCount} algorithm
-          {algoCount === 1 ? "" : "s"}
-        </p>
-      </section>
+    <main className="min-w-0 flex-1 py-10 lg:pl-8">
+      <h1 className="text-2xl font-semibold tracking-tight">Pick a topic</h1>
+      <p className="mt-2 text-sm text-fg-muted">
+        Rules and a template at the top, then problems to attempt from memory — the crux and the
+        code stay hidden until you ask for them.
+      </p>
+      <p className="mt-3 font-mono text-xs text-fg-faint">
+        Press <kbd className="rounded border border-border-base bg-bg-sunken px-1">⌘K</kbd> to jump
+        anywhere · {topics.length} topics · {total} problems
+      </p>
 
-      <section className="mt-14">
-        <h2 className="mb-5 font-mono text-[11px] font-semibold tracking-[0.08em] text-fg-faint uppercase">
-          Topics
-        </h2>
-        <ul className="grid gap-4 sm:grid-cols-2">
-          {topics.map((topic) => (
-            <li key={topic.slug}>
-              <Link
-                href={`/${topic.slug}/`}
-                className="group block h-full rounded-xl border border-border-base bg-bg-raised p-5 transition-colors hover:border-border-strong"
-                style={{ boxShadow: "var(--shadow-card)" }}
-              >
-                <div className="flex items-baseline justify-between gap-3">
-                  <h3 className="font-semibold tracking-tight group-hover:text-accent">
-                    {topic.title}
-                  </h3>
-                  <span className="font-mono text-[11px] text-fg-faint">
-                    {topic.algos.length}
-                  </span>
-                </div>
-                <p className="mt-2 text-sm text-fg-muted">{topic.oneLiner}</p>
-                {topic.trigger && (
-                  <p className="mt-3 border-t border-border-base pt-3 text-[13px] text-fg-faint">
-                    <span className="font-medium text-fg-muted">Reach for it when:</span>{" "}
-                    {topic.trigger}
-                  </p>
-                )}
-              </Link>
-            </li>
-          ))}
-        </ul>
-      </section>
+      <ul className="mt-8 grid gap-3 sm:grid-cols-2">
+        {topics.map((topic) => (
+          <li key={topic.slug}>
+            <Link
+              href={`/${topic.slug}/`}
+              className="group block h-full rounded-xl border border-border-base bg-bg-raised p-4 transition-colors hover:border-border-strong"
+              style={{ boxShadow: "var(--shadow-card)" }}
+            >
+              <div className="flex items-baseline justify-between gap-3">
+                <h2 className="font-semibold tracking-tight group-hover:text-accent">
+                  {topic.title}
+                </h2>
+                <span className="font-mono text-[11px] text-fg-faint">
+                  {topic.questions.length}
+                </span>
+              </div>
+              <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>
+            </Link>
+          </li>
+        ))}
+      </ul>
     </main>
   );
 }

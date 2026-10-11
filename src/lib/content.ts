@@ -7,45 +7,38 @@ const TOPIC_FILE = "_topic.mdx";
 
 export type Difficulty = "easy" | "medium" | "hard";
 
-export interface AlgoMeta {
+/** One problem to attempt from memory. Crux and code live in the body, hidden. */
+export interface Question {
   slug: string;
   topicSlug: string;
   title: string;
-  oneLiner: string;
+  /** One or two lines. Enough to attempt it, never enough to give it away. */
+  statement: string;
+  /** Tiny concrete case, shown with the statement. */
+  example?: string;
   difficulty: Difficulty;
-  /** Headline time complexity, e.g. "O(n log n)". */
   time: string;
-  /** Headline auxiliary space, e.g. "O(1)". */
   space: string;
-  /** Short reason the headline bound is what it is — shown in comparison tables. */
-  timeNote?: string;
-  spaceNote?: string;
-  tags: string[];
-  prerequisites: string[];
   order: number;
+  /** Rendered inside the card: <Crux> and <Code>, both collapsed. */
+  body: string;
 }
 
 export interface TopicMeta {
   slug: string;
   title: string;
   oneLiner: string;
-  /** One-sentence answer to "when do I reach for this?" — shown on the home grid. */
-  trigger: string;
   order: number;
 }
 
 export interface Topic extends TopicMeta {
-  algos: AlgoMeta[];
-}
-
-export interface Doc<T> {
-  meta: T;
+  /** Rules + template. Kept short by design. */
   body: string;
+  questions: Question[];
 }
 
-function readMdx(filePath: string) {
-  const raw = fs.readFileSync(filePath, "utf8");
-  return matter(raw);
+function read(filePath: string) {
+  return matter(fs.readFileSync(filePath, "utf8"));
 }
 
 function topicDirs(): string[] {
@@ -56,49 +49,40 @@ function topicDirs(): string[] {
     .map((e) => e.name);
 }
 
-function algoFiles(topicSlug: string): string[] {
+function loadQuestions(topicSlug: string): Question[] {
   const dir = path.join(CONTENT_ROOT, topicSlug);
   return fs
     .readdirSync(dir)
     .filter((f) => f.endsWith(".mdx") && f !== TOPIC_FILE)
-    .sort();
-}
-
-function toAlgoMeta(topicSlug: string, file: string, data: Record<string, unknown>): AlgoMeta {
-  return {
-    slug: file.replace(/\.mdx$/, ""),
-    topicSlug,
-    title: String(data.title ?? file),
-    oneLiner: String(data.oneLiner ?? ""),
-    difficulty: (data.difficulty as Difficulty) ?? "medium",
-    time: String(data.time ?? "—"),
-    space: String(data.space ?? "—"),
-    timeNote: data.timeNote ? String(data.timeNote) : undefined,
-    spaceNote: data.spaceNote ? String(data.spaceNote) : undefined,
-    tags: (data.tags as string[]) ?? [],
-    prerequisites: (data.prerequisites as string[]) ?? [],
-    order: Number(data.order ?? 999),
-  };
+    .map((file) => {
+      const { data, content } = read(path.join(dir, file));
+      return {
+        slug: file.replace(/\.mdx$/, ""),
+        topicSlug,
+        title: String(data.title ?? file),
+        statement: String(data.statement ?? ""),
+        example: data.example ? String(data.example) : undefined,
+        difficulty: (data.difficulty as Difficulty) ?? "medium",
+        time: String(data.time ?? "—"),
+        space: String(data.space ?? "—"),
+        order: Number(data.order ?? 999),
+        body: content,
+      };
+    })
+    .sort((a, b) => a.order - b.order);
 }
 
 export function getTopics(): Topic[] {
   return topicDirs()
     .map((slug) => {
-      const { data } = readMdx(path.join(CONTENT_ROOT, slug, TOPIC_FILE));
-      const algos = algoFiles(slug)
-        .map((file) => {
-          const { data: algoData } = readMdx(path.join(CONTENT_ROOT, slug, file));
-          return toAlgoMeta(slug, file, algoData);
-        })
-        .sort((a, b) => a.order - b.order);
-
+      const { data, content } = read(path.join(CONTENT_ROOT, slug, TOPIC_FILE));
       return {
         slug,
         title: String(data.title ?? slug),
         oneLiner: String(data.oneLiner ?? ""),
-        trigger: String(data.trigger ?? ""),
         order: Number(data.order ?? 999),
-        algos,
+        body: content,
+        questions: loadQuestions(slug),
       };
     })
     .sort((a, b) => a.order - b.order);
@@ -108,30 +92,40 @@ export function getTopic(slug: string): Topic | undefined {
   return getTopics().find((t) => t.slug === slug);
 }
 
-export function getTopicDoc(slug: string): Doc<TopicMeta> {
-  const { data, content } = readMdx(path.join(CONTENT_ROOT, slug, TOPIC_FILE));
-  return {
-    meta: {
-      slug,
-      title: String(data.title ?? slug),
-      oneLiner: String(data.oneLiner ?? ""),
-      trigger: String(data.trigger ?? ""),
-      order: Number(data.order ?? 999),
-    },
-    body: content,
-  };
+/** Flat index for the Cmd+K palette — topics and questions in one list. */
+export interface SearchEntry {
+  kind: "topic" | "question";
+  title: string;
+  topicTitle: string;
+  href: string;
+  hint?: string;
 }
 
-export function getAlgoDoc(topicSlug: string, algoSlug: string): Doc<AlgoMeta> {
-  const file = `${algoSlug}.mdx`;
-  const { data, content } = readMdx(path.join(CONTENT_ROOT, topicSlug, file));
-  return { meta: toAlgoMeta(topicSlug, file, data), body: content };
+export function getSearchIndex(): SearchEntry[] {
+  const out: SearchEntry[] = [];
+  for (const topic of getTopics()) {
+    out.push({
+      kind: "topic",
+      title: topic.title,
+      topicTitle: topic.title,
+      href: `/${topic.slug}/`,
+      hint: topic.oneLiner,
+    });
+    for (const q of topic.questions) {
+      out.push({
+        kind: "question",
+        title: q.title,
+        topicTitle: topic.title,
+        href: `/${topic.slug}/#${q.slug}`,
+        hint: q.statement,
+      });
+    }
+  }
+  return out;
 }
 
-/** Previous / next algorithm within the same topic, for footer navigation. */
-export function getAlgoSiblings(topicSlug: string, algoSlug: string) {
-  const topic = getTopic(topicSlug);
-  if (!topic) return { prev: undefined, next: undefined };
-  const i = topic.algos.findIndex((a) => a.slug === algoSlug);
-  return { prev: topic.algos[i - 1], next: topic.algos[i + 1] };
+export function getTopicNeighbours(slug: string) {
+  const topics = getTopics();
+  const i = topics.findIndex((t) => t.slug === slug);
+  return { prev: topics[i - 1], next: topics[i + 1] };
 }
