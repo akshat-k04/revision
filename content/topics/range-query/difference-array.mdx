@@ -12,13 +12,13 @@ store changes instead of values.
 </UseWhen>
 
 You start with an array of zeros of length `n` and are given `q` operations
-`(l, r, v)`, each meaning "add `v` to every element in `a[l..r]`". After all operations, return the
+`(l, r, value)`, each meaning "add `value` to every element in `a[l..r]`". After all operations, return the
 final array.
 
 <Spec
-  input="n, then q operations (l, r, v)"
+  input="n, then q operations (l, r, value)"
   output="the array after every range add has been applied"
-  limits="1 ≤ n, q ≤ 1e5 · |v| ≤ 1e9 (needs 64-bit)"
+  limits="1 ≤ n, q ≤ 1e5 · |value| ≤ 1e9 (needs 64-bit)"
 />
 
 <Example>
@@ -36,14 +36,14 @@ final array:  [3, 5, 5, 2, 2]
 
 1. Applying a range add directly is `O(r-l+1)`. With `q` ops that's `O(nq)`. Too slow — so don't
    store values, store **where the value changes**.
-2. Adding `v` to `[l, r]` is two events: "`+v` begins at `l`" and "`+v` stops after `r`". So
-   `d[l] += v` and `d[r+1] -= v`. That's `O(1)` per op, and `r+1` is why `d` has `n+1` slots.
+2. Adding `value` to `[l, r]` is two events: "it begins at `l`" and "it stops after `r`". So
+   `d[l] += value` and `d[r+1] -= value`. That's `O(1)` per op, and `r+1` is why `d` has `n+1` slots.
 3. The real value at index `i` is the running total of all events up to `i` — so one prefix-sum
    pass over `d` rebuilds the array.
 4. Note it is exactly prefix sum run backwards: prefix sum turns values into cumulative sums,
    difference array turns cumulative edits back into values.
 
-Needs an inverse (a `-v` to cancel the `+v`), so this is add/xor only — not min or max.
+Needs an inverse (a `-value` to cancel the `+value`), so this is add/xor only — not min or max.
 
 `O(1)` per update · `O(n)` single finalise pass
 
@@ -57,9 +57,9 @@ struct Diff {
 
     Diff(int n) : d(n + 1, 0) {}                 // n+1: r+1 may be n
 
-    void add(int l, int r, long long v) {        // inclusive
-        d[l] += v;
-        d[r + 1] -= v;                           // stop contributing after r
+    void add(int l, int r, long long value) {        // inclusive
+        d[l] += value;
+        d[r + 1] -= value;                           // stop contributing after r
     }
     vector<long long> finalise() {               // call once, after all adds
         vector<long long> a(d.size() - 1);

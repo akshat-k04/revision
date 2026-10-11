@@ -11,11 +11,11 @@ space: "O(n)"
 sum". Anything a Fenwick can't do. If the op is just sum, a BIT is shorter.
 </UseWhen>
 
-Maintain an array under `update(i, v)` which sets `a[i] = v`, and `query(l, r)` which returns the
+Maintain an array under `update(i, treeIndx)` which sets `a[i] = treeIndx`, and `query(l, r)` which returns the
 minimum of `a[l..r]`.
 
 <Spec
-  input="a[0..n-1], then q operations: update(i, v) or query(l, r)"
+  input="a[0..n-1], then q operations: update(i, treeIndx) or query(l, r)"
   output="the minimum for each query, reflecting all earlier updates"
   limits="1 ≤ n, q ≤ 1e5"
 />
@@ -34,15 +34,15 @@ query(0, 2)   -> 5
 
 <Logic>
 
-1. Recursively halve the array. Node `v` owns `[lo, hi]`; its children own the two halves. Store
-   the tree in a flat array: children of `v` are `2v` and `2v+1`. Size it **`4n`** — the recursion
+1. Recursively halve the array. Node `treeIndx` owns `[ini, end]`; its children own the two halves. Store
+   the tree in a flat array: children of `treeIndx` are `2*treeIndx` and `2*treeIndx+1`. Size it **`4n`** — the recursion
    can land on an unbalanced level, and `2n` is not always enough.
 2. Build bottom-up by recursion: a leaf holds its element, an internal node holds
    `merge(left, right)`. That `merge` is the only thing that varies between a sum tree, a min tree
    and a gcd tree.
 3. **Query has exactly three cases.** Memorise these, everything else follows:
    - node range **disjoint** from `[l, r]` → return `IDENT`, contribute nothing
-   - node range **fully inside** `[l, r]` → return `t[v]`, don't descend
+   - node range **fully inside** `[l, r]` → return `t[treeIndx]`, don't descend
    - **partial** overlap → recurse both children and merge
 4. Why it's `O(log n)`: on each level at most two nodes are partial; every other node either
    terminates immediately or is fully contained. So you touch `O(1)` nodes per level.
@@ -60,40 +60,43 @@ query(0, 2)   -> 5
 ```cpp
 struct SegTree {
     int n;
-    vector<long long> t;
+    vector<long long> t;                                   // the tree array
 
     static long long merge(long long a, long long b) { return min(a, b); }
-    static constexpr long long IDENT = LLONG_MAX;      // merge(x, IDENT) == x
+    static constexpr long long IDENT = LLONG_MAX;          // merge(x, IDENT) == x
 
     SegTree(const vector<long long>& a) : n(a.size()), t(4 * n) { build(1, 0, n - 1, a); }
 
-    void build(int v, int lo, int hi, const vector<long long>& a) {
-        if (lo == hi) { t[v] = a[lo]; return; }
-        int mid = (lo + hi) / 2;
-        build(2 * v, lo, mid, a);
-        build(2 * v + 1, mid + 1, hi, a);
-        t[v] = merge(t[2 * v], t[2 * v + 1]);           // pull up
+    // treeIndx = node's slot in t   ·   [ini, end] = the range that node owns
+    void build(int treeIndx, int ini, int end, const vector<long long>& a) {
+        if (ini == end) { t[treeIndx] = a[ini]; return; }
+        int mid = (ini + end) / 2;
+        build(2 * treeIndx,     ini,     mid, a);
+        build(2 * treeIndx + 1, mid + 1, end, a);
+        t[treeIndx] = merge(t[2 * treeIndx], t[2 * treeIndx + 1]);      // pull up
     }
 
-    void update(int v, int lo, int hi, int pos, long long val) {
-        if (lo == hi) { t[v] = val; return; }
-        int mid = (lo + hi) / 2;
-        if (pos <= mid) update(2 * v, lo, mid, pos, val);
-        else            update(2 * v + 1, mid + 1, hi, pos, val);
-        t[v] = merge(t[2 * v], t[2 * v + 1]);           // re-merge the path
+    // indx = position in the ORIGINAL array (not in t)
+    void update(int treeIndx, int ini, int end, int indx, long long value) {
+        if (ini == end) { t[treeIndx] = value; return; }
+        int mid = (ini + end) / 2;
+        if (indx <= mid) update(2 * treeIndx,     ini,     mid, indx, value);
+        else             update(2 * treeIndx + 1, mid + 1, end, indx, value);
+        t[treeIndx] = merge(t[2 * treeIndx], t[2 * treeIndx + 1]);      // re-merge the path
     }
 
-    long long query(int v, int lo, int hi, int l, int r) {
-        if (r < lo || hi < l)   return IDENT;           // 1. disjoint
-        if (l <= lo && hi <= r) return t[v];            // 2. contained
-        int mid = (lo + hi) / 2;                        // 3. partial
-        return merge(query(2 * v, lo, mid, l, r),
-                     query(2 * v + 1, mid + 1, hi, l, r));
+    // [l, r] = the range being ASKED about, [ini, end] = the range this node owns
+    long long query(int treeIndx, int ini, int end, int l, int r) {
+        if (r < ini || end < l)   return IDENT;             // 1. disjoint
+        if (l <= ini && end <= r) return t[treeIndx];       // 2. contained
+        int mid = (ini + end) / 2;                          // 3. partial
+        return merge(query(2 * treeIndx,     ini,     mid, l, r),
+                     query(2 * treeIndx + 1, mid + 1, end, l, r));
     }
 
     // convenience wrappers so callers don't pass (1, 0, n-1) every time
-    void update(int pos, long long val) { update(1, 0, n - 1, pos, val); }
-    long long query(int l, int r)       { return query(1, 0, n - 1, l, r); }
+    void update(int indx, long long value) { update(1, 0, n - 1, indx, value); }
+    long long query(int l, int r)          { return query(1, 0, n - 1, l, r); }
 };
 ```
 

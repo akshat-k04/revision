@@ -64,9 +64,9 @@ long long countInversions(const vector<int>& a) {
 
     // 2. right to left: count already-seen values strictly smaller
     for (int i = (int)a.size() - 1; i >= 0; --i) {
-        int r = lower_bound(sorted.begin(), sorted.end(), a[i]) - sorted.begin();
-        if (r > 0) inv += bit.prefix(r - 1);        // strictly smaller ⇒ r-1
-        bit.update(r, 1);                           // mark a[i] as seen
+        int rnk = lower_bound(sorted.begin(), sorted.end(), a[i]) - sorted.begin();
+        if (rnk > 0) inv += bit.prefix(rnk - 1);      // strictly smaller ⇒ rnk-1
+        bit.update(rnk, 1);                          // mark a[i] as seen
     }
     return inv;
 }

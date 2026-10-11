@@ -114,6 +114,20 @@ f = [4, 5, 6]
 | `<Fails>` / `<Fail>` | Where the technique breaks. Each `<Fail>` states the problem, names the tempting rule, and gives a concrete counterexample. |
 | `<Note>` | One-line aside. |
 
+## Naming in code samples
+
+Single letters that aren't obvious get spelled out, so a sample reads without decoding:
+
+| Name | Means |
+| --- | --- |
+| `treeIndx` | the node's slot in the segment-tree array `t` (children `2*treeIndx`, `2*treeIndx+1`) |
+| `ini`, `end` | the range **that node owns** |
+| `l`, `r` | the range **being asked about** — deliberately different letters from `ini`/`end` |
+| `indx` | a position in the **original** array, never in `t` |
+| `value` | a value being written or added |
+
+`add` stays `add` in lazy propagation — it names the operation, which `value` would lose.
+
 ## Authoring notes
 
 - MDX reads `{` and `<` in prose as JSX. Write `` `a < b` `` in backticks. No restriction inside

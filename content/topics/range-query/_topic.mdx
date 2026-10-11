@@ -45,32 +45,36 @@ Three words carry that table:
 
 ```cpp
 // Point update, range query. Change ONLY merge() and IDENT.
+//   treeIndx = this node's slot in t      [ini, end] = the range this node owns
+//   indx     = position in the original array        [l, r] = the range being asked about
 struct SegTree {
     int n; vector<long long> t;
 
     static long long merge(long long a, long long b) { return a + b; }
-    static constexpr long long IDENT = 0;            // merge(x, IDENT) == x
+    static constexpr long long IDENT = 0;              // merge(x, IDENT) == x
 
-    SegTree(const vector<long long>& a) : n(a.size()), t(4 * n) { build(1, 0, n-1, a); }
+    SegTree(const vector<long long>& a) : n(a.size()), t(4 * n) { build(1, 0, n - 1, a); }
 
-    void build(int v, int lo, int hi, const vector<long long>& a) {
-        if (lo == hi) { t[v] = a[lo]; return; }
-        int mid = (lo + hi) / 2;
-        build(2*v, lo, mid, a);  build(2*v+1, mid+1, hi, a);
-        t[v] = merge(t[2*v], t[2*v+1]);              // pull up
+    void build(int treeIndx, int ini, int end, const vector<long long>& a) {
+        if (ini == end) { t[treeIndx] = a[ini]; return; }
+        int mid = (ini + end) / 2;
+        build(2 * treeIndx,     ini,     mid, a);
+        build(2 * treeIndx + 1, mid + 1, end, a);
+        t[treeIndx] = merge(t[2 * treeIndx], t[2 * treeIndx + 1]);   // pull up
     }
-    void update(int v, int lo, int hi, int pos, long long val) {
-        if (lo == hi) { t[v] = val; return; }
-        int mid = (lo + hi) / 2;
-        if (pos <= mid) update(2*v, lo, mid, pos, val);
-        else            update(2*v+1, mid+1, hi, pos, val);
-        t[v] = merge(t[2*v], t[2*v+1]);              // pull up
+    void update(int treeIndx, int ini, int end, int indx, long long value) {
+        if (ini == end) { t[treeIndx] = value; return; }
+        int mid = (ini + end) / 2;
+        if (indx <= mid) update(2 * treeIndx,     ini,     mid, indx, value);
+        else             update(2 * treeIndx + 1, mid + 1, end, indx, value);
+        t[treeIndx] = merge(t[2 * treeIndx], t[2 * treeIndx + 1]);   // pull up
     }
-    long long query(int v, int lo, int hi, int l, int r) {
-        if (r < lo || hi < l)   return IDENT;        // disjoint  → contributes nothing
-        if (l <= lo && hi <= r) return t[v];         // contained → take the node whole
-        int mid = (lo + hi) / 2;                     // partial   → split
-        return merge(query(2*v, lo, mid, l, r), query(2*v+1, mid+1, hi, l, r));
+    long long query(int treeIndx, int ini, int end, int l, int r) {
+        if (r < ini || end < l)   return IDENT;        // disjoint  → contributes nothing
+        if (l <= ini && end <= r) return t[treeIndx];  // contained → take the node whole
+        int mid = (ini + end) / 2;                     // partial   → split
+        return merge(query(2 * treeIndx,     ini,     mid, l, r),
+                     query(2 * treeIndx + 1, mid + 1, end, l, r));
     }
 };
 ```
