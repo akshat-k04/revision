@@ -6,83 +6,99 @@ order: 1
 oneLiner: "Two questions pick the structure: does it update, and is the operation invertible?"
 ---
 
-## Rules
-
-<Rules>
-<Rule>
-**Two questions decide everything.** Does the array change? Is the operation invertible? Answer
-those and the structure is forced — see the table below. Never start by picking a segment tree.
-</Rule>
-<Rule>
-**The merge function _is_ the segment tree.** Build, query and update never change. Swap `merge`
-and its identity and you have a different structure: `+`/`0` for sum, `min`/`+inf` for minimum,
-`gcd`/`0` for gcd.
-</Rule>
-<Rule>
-**Range update means lazy.** Push the pending tag down before recursing past a node, pull the
-children back up after. A tag you forget to push is the only way lazy propagation ever breaks.
-</Rule>
-</Rules>
-
 ## Pick the structure
 
-| Updates? | Operation | Structure | Build | Query | Update |
-| --- | --- | --- | --- | --- | --- |
-| none | invertible — sum, xor | prefix array | `O(n)` | `O(1)` | — |
-| none | idempotent — min, max, gcd | sparse table | `O(n log n)` | `O(1)` | — |
-| point | invertible — sum, xor | Fenwick (BIT) | `O(n log n)` | `O(log n)` | `O(log n)` |
-| point | any associative | segment tree | `O(n)` | `O(log n)` | `O(log n)` |
-| range | any associative | segment tree + lazy | `O(n)` | `O(log n)` | `O(log n)` |
-| range add, point read | any group | difference array | `O(n)` | `O(1)` after one pass | `O(1)` |
+| Updates? | Operation | Structure | Build | Query | Update | Space |
+| --- | --- | --- | --- | --- | --- | --- |
+| none | invertible — sum, xor | prefix array | `O(n)` | `O(1)` | — | `O(n)` |
+| none | idempotent — min, max, gcd | sparse table | `O(n log n)` | `O(1)` | — | `O(n log n)` |
+| point | invertible — sum, xor | Fenwick (BIT) | `O(n)` | `O(log n)` | `O(log n)` | `O(n)` |
+| point | any associative | segment tree | `O(n)` | `O(log n)` | `O(log n)` | `O(4n)` |
+| range | any associative | segment tree + lazy | `O(n)` | `O(log n)` | `O(log n)` | `O(8n)` |
+| range add, point read | any group | difference array | `O(n)` | `O(1)` after one pass | `O(1)` | `O(n)` |
+| fixed-length sliding window | min, max | **monotonic deque** | — | `O(1)` amortised | `O(1)` amortised | `O(k)` |
 
-Three words carry that table:
+The last row is the one people miss: if the range is a **fixed-length window that only moves
+right**, a sparse table works but is wasteful. A monotonic deque does the whole sweep in `O(n)`
+with no preprocessing. *(Covered properly in Stack, Queue & Deque — it lives here too because this
+is where you'll be looking for it.)*
+
+Three words carry the rest of the table:
 
 - **Invertible** — there's a minus, so `f(l..r) = f(0..r) ⊖ f(0..l-1)`. Sum, xor. Min and max are not.
 - **Idempotent** — `f(x,x) = x`, so overlapping blocks are harmless. Min, max, gcd, and, or. Sum is not.
 - **Associative** — `f(f(a,b),c) = f(a,f(b,c))`. All a segment tree needs. Almost everything is.
 
-## Template
+## Templates
 
 ```cpp
-// Point update, range query. Change ONLY merge() and IDENT.
-//   treeIndx = this node's slot in t      [ini, end] = the range this node owns
-//   indx     = position in the original array        [l, r] = the range being asked about
+// ── SEGMENT TREE ── point update, range query. Change ONLY merge() and IDENT.
+//
+//    treeIndx = this node's slot in t         [ini, end] = range this node OWNS
+//    indx     = position in the original array   [l, r]  = range being ASKED about
+//
 struct SegTree {
     int n; vector<long long> t;
 
     static long long merge(long long a, long long b) { return a + b; }
-    static constexpr long long IDENT = 0;              // merge(x, IDENT) == x
+    static constexpr long long IDENT = 0;          // merge(x, IDENT) == x, so a
+                                                   // non-contributing node returns it
 
     SegTree(const vector<long long>& a) : n(a.size()), t(4 * n) { build(1, 0, n - 1, a); }
 
     void build(int treeIndx, int ini, int end, const vector<long long>& a) {
-        if (ini == end) { t[treeIndx] = a[ini]; return; }
-        int mid = (ini + end) / 2;
-        build(2 * treeIndx,     ini,     mid, a);
-        build(2 * treeIndx + 1, mid + 1, end, a);
-        t[treeIndx] = merge(t[2 * treeIndx], t[2 * treeIndx + 1]);   // pull up
+        if (ini == end) {                          // leaf: owns exactly one element
+            t[treeIndx] = a[ini];
+            return;
+        }
+        int mid = (ini + end) / 2;                 // split the range in half
+        build(2 * treeIndx,     ini,     mid, a);  // left child owns  [ini, mid]
+        build(2 * treeIndx + 1, mid + 1, end, a);  // right child owns [mid+1, end]
+        t[treeIndx] = merge(t[2 * treeIndx], t[2 * treeIndx + 1]);
+        // ↑ PULL UP: a parent's answer is always its two children merged
     }
+
     void update(int treeIndx, int ini, int end, int indx, long long value) {
-        if (ini == end) { t[treeIndx] = value; return; }
+        if (ini == end) {                          // reached the leaf holding indx
+            t[treeIndx] = value;
+            return;
+        }
         int mid = (ini + end) / 2;
-        if (indx <= mid) update(2 * treeIndx,     ini,     mid, indx, value);
-        else             update(2 * treeIndx + 1, mid + 1, end, indx, value);
-        t[treeIndx] = merge(t[2 * treeIndx], t[2 * treeIndx + 1]);   // pull up
+        if (indx <= mid) update(2 * treeIndx,     ini,     mid, indx, value);  // it's left
+        else             update(2 * treeIndx + 1, mid + 1, end, indx, value);  // it's right
+        t[treeIndx] = merge(t[2 * treeIndx], t[2 * treeIndx + 1]);
+        // ↑ PULL UP: only nodes on the root→leaf path changed, so only they re-merge
     }
+
     long long query(int treeIndx, int ini, int end, int l, int r) {
-        if (r < ini || end < l)   return IDENT;        // disjoint  → contributes nothing
-        if (l <= ini && end <= r) return t[treeIndx];  // contained → take the node whole
-        int mid = (ini + end) / 2;                     // partial   → split
+
+        // ── NO MATCH ── this node's range is completely outside [l, r].
+        //    It must contribute nothing, so hand back the identity.
+        if (r < ini || end < l) return IDENT;
+
+        // ── COMPLETE MATCH ── this node's range sits entirely inside [l, r].
+        //    t[treeIndx] is already the answer for this whole range,
+        //    so take it and STOP — never descend past a complete match.
+        if (l <= ini && end <= r) return t[treeIndx];
+
+        // ── PARTIAL MATCH ── [l, r] covers only part of this node, so the
+        //    stored value is too much. Split, ask both children, merge
+        //    whatever they report. Each child re-enters the same 3 cases.
+        int mid = (ini + end) / 2;
         return merge(query(2 * treeIndx,     ini,     mid, l, r),
                      query(2 * treeIndx + 1, mid + 1, end, l, r));
     }
+
+    // wrappers so callers never type (1, 0, n-1)
+    void update(int indx, long long value) { update(1, 0, n - 1, indx, value); }
+    long long query(int l, int r)          { return query(1, 0, n - 1, l, r); }
 };
 ```
 
-## Using it
+<Template name="Swapping merge / IDENT" note="sum · min · max · gcd · or · and">
 
 ```cpp
-// Only these two lines move. Everything above stays byte-for-byte identical.
+// Only these two lines move. Everything else stays byte-for-byte identical.
 
 // range sum
 static long long merge(long long a, long long b) { return a + b; }
@@ -96,80 +112,222 @@ static constexpr long long IDENT = LLONG_MAX;      // min(a, INF) == a
 static long long merge(long long a, long long b) { return max(a, b); }
 static constexpr long long IDENT = LLONG_MIN;
 
-// range gcd
-static long long merge(long long a, long long b) { return __gcd(a, b); }
+// range gcd                                      // <numeric>, C++17
+static long long merge(long long a, long long b) { return gcd(a, b); }
 static constexpr long long IDENT = 0;              // gcd(a, 0) == a
+// (__gcd is the GCC-only shorthand you'll see in CP — it does not exist on clang/libc++)
 
 // range OR / AND
 static long long merge(long long a, long long b) { return a | b; }   // IDENT = 0
 static long long merge(long long a, long long b) { return a & b; }   // IDENT = -1 (all ones)
 ```
 
-<Note>
-Get `IDENT` wrong and only the *disjoint* branch misbehaves — queries that happen to align with
-node boundaries still pass. That is why a broken identity survives small tests and dies on the
-judge.
-</Note>
+Pick `IDENT` wrong and only the **no match** branch misbehaves — queries that happen to land on
+node boundaries still pass, so it survives small tests and dies on the judge.
 
-## Where these dies
+</Template>
 
-<Fails>
+<Template name="Lazy propagation" note="range update + range query">
 
-<Fail name="Sparse table for sums" tempting="it's O(1) for min, so use it for sum too">
+```cpp
+// Same 3 query cases as above, plus ONE rule:
+//   a node may be left "owing" an update, recorded in lz[].
+//   Correct the node NOW, correct its children LATER.
+struct LazySeg {
+    int n; vector<long long> t, lz;           // lz[treeIndx] = add this subtree still owes
 
-A sparse table answers `query(l, r)` by merging **two overlapping** blocks of length `2^k` that
-together cover `[l, r]`.
+    LazySeg(const vector<long long>& a) : n(a.size()), t(4 * n), lz(4 * n, 0) {
+        build(1, 0, n - 1, a);
+    }
 
-<Spec
-  input="static array a[1..n], then q queries (l, r)"
-  output="the reduction of a[l..r]"
-  limits="overlap is unavoidable unless r - l + 1 is an exact power of two"
-/>
+    void build(int treeIndx, int ini, int end, const vector<long long>& a) {
+        if (ini == end) { t[treeIndx] = a[ini]; return; }
+        int mid = (ini + end) / 2;
+        build(2 * treeIndx,     ini,     mid, a);
+        build(2 * treeIndx + 1, mid + 1, end, a);
+        t[treeIndx] = t[2 * treeIndx] + t[2 * treeIndx + 1];
+    }
 
-<Example label="Counterexample">
+    void apply(int treeIndx, int ini, int end, long long add) {
+        t[treeIndx]  += add * (end - ini + 1);   // adding `add` to (end-ini+1) elements
+                                                 // raises their SUM by add × length.
+                                                 // For a min-tree this would just be += add.
+        lz[treeIndx] += add;                     // children don't know yet — remember it
+    }
 
-```text
-a = [5, 5, 5]      query(0, 2),  k = log2(3) = 1
+    void push(int treeIndx, int ini, int end) {  // hand the debt down one level
+        if (!lz[treeIndx]) return;               // nothing owed, nothing to do
+        int mid = (ini + end) / 2;
+        apply(2 * treeIndx,     ini,     mid, lz[treeIndx]);
+        apply(2 * treeIndx + 1, mid + 1, end, lz[treeIndx]);
+        lz[treeIndx] = 0;                        // debt settled with the children
+    }
 
-blocks: a[0..1] and a[1..2]   ← index 1 is in BOTH
+    void update(int treeIndx, int ini, int end, int l, int r, long long add) {
+        if (r < ini || end < l) return;                       // NO MATCH
 
-min -> min(5, 5) = 5          correct, min is idempotent
-sum -> 10 + 10  = 20          WRONG, true sum is 15 (a[1] counted twice)
+        if (l <= ini && end <= r) {                           // COMPLETE MATCH
+            apply(treeIndx, ini, end, add);                   // tag it and STOP —
+            return;                                           // this is what makes it O(log n)
+        }
+        push(treeIndx, ini, end);                             // PARTIAL: about to look at
+                                                              // children, so settle up first
+        int mid = (ini + end) / 2;
+        update(2 * treeIndx,     ini,     mid, l, r, add);
+        update(2 * treeIndx + 1, mid + 1, end, l, r, add);
+        t[treeIndx] = t[2 * treeIndx] + t[2 * treeIndx + 1];  // pull up
+    }
+
+    long long query(int treeIndx, int ini, int end, int l, int r) {
+        if (r < ini || end < l)   return 0;                   // NO MATCH (0 = sum's identity)
+        if (l <= ini && end <= r) return t[treeIndx];         // COMPLETE MATCH
+        push(treeIndx, ini, end);                             // PARTIAL: push before descending
+        int mid = (ini + end) / 2;
+        return query(2 * treeIndx,     ini,     mid, l, r)
+             + query(2 * treeIndx + 1, mid + 1, end, l, r);
+    }
+
+    void update(int l, int r, long long add) { update(1, 0, n - 1, l, r, add); }
+    long long query(int l, int r)            { return query(1, 0, n - 1, l, r); }
+};
 ```
 
-</Example>
+Push **before** descending, pull **after** returning. A tag you forget to push is the only way
+lazy propagation ever breaks.
 
-**Why:** idempotence is what makes the double-count harmless. Sum doesn't have it.
-→ use a prefix array (no updates) or a Fenwick tree (point updates).
+</Template>
 
-</Fail>
+<Template name="Fenwick tree (BIT)" note="point update + prefix query, invertible ops only">
 
-<Fail name="Prefix array for minimum" tempting="prefix works for sum, so subtract for min too">
+```cpp
+// Node indx covers a block of length (indx & -indx) ENDING at indx.
+//   indx = 8 (1000) covers 8 elements · 6 (110) covers 2 · 7 (111) covers 1
+struct BIT {
+    int n; vector<long long> t;                // 1-indexed; t[0] unused
 
-You precompute `pre[i] = f(a[0..i])` and answer `f(l..r)` as `pre[r] ⊖ pre[l-1]`.
+    BIT(int n) : n(n), t(n + 1, 0) {}
 
-<Spec
-  input="static array a[1..n], then q queries (l, r)"
-  output="f over a[l..r]"
-  limits="requires f to have an inverse"
-/>
+    void update(int indx, long long value) {   // 0-indexed point add
+        for (++indx; indx <= n; indx += indx & -indx)
+            t[indx] += value;
+        // ↑ walk UP the chain of blocks that CONTAIN indx.
+        //   += lowest-set-bit jumps to the next bigger block covering it.
+        //   Miss one and every later query is wrong.
+    }
 
-<Example label="Counterexample">
+    long long prefix(int indx) const {         // sum of a[0..indx]
+        long long s = 0;
+        for (++indx; indx > 0; indx -= indx & -indx)
+            s += t[indx];
+        return s;
+        // ↑ peel the lowest set bit to walk LEFT through DISJOINT blocks
+        //   that exactly tile [1..indx]. One step per set bit ⇒ ≤ log n.
+    }
 
-```text
-a = [1, 9, 9]
+    long long range(int l, int r) const {      // needs the inverse ⇒ sum/xor only,
+        return prefix(r) - (l ? prefix(l - 1) : 0);   // never min or max
+    }
+};
 
-pre_min = [1, 1, 1]
-query(1, 2) wants min(9, 9) = 9
-but pre_min[2] and pre_min[0] are both 1 — the 1 at index 0
-has already swallowed everything. No subtraction recovers 9.
+// O(n) build instead of n separate updates
+BIT build(const vector<int>& a) {
+    BIT b(a.size());
+    for (size_t i = 0; i < a.size(); ++i) b.t[i + 1] += a[i];
+    for (int i = 1; i <= b.n; ++i) {
+        int parent = i + (i & -i);             // the block that contains block i
+        if (parent <= b.n) b.t[parent] += b.t[i];
+    }
+    return b;
+}
 ```
 
-</Example>
+The two loops are mirror images: `-=` walks left through disjoint blocks, `+=` walks up through
+covering blocks.
 
-**Why:** min has no inverse — information is destroyed, not accumulated.
-→ sparse table (static) or segment tree (with updates).
+</Template>
 
-</Fail>
+<Template name="Sparse table" note="static array, idempotent ops, O(1) query">
 
-</Fails>
+```cpp
+// Any range is covered by TWO OVERLAPPING blocks of length 2^k.
+// The overlap is only safe because min(x, x) == x — that is the whole precondition.
+struct SparseTable {
+    vector<vector<int>> t;                     // t[k][i] = min over a[i .. i+2^k-1]
+    vector<int> lg;
+
+    SparseTable(const vector<int>& a) {
+        int n = a.size();
+        lg.assign(n + 1, 0);
+        for (int i = 2; i <= n; ++i) lg[i] = lg[i / 2] + 1;   // integer log — never pow(),
+                                                              // it returns a double
+        int LOG = lg[n] + 1;
+        t.assign(LOG, vector<int>(n));
+        t[0] = a;                              // level 0 = blocks of length 1 = the array
+
+        for (int k = 1; k < LOG; ++k)
+            for (int i = 0; i + (1 << k) <= n; ++i)
+                t[k][i] = min(t[k - 1][i],                     // left  half, length 2^(k-1)
+                              t[k - 1][i + (1 << (k - 1))]);   // right half, length 2^(k-1)
+                // ↑ one block of length 2^k = two blocks of length 2^(k-1)
+    }
+
+    int query(int l, int r) const {
+        int k = lg[r - l + 1];                 // biggest power of two that fits
+        return min(t[k][l],                    // block anchored at the LEFT end
+                   t[k][r - (1 << k) + 1]);    // block anchored at the RIGHT end
+        // ↑ together they cover [l, r] with an overlap in the middle.
+        //   Fine for min/max/gcd. For SUM this double-counts — use prefix or BIT.
+    }
+};
+```
+
+</Template>
+
+<Template name="Prefix sum & difference array" note="the two O(1) tricks, inverses of each other">
+
+```cpp
+// ── PREFIX SUM ── static array, answer range sums in O(1).
+struct Prefix {
+    vector<long long> pre;                     // pre[i] = sum of the FIRST i elements
+
+    Prefix(const vector<int>& a) : pre(a.size() + 1, 0) {
+        for (size_t i = 0; i < a.size(); ++i)
+            pre[i + 1] = pre[i] + a[i];
+        // ↑ size n+1 with pre[0] = 0 is what removes the l == 0 special case
+    }
+    long long query(int l, int r) const {
+        return pre[r + 1] - pre[l];            // everything up to r, minus everything before l
+    }
+    // xor variant: ^ is its own inverse, so both operators become ^
+    //     pre[i + 1] = pre[i] ^ a[i];        query -> pre[r + 1] ^ pre[l];
+};
+
+
+// ── DIFFERENCE ARRAY ── the exact inverse: many range ADDS, read once at the end.
+struct Diff {
+    vector<long long> d;
+
+    Diff(int n) : d(n + 1, 0) {}               // n+1 because r+1 can be n
+
+    void add(int l, int r, long long value) {  // O(1) instead of O(r-l+1)
+        d[l]     += value;                     // "+value starts here"
+        d[r + 1] -= value;                     // "…and stops after r"
+    }
+    vector<long long> finalise() {             // ONE pass, after all adds are queued
+        vector<long long> a(d.size() - 1);
+        long long run = 0;
+        for (size_t i = 0; i < a.size(); ++i) { run += d[i]; a[i] = run; }
+        return a;                              // running total of the edits = the values
+    }
+};
+
+// example
+//   n = 5,  add(0,2,+3), add(1,4,+2)
+//   d       = [3, 2, 0, 0, -3, -2]
+//   finalise -> [3, 5, 5, 2, 2]
+```
+
+Prefix sum turns values into cumulative sums; the difference array turns cumulative edits back
+into values. Both need an inverse, so both are add/xor only.
+
+</Template>

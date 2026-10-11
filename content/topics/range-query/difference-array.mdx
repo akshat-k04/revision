@@ -1,6 +1,6 @@
 ---
 title: Difference Array
-order: 2
+order: 1
 difficulty: easy
 time: "O(1) update · O(n) finalise"
 space: "O(n)"
@@ -52,22 +52,13 @@ Needs an inverse (a `-value` to cancel the `+value`), so this is add/xor only �
 <Code>
 
 ```cpp
-struct Diff {
-    vector<long long> d;
-
-    Diff(int n) : d(n + 1, 0) {}                 // n+1: r+1 may be n
-
-    void add(int l, int r, long long value) {        // inclusive
-        d[l] += value;
-        d[r + 1] -= value;                           // stop contributing after r
-    }
-    vector<long long> finalise() {               // call once, after all adds
-        vector<long long> a(d.size() - 1);
-        long long run = 0;
-        for (size_t i = 0; i < a.size(); ++i) { run += d[i]; a[i] = run; }
-        return a;
-    }
-};
+// `Diff` is in the templates above — the solution is just usage.
+vector<long long> applyAll(int n, const vector<array<long long, 3>>& ops) {
+    Diff d(n);
+    for (auto& op : ops)
+        d.add((int)op[0], (int)op[1], op[2]);   // O(1) each, nothing touched in between
+    return d.finalise();                        // ONE prefix pass turns edits into values
+}
 ```
 
 </Code>

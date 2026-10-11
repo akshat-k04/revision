@@ -1,6 +1,6 @@
 ---
 title: Count Inversions
-order: 8
+order: 3
 difficulty: medium
 time: "O(n log n)"
 space: "O(n)"
@@ -52,7 +52,7 @@ generalises better — swap the query and you get "count greater", "count in a r
 <Code>
 
 ```cpp
-// needs the BIT from the Fenwick card
+// needs the BIT from the Fenwick template above
 long long countInversions(const vector<int>& a) {
     // 1. coordinate compress: value -> rank in [0, m)
     vector<int> sorted = a;

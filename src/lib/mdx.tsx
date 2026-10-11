@@ -7,7 +7,7 @@ import { mdxComponents } from "@/components/mdx";
 
 const prettyCodeOptions: PrettyCodeOptions = {
   // Dual themes — CSS in globals.css picks one via --shiki-light / --shiki-dark.
-  theme: { light: "github-light", dark: "github-dark-dimmed" },
+  theme: { light: "github-light", dark: "github-dark" },
   defaultLang: "cpp",
   keepBackground: false,
 };

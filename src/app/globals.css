@@ -9,9 +9,9 @@
    redefine tokens, never introduce new ones.
    --------------------------------------------------------------- */
 :root {
-  --bg: #fbfbfd;
+  --bg: #f4f6fa;
   --bg-raised: #ffffff;
-  --bg-sunken: #f2f3f7;
+  --bg-sunken: #e9ecf3;
   --fg: #16181d;
   --fg-muted: #5b6273;
   --fg-faint: #8b92a4;
@@ -43,14 +43,14 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not(.light) {
-    --bg: #0d0f14;
-    --bg-raised: #14171e;
-    --bg-sunken: #0a0c10;
-    --fg: #e7e9ef;
-    --fg-muted: #9aa2b4;
-    --fg-faint: #6b7385;
-    --border: #232733;
-    --border-strong: #353b4b;
+    --bg: #171b23;
+    --bg-raised: #1e222c;
+    --bg-sunken: #0a0c11;
+    --fg: #eceef4;
+    --fg-muted: #a4acbe;
+    --fg-faint: #767e91;
+    --border: #2b3140;
+    --border-strong: #3d4455;
 
     --accent: #8b87ff;
     --accent-fg: #11131a;
@@ -77,14 +77,14 @@
 }
 
 :root.dark {
-  --bg: #0d0f14;
-  --bg-raised: #14171e;
-  --bg-sunken: #0a0c10;
-  --fg: #e7e9ef;
-  --fg-muted: #9aa2b4;
-  --fg-faint: #6b7385;
-  --border: #232733;
-  --border-strong: #353b4b;
+  --bg: #171b23;
+  --bg-raised: #1e222c;
+  --bg-sunken: #0a0c11;
+  --fg: #eceef4;
+  --fg-muted: #a4acbe;
+  --fg-faint: #767e91;
+  --border: #2b3140;
+  --border-strong: #3d4455;
 
   --accent: #8b87ff;
   --accent-fg: #11131a;
@@ -175,12 +175,18 @@ code[data-theme] span {
   }
 }
 
+figure[data-rehype-pretty-code-figure] {
+  border: 1px solid var(--border-strong);
+  border-radius: 0.5rem;
+  overflow: hidden;
+}
+
 figure[data-rehype-pretty-code-figure] pre {
-  padding: 1rem 0;
+  padding: 0.9rem 0;
   overflow-x: auto;
   background: var(--bg-sunken);
   font-size: 0.8125rem;
-  line-height: 1.75;
+  line-height: 1.7;
 }
 
 figure[data-rehype-pretty-code-figure] code {

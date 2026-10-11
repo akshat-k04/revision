@@ -72,6 +72,37 @@ export function UseWhen({ children }: { children: ReactNode }) {
   );
 }
 
+/** A named, collapsible code template on a topic page. */
+export function Template({
+  name,
+  note,
+  children,
+  open = false,
+}: {
+  name: string;
+  note?: string;
+  children: ReactNode;
+  open?: boolean;
+}) {
+  return (
+    <details
+      open={open}
+      className="group/tpl my-2.5 overflow-hidden rounded-lg border border-border-base bg-bg-raised"
+    >
+      <summary className="flex cursor-pointer list-none flex-wrap items-baseline gap-x-3 gap-y-1 px-4 py-2.5 select-none marker:content-none hover:bg-bg-sunken/50">
+        <span aria-hidden className="text-accent transition-transform group-open/tpl:rotate-90">
+          ▸
+        </span>
+        <span className="font-semibold tracking-tight">{name}</span>
+        {note && <span className="font-mono text-[11px] text-fg-faint">{note}</span>}
+      </summary>
+      <div className="border-t border-border-base px-4 py-3 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_figure]:my-0">
+        {children}
+      </div>
+    </details>
+  );
+}
+
 /* ------------------------------------------------------------------ *
  * Topic page furniture
  * ------------------------------------------------------------------ */
@@ -217,6 +248,7 @@ export const mdxComponents: MDXComponents = {
   Crux,
   Logic,
   Code,
+  Template,
   Rules,
   Rule,
   Fails,
