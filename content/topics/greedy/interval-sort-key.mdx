@@ -1,12 +1,27 @@
 ---
-title: Which Sort Key? (interval family)
+title: Which Sort Key? (interval drill)
 order: 6
 difficulty: medium
-statement: "For each objective below, name the sort key and the greedy rule — without looking."
-example: "max non-overlapping · min removals · min arrows to stab all · min rooms\nmerge overlapping · min intervals covering [0,T] · max total VALUE"
 time: "O(n log n)"
 space: "O(1)"
 ---
+
+Same input every time — `n` intervals `(start, end)` — but seven different objectives. For each
+one, name **the sort key and the greedy rule** from memory, and spot the one where greedy fails.
+
+1. **Max non-overlapping** — pick the largest set of intervals that pairwise don't overlap.
+2. **Min removals** — delete the fewest intervals so the remainder don't overlap.
+3. **Min arrows** — fewest points on the line such that every interval contains at least one.
+4. **Min rooms** — fewest resources so that every interval can run.
+5. **Merge** — output the union as a set of disjoint intervals.
+6. **Min cover** — fewest intervals whose union covers all of `[0, T]`.
+7. **Max total value** — each interval carries a value; pick non-overlapping to maximise the sum.
+
+<Spec
+  input="n intervals (start, end); objective 7 adds a value per interval"
+  output="depends on the objective — a count, a set, or a sum"
+  limits="1 ≤ n ≤ 1e5 · coordinates up to 1e9 (watch for overflow)"
+/>
 
 <Crux>
 

@@ -2,11 +2,32 @@
 title: Minimum Platforms
 order: 2
 difficulty: easy
-statement: "Arrival and departure times of n trains. Fewest platforms so no train waits."
-example: "arr 900 940 950 1100 1500 1800\ndep 910 1200 1120 1130 1900 2000  →  3"
 time: "O(n log n)"
 space: "O(1)"
 ---
+
+A railway station has `n` trains scheduled. Train `i` arrives at `arr[i]` and departs at `dep[i]`,
+occupying a platform for that entire closed interval. Two trains can share a platform only if their
+intervals do not overlap — a train arriving exactly when another departs still needs its own.
+
+Return the minimum number of platforms so that **no train ever has to wait**.
+
+<Spec
+  input="n, arrays arr[1..n] and dep[1..n] (times in HHMM or minutes)"
+  output="minimum number of platforms"
+  limits="1 ≤ n ≤ 1e5 · arr[i] ≤ dep[i]"
+/>
+
+<Example>
+
+```text
+arr = [900, 940,  950,  1100, 1500, 1800]
+dep = [910, 1200, 1120, 1130, 1900, 2000]
+
+-> 3        at 11:00 the 940, 950 and 1100 trains are all present
+```
+
+</Example>
 
 <Crux>
 

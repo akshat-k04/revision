@@ -45,16 +45,37 @@ whole file under ~70 lines; if it is growing, the material belongs in a problem'
 
 ### Problem file
 
+The body opens with the **full problem statement** — visible, and complete enough to actually
+attempt. Only `<Crux>` and `<Code>` are hidden.
+
 ```yaml
 ---
 title: Activity Selection
 order: 1
 difficulty: easy          # easy | medium | hard
-statement: "One or two lines. Enough to attempt, never enough to give away."
-example: "(1,4) (3,5) (0,6)  →  3"     # \n for multi-line
 time: "O(n log n)"        # shown only in the recap table, never on the card
 space: "O(1)"
 ---
+
+Prose statement: what you are given, what counts as a conflict, what to return.
+Two to four lines, unambiguous.
+
+<Spec
+  input="n, arrays s[1..n] and f[1..n]"
+  output="maximum count of mutually non-overlapping activities"
+  limits="1 ≤ n ≤ 1e5 · 0 ≤ s[i] ≤ f[i] ≤ 1e9"
+/>
+
+<Example>
+
+```text
+s = [1, 3, 0]
+f = [4, 5, 6]
+
+-> 3
+```
+
+</Example>
 
 <Crux>
 2–4 lines: the rule, why it works, the trap. Then complexity.
@@ -69,23 +90,25 @@ space: "O(1)"
 </Code>
 ```
 
-`<Crux>` and `<Code>` render as collapsed `<details>` — plain HTML, no client JS, nothing revealed
-until clicked.
-
 ## Components
 
 | Component | Use |
 | --- | --- |
+| `<Spec>` | Visible. `input` / `output` / `limits` — makes a problem well-posed. |
+| `<Example>` | Visible. Wraps a fenced ```text block with the sample case. |
 | `<Crux>` | Hidden. The idea in 2–4 lines, ending with complexity. |
 | `<Code>` | Hidden. One fenced ```cpp block. |
 | `<Rules>` / `<Rule>` | Auto-numbered rule cards on a topic page. |
-| `<Fails>` | Compact "where this breaks" table. |
+| `<Fails>` / `<Fail>` | Where the technique breaks. Each `<Fail>` states the problem, names the tempting rule, and gives a concrete counterexample. |
 | `<Note>` | One-line aside. |
 
 ## Authoring notes
 
 - MDX reads `{` and `<` in prose as JSX. Write `` `a < b` `` in backticks. No restriction inside
   fenced code.
+- **A blank line inside a `{...}` MDX expression silently truncates it** — the element renders
+  empty with no error. Always put multi-line sample data in a fenced block inside `<Example>`,
+  never in a template literal.
 - The "Using it" section should be **code with trailing comments mapping to the template**, not
   prose. One instantiation per distinct shape.
 - Keep a crux short enough that reading it is faster than re-deriving it. That is the whole test.
@@ -93,5 +116,6 @@ until clicked.
 ## Verifying the C++
 
 Code samples are extracted straight from the `.mdx` files, compiled, and checked against the
-`example:` value in their own frontmatter. Samples omit `#include` lines for brevity; the harness
-supplies them.
+value in their own `<Example>` block. The counterexamples quoted in `<Fail>` blocks are checked
+too — brute force for the 0/1 knapsack optimum, DP for coin change. Samples omit `#include` lines
+for brevity; the harness supplies them.

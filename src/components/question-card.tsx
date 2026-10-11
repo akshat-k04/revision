@@ -3,8 +3,8 @@ import { Mdx } from "@/lib/mdx";
 import { DifficultyTag } from "@/components/ui";
 
 /**
- * A problem to attempt from memory. The statement and example are visible;
- * the crux and the code live behind reveals inside the MDX body.
+ * A problem to attempt from memory. The body opens with the full statement,
+ * spec and example — all visible. Crux and code sit behind reveals at the end.
  */
 export function QuestionCard({ question, index }: { question: Question; index: number }) {
   return (
@@ -25,15 +25,7 @@ export function QuestionCard({ question, index }: { question: Question; index: n
         <DifficultyTag level={question.difficulty} />
       </header>
 
-      <p className="mt-2 pl-8 text-[15px] text-fg-muted">{question.statement}</p>
-
-      {question.example && (
-        <pre className="mt-2.5 ml-8 overflow-x-auto rounded-md bg-bg-sunken px-3 py-2 font-mono text-xs leading-relaxed text-fg-muted">
-          {question.example}
-        </pre>
-      )}
-
-      <div className="mt-4 flex flex-wrap items-start gap-x-3 gap-y-3 pl-8 [&_details]:min-w-0">
+      <div className="prose-question mt-3 pl-8 text-[15px]">
         <Mdx source={question.body} />
       </div>
     </article>

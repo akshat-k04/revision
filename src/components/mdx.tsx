@@ -65,11 +65,33 @@ export function Rule({ children }: { children: ReactNode }) {
   );
 }
 
-/** Compact "greedy dies here" style table. */
+/** Container for the "this technique dies here" cases. */
 export function Fails({ children }: { children: ReactNode }) {
+  return <div className="my-5 space-y-2.5">{children}</div>;
+}
+
+/**
+ * One failure case, stated properly: what the problem actually asks, the rule
+ * that looks right, and what kills it.
+ */
+export function Fail({
+  name,
+  tempting,
+  children,
+}: {
+  name: string;
+  tempting: string;
+  children: ReactNode;
+}) {
   return (
-    <div className="my-5 overflow-x-auto rounded-lg border border-pitfall-border">
-      <div className="[&_table]:my-0 [&_table]:w-full [&_td]:px-4 [&_td]:py-2 [&_th]:px-4 [&_th]:py-2">
+    <div className="rounded-lg border border-pitfall-border bg-pitfall-bg px-4 py-3">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <p className="m-0 font-semibold text-pitfall">{name}</p>
+        <p className="m-0 font-mono text-[11px] text-fg-faint">
+          tempting rule: <span className="text-fg-muted">{tempting}</span>
+        </p>
+      </div>
+      <div className="mt-1.5 text-[14px] text-fg [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
         {children}
       </div>
     </div>
@@ -81,6 +103,56 @@ export function Note({ children }: { children: ReactNode }) {
     <p className="my-4 border-l-2 border-pitfall pl-3 text-sm text-fg-muted [&>*:first-child]:mt-0">
       {children}
     </p>
+  );
+}
+
+/* ------------------------------------------------------------------ *
+ * Problem statement furniture — visible, this is what you attempt from.
+ * ------------------------------------------------------------------ */
+
+/** Input / Output / Limits, so a problem is actually well-posed. */
+export function Spec({
+  input,
+  output,
+  limits,
+}: {
+  input: string;
+  output: string;
+  limits?: string;
+}) {
+  const rows: [string, string][] = [
+    ["Input", input],
+    ["Output", output],
+  ];
+  if (limits) rows.push(["Limits", limits]);
+
+  return (
+    <dl className="my-4 grid grid-cols-[4.5rem_1fr] gap-x-3 gap-y-1.5 text-[13px]">
+      {rows.map(([label, value]) => (
+        <div key={label} className="contents">
+          <dt className="font-mono text-[11px] tracking-wide text-fg-faint uppercase">{label}</dt>
+          <dd className="m-0 text-fg-muted">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+/**
+ * The sample case. Visible — it is part of the question, not the answer.
+ * Wrap a fenced ```text block; MDX drops `{...}` expressions that span a
+ * blank line, so a fence is the only reliable way to keep the formatting.
+ */
+export function Example({ children }: { children: ReactNode }) {
+  return (
+    <div className="my-4 overflow-hidden rounded-md border border-border-base bg-bg-sunken">
+      <p className="m-0 border-b border-border-base px-3.5 py-1.5 font-mono text-[10px] tracking-[0.08em] text-fg-faint uppercase">
+        Example
+      </p>
+      <div className="[&_figure]:m-0 [&_figure]:overflow-visible [&_figure]:rounded-none [&_figure]:border-0 [&_pre]:py-2.5">
+        {children}
+      </div>
+    </div>
   );
 }
 
@@ -101,10 +173,13 @@ export const mdxComponents: MDXComponents = {
       <table {...props} />
     </div>
   ),
+  Spec,
+  Example,
   Crux,
   Code,
   Rules,
   Rule,
   Fails,
+  Fail,
   Note,
 };

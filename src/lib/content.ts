@@ -12,15 +12,11 @@ export interface Question {
   slug: string;
   topicSlug: string;
   title: string;
-  /** One or two lines. Enough to attempt it, never enough to give it away. */
-  statement: string;
-  /** Tiny concrete case, shown with the statement. */
-  example?: string;
   difficulty: Difficulty;
   time: string;
   space: string;
   order: number;
-  /** Rendered inside the card: <Crux> and <Code>, both collapsed. */
+  /** Statement, <Spec>, <Example>, then the collapsed <Crux> and <Code>. */
   body: string;
 }
 
@@ -60,8 +56,6 @@ function loadQuestions(topicSlug: string): Question[] {
         slug: file.replace(/\.mdx$/, ""),
         topicSlug,
         title: String(data.title ?? file),
-        statement: String(data.statement ?? ""),
-        example: data.example ? String(data.example) : undefined,
         difficulty: (data.difficulty as Difficulty) ?? "medium",
         time: String(data.time ?? "—"),
         space: String(data.space ?? "—"),
@@ -98,7 +92,6 @@ export interface SearchEntry {
   title: string;
   topicTitle: string;
   href: string;
-  hint?: string;
 }
 
 export function getSearchIndex(): SearchEntry[] {
@@ -109,7 +102,6 @@ export function getSearchIndex(): SearchEntry[] {
       title: topic.title,
       topicTitle: topic.title,
       href: `/${topic.slug}/`,
-      hint: topic.oneLiner,
     });
     for (const q of topic.questions) {
       out.push({
@@ -117,7 +109,6 @@ export function getSearchIndex(): SearchEntry[] {
         title: q.title,
         topicTitle: topic.title,
         href: `/${topic.slug}/#${q.slug}`,
-        hint: q.statement,
       });
     }
   }

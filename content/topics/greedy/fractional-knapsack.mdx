@@ -2,11 +2,33 @@
 title: Fractional Knapsack
 order: 3
 difficulty: easy
-statement: "Capacity W, items with value and weight. You may take any fraction. Maximise value."
-example: "W = 50,  (60,10) (100,20) (120,30)  →  240"
 time: "O(n log n)"
 space: "O(1)"
 ---
+
+A knapsack carries at most `W` total weight. There are `n` items; item `i` has value `v[i]` and
+weight `w[i]`. You may take **any fraction** of an item and receive exactly that fraction of its
+value.
+
+Return the maximum total value you can carry.
+
+<Spec
+  input="W, arrays v[1..n] and w[1..n]"
+  output="maximum achievable value (a real number)"
+  limits="1 ≤ n ≤ 1e5 · 0 ≤ w[i] · 0 ≤ W"
+/>
+
+<Example>
+
+```text
+W = 50
+v = [60, 100, 120]
+w = [10,  20,  30]
+
+-> 240.0    all of item 1, all of item 2, two-thirds of item 3
+```
+
+</Example>
 
 <Crux>
 

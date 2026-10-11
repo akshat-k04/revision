@@ -2,11 +2,32 @@
 title: Huffman Coding
 order: 5
 difficulty: medium
-statement: "Symbol frequencies. Build a prefix-free binary code minimising sum of freq × code length."
-example: "a5 b9 c12 d13 e16 f45  →  224 bits  (f=0, c=100, d=101, e=111, a=1100, b=1101)"
 time: "O(n log n)"
 space: "O(n)"
 ---
+
+You are given `n` distinct symbols with frequencies `f[1..n]`. Assign each symbol a binary codeword
+such that **no codeword is a prefix of any other** — the encoded stream must decode unambiguously
+with no separators between symbols.
+
+Return the minimum possible total encoded length, `sum of f[i] × length(code[i])`.
+
+<Spec
+  input="n symbols with frequencies f[1..n]"
+  output="minimum total bits (and optionally the code table)"
+  limits="1 ≤ n ≤ 1e5 · 1 ≤ f[i] ≤ 1e9 (sum needs 64-bit)"
+/>
+
+<Example>
+
+```text
+a=5  b=9  c=12  d=13  e=16  f=45
+
+-> 224 bits   f=0  c=100  d=101  e=111  a=1100  b=1101
+              (a fixed-length code would need 3 bits each = 300)
+```
+
+</Example>
 
 <Crux>
 

@@ -287,3 +287,81 @@ figure[data-rehype-pretty-code-figure] code[data-line-numbers] > [data-line]::be
 :where(h2, h3):hover > .heading-anchor {
   opacity: 1;
 }
+
+/* ---------------------------------------------------------------
+   Question cards: tighter than the topic prose, same tokens.
+   --------------------------------------------------------------- */
+.prose-question {
+  color: var(--fg);
+}
+
+.prose-question :where(p) {
+  margin: 0.75rem 0;
+  color: var(--fg-muted);
+}
+
+.prose-question :where(p):first-child {
+  margin-top: 0;
+}
+
+.prose-question :where(strong) {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.prose-question :where(ul, ol) {
+  margin: 0.75rem 0;
+  padding-left: 1.25rem;
+  color: var(--fg-muted);
+}
+
+.prose-question :where(li) {
+  margin: 0.25rem 0;
+}
+
+.prose-question :where(a) {
+  color: var(--accent);
+}
+
+.prose-question :where(table) {
+  width: 100%;
+  margin: 0.75rem 0;
+  border-collapse: collapse;
+  font-size: 0.8125rem;
+}
+
+.prose-question :where(th) {
+  padding: 0.4rem 0.75rem 0.4rem 0;
+  border-bottom: 1px solid var(--border-strong);
+  color: var(--fg-muted);
+  font-weight: 600;
+  text-align: left;
+}
+
+.prose-question :where(td) {
+  padding: 0.4rem 0.75rem 0.4rem 0;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+/* Inline code inside cards and reveals. */
+.prose-question :where(code):not(pre code) {
+  padding: 0.12em 0.36em;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  background: var(--bg-sunken);
+  font-size: 0.85em;
+}
+
+.prose-question :where(pre) {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.prose-question figure[data-rehype-pretty-code-figure] {
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
