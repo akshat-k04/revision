@@ -138,6 +138,11 @@ Single letters that aren't obvious get spelled out, so a sample reads without de
 - The "Using it" section should be **code with trailing comments mapping to the template**, not
   prose. One instantiation per distinct shape.
 - Keep a crux short enough that reading it is faster than re-deriving it. That is the whole test.
+- **The exception:** a structure you cannot re-derive by drawing it gets a full from-scratch
+  explanation, collapsed. Fenwick and sparse table qualify — a Fenwick has no visible tree, only
+  an array and `i & -i`, so there is nothing to reconstruct from. A segment tree does not qualify;
+  you can always redraw the recursion. These live inside a `<Template>`, so the page stays short
+  until the day you need them.
 
 ## Verifying the C++
 

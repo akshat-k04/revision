@@ -214,23 +214,145 @@ look at anything. A tag you forget to propagate is the only way this ever breaks
 
 </Template>
 
-<Template name="Fenwick tree (BIT)" note="point update + prefix query, invertible ops only">
+<Template name="Fenwick tree (BIT)" note="from scratch — read this when you've forgotten it">
+
+### What we're trying to beat
+
+Two obvious ways to support *point update* plus *prefix sum*, and each is terrible at one of them:
+
+| | `update(i, v)` | `prefix(i)` |
+| --- | --- | --- |
+| plain array — store the values | `O(1)` | `O(n)`, you add them up |
+| prefix array — store `a[1] + … + a[i]` | `O(n)`, every later prefix shifts | `O(1)` |
+
+The plain array stores **nothing** precomputed, the prefix array precomputes **everything**. The
+answer is in between: precompute **some** blocks. The whole design question is *which* blocks, and
+there are two things to want at once:
+
+1. every prefix `[1..i]` is the sum of only a **few stored blocks** → fast query
+2. every index `i` is contained in only a **few stored blocks** → fast update
+
+### The idea: a prefix is a binary number
+
+Take `prefix(13)`. Now write 13 in binary:
+
+```text
+13 = 1101₂ = 8 + 4 + 1
+```
+
+So chop `[1..13]` into pieces of exactly those sizes:
+
+```text
+[1 .. 13]  =  [1 .. 8]  +  [9 .. 12]  +  [13 .. 13]
+                 8            4             1
+```
+
+**Three pieces — one per set bit of 13.** That is the entire idea. A number with `k` set bits
+splits its prefix into `k` blocks, and a 32-bit number has at most 32 set bits. Everything else is
+bookkeeping.
+
+Now notice where those blocks **end**: at 8, at 12, at 13. So store each block at the index where
+it ends, and a block's **length is the lowest set bit of that index**:
+
+```text
+t[8]  holds [1 .. 8]     8  = 1000₂,  lowest set bit = 8
+t[12] holds [9 .. 12]    12 = 1100₂,  lowest set bit = 4
+t[13] holds [13 .. 13]   13 = 1101₂,  lowest set bit = 1
+```
+
+### What every node stores
+
+`t[indx]` holds the sum of the block of length `indx & -indx` that **ends at** `indx`. For `n = 8`:
+
+| `indx` | binary | `indx & -indx` | `t[indx]` covers |
+| --- | --- | --- | --- |
+| 1 | `0001` | 1 | `[1, 1]` |
+| 2 | `0010` | 2 | `[1, 2]` |
+| 3 | `0011` | 1 | `[3, 3]` |
+| 4 | `0100` | 4 | `[1, 4]` |
+| 5 | `0101` | 1 | `[5, 5]` |
+| 6 | `0110` | 2 | `[5, 6]` |
+| 7 | `0111` | 1 | `[7, 7]` |
+| 8 | `1000` | 8 | `[1, 8]` |
+
+Odd indices hold a single element. Powers of two hold everything from the start. That is the
+"tree" — it is never built, it is implied by the binary spelling of the indices.
+
+### Reading a prefix — walk *down*, stripping bits
+
+To get `[1..indx]`, take `t[indx]`, then jump to just before its block and repeat. "Just before its
+block" is `indx - (indx & -indx)` — strip the lowest set bit.
+
+```text
+prefix(7):   7 = 0111₂
+  t[7] covers [7,7]    →  7 - 1 = 6
+  t[6] covers [5,6]    →  6 - 2 = 4
+  t[4] covers [1,4]    →  4 - 4 = 0   stop
+
+  [7,7] + [5,6] + [1,4]  =  [1,7]     disjoint, and exactly the prefix
+```
+
+One step per set bit, so **at most `log n` steps**.
+
+### Updating a point — walk *up*, adding bits
+
+If `a[5]` changes, every node whose block **contains** 5 is now wrong. From the table: `t[5]`,
+`t[6]`, `t[8]`, and `t[16]` if it existed. Those are reached by **adding** the lowest set bit:
+
+```text
+update(5):   5 = 0101₂
+  t[5]  covers [5,5]   ∋ 5   →  5 + 1 = 6
+  t[6]  covers [5,6]   ∋ 5   →  6 + 2 = 8
+  t[8]  covers [1,8]   ∋ 5   →  8 + 8 = 16
+  t[16] covers [1,16]  ∋ 5   →  past n, stop
+```
+
+Each step **at least doubles** the index, so again **at most `log n` steps**.
+
+<Note>
+The two loops are mirror images and that is the thing to remember:
+`-= lowest bit` walks left through **disjoint** blocks that tile the prefix;
+`+= lowest bit` walks up through **nested** blocks that all contain your index.
+</Note>
+
+### Why `indx & -indx` is the lowest set bit
+
+Two's complement: `-indx` is `~indx + 1`. Flipping sets every trailing zero to 1; adding 1 then
+carries through all of them, turning them back to 0 and stopping exactly at the lowest set bit —
+which survives, while everything above it is inverted. So `AND` keeps only that one bit.
+
+```text
+ indx = 12   = 0000 1100
+~indx       = 1111 0011
+~indx + 1   = 1111 0100   = -12
+ indx & -indx = 0000 0100 = 4   ← the lowest set bit
+```
+
+### Why it must be 1-indexed
+
+`0 & -0 == 0`, so both loops would add or subtract nothing and spin forever. Index 0 has no lowest
+set bit. That is why the array is size `n + 1` and `t[0]` is never used — the *public* API below
+still takes ordinary 0-indexed positions and adds 1 on the way in.
+
+### Why range queries need an inverse
+
+A BIT only ever answers **prefixes**. You get `[l, r]` by subtracting:
+`range(l, r) = prefix(r) - prefix(l-1)`. That subtraction is why sum and xor work and why
+**min and max are impossible** — there is no "un-min".
+
+### The code
 
 ```cpp
-// Node indx covers a block of length (indx & -indx) ENDING at indx.
-//   indx = 8 (1000) covers 8 elements · 6 (110) covers 2 · 7 (111) covers 1
 struct BIT {
     int n; vector<long long> t;                // 1-indexed inside (0 & -0 == 0 would stall
                                                // both loops); the API takes 0-indexed
 
     BIT(int n) : n(n), t(n + 1, 0) {}
 
-    void update(int indx, long long value) {   // 0-indexed point add
+    void update(int indx, long long value) {   // add `value` at position indx
         for (++indx; indx <= n; indx += indx & -indx)
             t[indx] += value;
-        // ↑ walk UP the chain of blocks that CONTAIN indx.
-        //   += lowest-set-bit jumps to the next bigger block covering it.
-        //   Miss one and every later query is wrong.
+        // ↑ walk UP through the NESTED blocks that all contain indx
     }
 
     long long prefix(int indx) const {         // sum of a[0..indx]
@@ -238,66 +360,185 @@ struct BIT {
         for (++indx; indx > 0; indx -= indx & -indx)
             s += t[indx];
         return s;
-        // ↑ peel the lowest set bit to walk LEFT through DISJOINT blocks
-        //   that exactly tile [1..indx]. One step per set bit ⇒ ≤ log n.
+        // ↑ walk DOWN through DISJOINT blocks that exactly tile [1..indx]
     }
 
-    long long range(int l, int r) const {      // needs the inverse ⇒ sum/xor only,
-        return prefix(r) - (l ? prefix(l - 1) : 0);   // never min or max
+    long long range(int l, int r) const {      // needs the inverse ⇒ sum/xor only
+        return prefix(r) - (l ? prefix(l - 1) : 0);
     }
 };
 
-// O(n) build instead of n separate updates
+// O(n) build instead of n separate updates: drop each value in place,
+// then push every node's total into the one block that contains it.
 BIT build(const vector<int>& a) {
     BIT b(a.size());
     for (size_t i = 0; i < a.size(); ++i) b.t[i + 1] += a[i];
     for (int i = 1; i <= b.n; ++i) {
-        int parent = i + (i & -i);             // the block that contains block i
+        int parent = i + (i & -i);             // the next block up that contains block i
         if (parent <= b.n) b.t[parent] += b.t[i];
     }
     return b;
 }
 ```
 
-The two loops are mirror images: `-=` walks left through disjoint blocks, `+=` walks up through
-covering blocks.
+### If you remember one thing
+
+**A prefix is a binary number, and each set bit is one stored block.** Everything else — the array
+layout, both loops, the `log n` — falls out of that.
 
 </Template>
 
-<Template name="Sparse table" note="static array, idempotent ops, O(1) query">
+<Template name="Sparse table" note="from scratch — read this when you've forgotten it">
+
+### What we're trying to beat
+
+Static array, a *lot* of range-min queries. Two obvious approaches, each bad at one end:
+
+| | build | `query(l, r)` | space |
+| --- | --- | --- | --- |
+| store nothing — scan the range | `O(1)` | `O(n)` | `O(n)` |
+| store the answer for **every** `(l, r)` | `O(n²)` | `O(1)` | `O(n²)` |
+
+Precomputing every range is `O(n²)` because there *are* `O(n²)` ranges. So precompute a smaller
+family — one that still lets you answer any range from a couple of lookups.
+
+### The idea: only power-of-two lengths
+
+There are `O(n²)` ranges, but only `O(n log n)` ranges whose **length is a power of two**: `n`
+starting positions × `log n` possible lengths. That family is small enough to store, and — this is
+the part that makes it work — **any range can be covered by two of them.**
+
+```text
+t[k][i]  =  min over  a[i .. i + 2^k - 1]        ← the block of length 2^k starting at i
+```
+
+### What every entry stores
+
+For `a = [7, 2, 3, 9, 5, 10, 4, 12]`:
+
+| level | block length | entries |
+| --- | --- | --- |
+| `t[0]` | 1 | `7  2  3  9  5  10  4  12` |
+| `t[1]` | 2 | `2  2  3  5  5  4  4` |
+| `t[2]` | 4 | `2  2  3  4  4` |
+| `t[3]` | 8 | `2` |
+
+Level 0 **is** the array. Each level has fewer entries than the last, because a long block can't
+start near the end. Total entries `≈ n log n`.
+
+### Building: one block of length 2^k is two of length 2^(k-1)
+
+That is the only recurrence you need:
+
+```text
+t[k][i] = min( t[k-1][i] , t[k-1][i + 2^(k-1)] )
+               └ left half ┘  └── right half ──┘
+```
+
+Check it against the table: `t[2][1] = min(t[1][1], t[1][3]) = min(2, 5) = 2`, and indeed
+`min(a[1..4]) = min(2,3,9,5) = 2`. Each level costs `O(n)`, there are `log n` levels →
+**`O(n log n)` build**.
+
+### Answering any range in O(1) — two overlapping blocks
+
+Given `[l, r]`, let `len = r - l + 1` and `k = floor(log2(len))`, so `2^k` is the biggest power of
+two that fits. Take **two** blocks of that size:
+
+- one anchored at the **left** end: `t[k][l]`
+- one anchored at the **right** end: `t[k][r - 2^k + 1]`
+
+Because `2^k > len / 2`, those two halves-and-a-bit always reach each other, so together they cover
+`[l, r]` exactly — with an **overlap** in the middle.
+
+```text
+a = [7, 2, 3, 9, 5, 10, 4, 12],   query(1, 6)
+
+len = 6,  k = floor(log2 6) = 2,  2^k = 4
+
+  left  block  t[2][1] = min a[1..4] = min(2, 3, 9, 5)  = 2
+  right block  t[2][3] = min a[3..6] = min(9, 5, 10, 4) = 4
+                              ↑ overlap on a[3..4]
+
+  answer = min(2, 4) = 2       and min(a[1..6]) = 2 ✓
+```
+
+### Why the overlap is harmless — and when it isn't
+
+Elements in the middle get counted **twice**. For `min` that changes nothing, because
+`min(x, x) = x`. That property is called **idempotence**, and it is the entire precondition for
+this structure.
+
+Sum is not idempotent, so the same trick silently double-counts:
+
+```text
+a = [5, 5, 5],   query(0, 2),   len = 3,  k = 1
+
+  blocks a[0..1] and a[1..2]      ← index 1 is in BOTH
+
+  min -> min(5, 5)  = 5     correct
+  sum -> 10  +  10  = 20    WRONG, the true sum is 15
+```
+
+**Idempotent, so safe:** `min`, `max`, `gcd`, `lcm`, `and`, `or`.
+**Not idempotent:** `sum`, `xor`, `product` — use a prefix array or a Fenwick tree instead.
+
+### Computing floor(log2) without pow()
+
+You need `k` on every query, so it has to be `O(1)`. Precompute it in one pass:
+
+```text
+lg[1] = 0
+lg[i] = lg[i / 2] + 1
+```
+
+Never reach for `pow(2, k)` or `log2()` here — they return `double`, and at larger sizes the
+rounding puts you one off and the query reads the wrong block. Use `1 << k` and the table.
+
+### Why there are no updates
+
+Change `a[i]` and you invalidate every block containing `i`. At level `k` that is `2^k` blocks, so
+across all levels it's `1 + 2 + 4 + … ≈ 2n` entries to fix — an `O(n)` update. That is not a
+fixable detail; it is what "sparse table" means. The moment the array changes, you want a segment
+tree, which pays `O(log n)` query to buy `O(log n)` update.
+
+Also note the space: `O(n log n)` here against `O(n)` for a segment tree. For `n = 1e5` that's
+~1.7M entries — fine, but it is the price of the `O(1)` query.
+
+### The code
 
 ```cpp
-// Any range is covered by TWO OVERLAPPING blocks of length 2^k.
-// The overlap is only safe because min(x, x) == x — that is the whole precondition.
 struct SparseTable {
     vector<vector<int>> t;                     // t[k][i] = min over a[i .. i+2^k-1]
-    vector<int> lg;
+    vector<int> lg;                            // lg[x] = floor(log2 x)
 
     SparseTable(const vector<int>& a) {
         int n = a.size();
         lg.assign(n + 1, 0);
-        for (int i = 2; i <= n; ++i) lg[i] = lg[i / 2] + 1;   // integer log — never pow(),
-                                                              // it returns a double
+        for (int i = 2; i <= n; ++i) lg[i] = lg[i / 2] + 1;   // integer log, one pass
+
         int LOG = lg[n] + 1;
         t.assign(LOG, vector<int>(n));
         t[0] = a;                              // level 0 = blocks of length 1 = the array
 
         for (int k = 1; k < LOG; ++k)
-            for (int i = 0; i + (1 << k) <= n; ++i)
-                t[k][i] = min(t[k - 1][i],                     // left  half, length 2^(k-1)
-                              t[k - 1][i + (1 << (k - 1))]);   // right half, length 2^(k-1)
-                // ↑ one block of length 2^k = two blocks of length 2^(k-1)
+            for (int i = 0; i + (1 << k) <= n; ++i)           // block must fit
+                t[k][i] = min(t[k - 1][i],                    // left  half, length 2^(k-1)
+                              t[k - 1][i + (1 << (k - 1))]);  // right half, length 2^(k-1)
     }
 
-    int query(int l, int r) const {
+    int query(int l, int r) const {            // inclusive
         int k = lg[r - l + 1];                 // biggest power of two that fits
         return min(t[k][l],                    // block anchored at the LEFT end
                    t[k][r - (1 << k) + 1]);    // block anchored at the RIGHT end
-        // ↑ together they cover [l, r] with an overlap in the middle.
-        //   Fine for min/max/gcd. For SUM this double-counts — use prefix or BIT.
+        // ↑ they overlap in the middle. Fine for min/max/gcd, WRONG for sum.
     }
 };
 ```
+
+### If you remember one thing
+
+**Any range is two overlapping power-of-two blocks** — and you're allowed to overlap only because
+`min(x, x) = x`. Build is "two half-blocks make a block"; query is "one block from each end".
 
 </Template>
 
