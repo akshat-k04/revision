@@ -34,14 +34,42 @@ function Reveal({
   );
 }
 
-/** The one-or-two-line idea. Never more — if it needs a paragraph, it isn't a crux. */
-export function Crux({ children }: { children: ReactNode }) {
-  return <Reveal label="Crux" tone="crux">{children}</Reveal>;
+/**
+ * The hidden idea. `label` lets a topic rename it — "Crux" for a one-line
+ * trick, "Logic" where the point is how you construct the code.
+ */
+export function Crux({ children, label = "Crux" }: { children: ReactNode; label?: string }) {
+  return (
+    <Reveal label={label} tone="crux">
+      {children}
+    </Reveal>
+  );
+}
+
+/** Alias for pages where the hidden part is a construction, not a trick. */
+export function Logic({ children }: { children: ReactNode }) {
+  return (
+    <Reveal label="Logic" tone="crux">
+      {children}
+    </Reveal>
+  );
 }
 
 /** The implementation. Hidden so you write it yourself first. */
 export function Code({ children }: { children: ReactNode }) {
   return <Reveal label="Code" tone="code">{children}</Reveal>;
+}
+
+/** Visible 1–2 liner at the top of a card: when you reach for this. */
+export function UseWhen({ children }: { children: ReactNode }) {
+  return (
+    <div className="my-3 rounded-md border-l-2 border-accent bg-accent-soft/40 px-3.5 py-2 text-[14px]">
+      <span className="font-mono text-[10px] tracking-[0.08em] text-accent uppercase">
+        Use when
+      </span>
+      <div className="mt-0.5 text-fg [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">{children}</div>
+    </div>
+  );
 }
 
 /* ------------------------------------------------------------------ *
@@ -185,7 +213,9 @@ export const mdxComponents: MDXComponents = {
   ),
   Spec,
   Example,
+  UseWhen,
   Crux,
+  Logic,
   Code,
   Rules,
   Rule,

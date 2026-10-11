@@ -1,0 +1,100 @@
+---
+title: Segment Tree
+order: 5
+difficulty: medium
+time: "O(n) build · O(log n) query/update"
+space: "O(n)"
+---
+
+<UseWhen>
+**Point update + range query** where the op is only **associative** — min, max, gcd, "max subarray
+sum". Anything a Fenwick can't do. If the op is just sum, a BIT is shorter.
+</UseWhen>
+
+Maintain an array under `update(i, v)` which sets `a[i] = v`, and `query(l, r)` which returns the
+minimum of `a[l..r]`.
+
+<Spec
+  input="a[0..n-1], then q operations: update(i, v) or query(l, r)"
+  output="the minimum for each query, reflecting all earlier updates"
+  limits="1 ≤ n, q ≤ 1e5"
+/>
+
+<Example>
+
+```text
+a = [5, 2, 7, 1, 9]
+
+query(0, 2)   -> 2
+update(1, 8)                       a is now [5, 8, 7, 1, 9]
+query(0, 2)   -> 5
+```
+
+</Example>
+
+<Logic>
+
+1. Recursively halve the array. Node `v` owns `[lo, hi]`; its children own the two halves. Store
+   the tree in a flat array: children of `v` are `2v` and `2v+1`. Size it **`4n`** — the recursion
+   can land on an unbalanced level, and `2n` is not always enough.
+2. Build bottom-up by recursion: a leaf holds its element, an internal node holds
+   `merge(left, right)`. That `merge` is the only thing that varies between a sum tree, a min tree
+   and a gcd tree.
+3. **Query has exactly three cases.** Memorise these, everything else follows:
+   - node range **disjoint** from `[l, r]` → return `IDENT`, contribute nothing
+   - node range **fully inside** `[l, r]` → return `t[v]`, don't descend
+   - **partial** overlap → recurse both children and merge
+4. Why it's `O(log n)`: on each level at most two nodes are partial; every other node either
+   terminates immediately or is fully contained. So you touch `O(1)` nodes per level.
+5. Update: descend to the leaf, write it, then re-`merge` on the way back up. Only the path
+   changes — `log n` nodes.
+6. `IDENT` must satisfy `merge(x, IDENT) == x`. Get it wrong and only the *disjoint* branch
+   misbehaves, so it survives small tests.
+
+`O(n)` build · `O(log n)` query and update · `O(4n)` space
+
+</Logic>
+
+<Code>
+
+```cpp
+struct SegTree {
+    int n;
+    vector<long long> t;
+
+    static long long merge(long long a, long long b) { return min(a, b); }
+    static constexpr long long IDENT = LLONG_MAX;      // merge(x, IDENT) == x
+
+    SegTree(const vector<long long>& a) : n(a.size()), t(4 * n) { build(1, 0, n - 1, a); }
+
+    void build(int v, int lo, int hi, const vector<long long>& a) {
+        if (lo == hi) { t[v] = a[lo]; return; }
+        int mid = (lo + hi) / 2;
+        build(2 * v, lo, mid, a);
+        build(2 * v + 1, mid + 1, hi, a);
+        t[v] = merge(t[2 * v], t[2 * v + 1]);           // pull up
+    }
+
+    void update(int v, int lo, int hi, int pos, long long val) {
+        if (lo == hi) { t[v] = val; return; }
+        int mid = (lo + hi) / 2;
+        if (pos <= mid) update(2 * v, lo, mid, pos, val);
+        else            update(2 * v + 1, mid + 1, hi, pos, val);
+        t[v] = merge(t[2 * v], t[2 * v + 1]);           // re-merge the path
+    }
+
+    long long query(int v, int lo, int hi, int l, int r) {
+        if (r < lo || hi < l)   return IDENT;           // 1. disjoint
+        if (l <= lo && hi <= r) return t[v];            // 2. contained
+        int mid = (lo + hi) / 2;                        // 3. partial
+        return merge(query(2 * v, lo, mid, l, r),
+                     query(2 * v + 1, mid + 1, hi, l, r));
+    }
+
+    // convenience wrappers so callers don't pass (1, 0, n-1) every time
+    void update(int pos, long long val) { update(1, 0, n - 1, pos, val); }
+    long long query(int l, int r)       { return query(1, 0, n - 1, l, r); }
+};
+```
+
+</Code>

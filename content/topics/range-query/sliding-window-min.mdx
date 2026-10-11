@@ -1,0 +1,81 @@
+---
+title: Sliding Window Minimum
+order: 7
+difficulty: medium
+time: "O(n)"
+space: "O(k)"
+---
+
+<UseWhen>
+The range is a **fixed-length window that only moves right**. A sparse table answers it in
+`O(1)` each, but a monotonic deque does the whole sweep in `O(n)` with no preprocessing — strictly
+better here.
+</UseWhen>
+
+Given an array `a[0..n-1]` and a window length `k`, return the minimum of every window of length
+`k`, left to right — `n - k + 1` values in total.
+
+<Spec
+  input="a[0..n-1], window length k"
+  output="minimum of a[i..i+k-1] for every valid i"
+  limits="1 ≤ k ≤ n ≤ 1e6 — n log n preprocessing is wasteful at this size"
+/>
+
+<Example>
+
+```text
+a = [1, 3, -1, -3, 5, 3, 6, 7],  k = 3
+
+windows: [1 3 -1] [3 -1 -3] [-1 -3 5] [-3 5 3] [5 3 6] [3 6 7]
+       ->    -1       -3        -3       -3       3      3
+```
+
+</Example>
+
+<Logic>
+
+1. A sparse table works — `O(n log n)` build, `O(1)` per window. But it ignores that consecutive
+   windows **overlap in `k-1` elements**. Exploit that and you drop the log.
+2. Key observation: if `a[j] >= a[i]` and `j < i`, then `a[j]` can **never** be the answer again.
+   Any future window containing `j` also contains `i`, and `i` is both smaller and survives longer.
+   So `a[j]` is dead the moment `a[i]` arrives.
+3. So keep a deque of **indices** whose values are strictly increasing. Everything in it is a
+   genuine candidate; everything dominated has already been discarded.
+4. Each step, in this order:
+   - pop **front** while it has fallen out of the window (`front <= i - k`) — expired
+   - pop **back** while `a[back] >= a[i]` — dominated, by step 2
+   - push `i`
+   - once `i >= k-1`, the front is the window's minimum
+5. `O(n)` because each index is pushed once and popped once. Amortised, not per-step.
+
+Store **indices, not values** — you need the index to detect expiry.
+For maximum, flip the comparison in the back-pop to `<=`.
+
+`O(n)` time · `O(k)` space
+
+</Logic>
+
+<Code>
+
+```cpp
+vector<int> windowMin(const vector<int>& a, int k) {
+    deque<int> dq;                                  // indices; a[dq] strictly increasing
+    vector<int> out;
+
+    for (int i = 0; i < (int)a.size(); ++i) {
+        while (!dq.empty() && dq.front() <= i - k)  // 1. expired, left the window
+            dq.pop_front();
+
+        while (!dq.empty() && a[dq.back()] >= a[i]) // 2. dominated, can never win again
+            dq.pop_back();
+
+        dq.push_back(i);                            // 3. the new candidate
+
+        if (i >= k - 1)                             // 4. window is full — front is the min
+            out.push_back(a[dq.front()]);
+    }
+    return out;
+}
+```
+
+</Code>

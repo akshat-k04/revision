@@ -18,6 +18,16 @@ pnpm build    # static site in ./out
 Everything lives in `content/topics/<topic>/`. Add an `.mdx` file and it shows up in the sidebar,
 the palette, the page and the complexity recap. No code changes.
 
+Topics are grouped into **parts** by what makes the material hard — set `part:` in the topic
+frontmatter:
+
+| `part` | Means | Example topics |
+| --- | --- | --- |
+| `machinery` | You know the structure — can you write one? | Range Query, Graph, Trie, DSU |
+| `state` | You know it's DP — can you define the state? | Recursion, DP |
+| `patterns` | The structure is trivial; seeing the move is not. | Greedy, Binary Search, Sliding Window |
+| `reference` | Know-of, not know-how. | Balanced BSTs |
+
 ```
 content/topics/greedy/
   _topic.mdx                 # rules + template  (keep it short)
@@ -96,7 +106,9 @@ f = [4, 5, 6]
 | --- | --- |
 | `<Spec>` | Visible. `input` / `output` / `limits` — makes a problem well-posed. |
 | `<Example>` | Visible. Wraps a fenced ```text block with the sample case. |
-| `<Crux>` | Hidden. The idea in 2–4 lines, ending with complexity. |
+| `<UseWhen>` | Visible. 1–2 lines: when you reach for this. |
+| `<Crux>` | Hidden. The idea in 2–4 lines, ending with complexity. Takes `label`. |
+| `<Logic>` | Hidden. Numbered construction reasoning — use instead of `<Crux>` where the point is *how you build the code*, not a one-line trick. |
 | `<Code>` | Hidden. One fenced ```cpp block. |
 | `<Rules>` / `<Rule>` | Auto-numbered rule cards on a topic page. |
 | `<Fails>` / `<Fail>` | Where the technique breaks. Each `<Fail>` states the problem, names the tempting rule, and gives a concrete counterexample. |
@@ -116,6 +128,7 @@ f = [4, 5, 6]
 ## Verifying the C++
 
 Code samples are extracted straight from the `.mdx` files, compiled, and checked against the
-value in their own `<Example>` block. The counterexamples quoted in `<Fail>` blocks are checked
+value in their own `<Example>` block, and — for data structures — against a brute-force reference
+over randomised operation sequences. The counterexamples quoted in `<Fail>` blocks are checked
 too — brute force for the 0/1 knapsack optimum, DP for coin change. Samples omit `#include` lines
 for brevity; the harness supplies them.

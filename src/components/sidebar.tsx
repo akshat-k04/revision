@@ -10,11 +10,17 @@ export interface NavTopic {
   questions: { slug: string; title: string }[];
 }
 
-function NavTree({ topics, onNavigate }: { topics: NavTopic[]; onNavigate?: () => void }) {
+export interface NavPart {
+  id: string;
+  title: string;
+  topics: NavTopic[];
+}
+
+function TopicLinks({ topics, onNavigate }: { topics: NavTopic[]; onNavigate?: () => void }) {
   const pathname = usePathname();
 
   return (
-    <nav className="space-y-1">
+    <div className="space-y-1">
       {topics.map((topic) => {
         const href = `/${topic.slug}/`;
         const active = pathname === href;
@@ -50,19 +56,34 @@ function NavTree({ topics, onNavigate }: { topics: NavTopic[]; onNavigate?: () =
           </div>
         );
       })}
+    </div>
+  );
+}
+
+function NavTree({ parts, onNavigate }: { parts: NavPart[]; onNavigate?: () => void }) {
+  return (
+    <nav className="space-y-6">
+      {parts.map((part) => (
+        <div key={part.id}>
+          <p className="mb-1.5 px-2 font-mono text-[10px] font-semibold tracking-[0.1em] text-fg-faint uppercase">
+            {part.title}
+          </p>
+          <TopicLinks topics={part.topics} onNavigate={onNavigate} />
+        </div>
+      ))}
     </nav>
   );
 }
 
-export function Sidebar({ topics }: { topics: NavTopic[] }) {
+export function Sidebar({ parts }: { parts: NavPart[] }) {
   return (
     <aside className="sticky top-14 hidden h-[calc(100vh-3.5rem)] w-56 shrink-0 overflow-y-auto border-r border-border-base py-6 pr-4 lg:block">
-      <NavTree topics={topics} />
+      <NavTree parts={parts} />
     </aside>
   );
 }
 
-export function MobileNav({ topics }: { topics: NavTopic[] }) {
+export function MobileNav({ parts }: { parts: NavPart[] }) {
   const [open, setOpen] = useState(false);
 
   return (
@@ -81,7 +102,7 @@ export function MobileNav({ topics }: { topics: NavTopic[] }) {
 
       {open && (
         <div className="fixed inset-x-0 top-14 bottom-0 z-40 overflow-y-auto border-t border-border-base bg-bg px-6 py-6">
-          <NavTree topics={topics} onNavigate={() => setOpen(false)} />
+          <NavTree parts={parts} onNavigate={() => setOpen(false)} />
         </div>
       )}
     </div>

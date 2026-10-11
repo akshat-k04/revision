@@ -1,0 +1,39 @@
+---
+title: Balanced BSTs
+slug: balanced-bst
+part: reference
+order: 1
+oneLiner: "Know-of, not know-how. You use these; you almost never write them."
+---
+
+## Rules
+
+<Rules>
+<Rule>
+**You will not implement these in an interview.** `std::map` / `std::set` are red-black trees;
+reach for them and say so. The only one worth being able to write is a **treap**, and only for
+competitive programming.
+</Rule>
+<Rule>
+**All three buy the same thing:** `O(log n)` worst case for insert, erase and search, by stopping
+a BST from degenerating into a linked list. They differ only in *how strictly* they balance and
+therefore what they're fast at.
+</Rule>
+</Rules>
+
+## Pick one
+
+| | Balance rule | Rotations per op | Faster at | You meet it in |
+| --- | --- | --- | --- | --- |
+| **AVL** | heights of siblings differ by ≤ 1 | up to `O(log n)` on erase | **lookup** — strictest balance, shallowest tree | DB indexes, textbooks |
+| **Red-black** | no two reds in a row; equal black-height | ≤ 2 insert, ≤ 3 erase | **mutation** — looser, so fewer fixups | `std::map`, `std::set`, Java `TreeMap`, Linux CFS |
+| **Treap** | BST by key, **heap by a random priority** | `O(log n)` expected | **being written from memory** | competitive programming |
+
+The trade is one line: AVL balances harder, so it reads faster and writes slower; red-black
+balances less, so it writes faster and reads slightly slower. That is why the standard library
+picked red-black — general-purpose containers do a lot of inserting.
+
+<Note>
+If you're reaching here for *range* queries, you want the [range query](/range-query/) topic
+instead. These are for ordered-set operations: predecessor, successor, order statistics.
+</Note>

@@ -1,43 +1,57 @@
 import Link from "next/link";
-import { getTopics } from "@/lib/content";
+import { getTopicsByPart } from "@/lib/content";
 
 export default function HomePage() {
-  const topics = getTopics();
-  const total = topics.reduce((n, t) => n + t.questions.length, 0);
+  const parts = getTopicsByPart();
+  const total = parts.reduce(
+    (n, p) => n + p.topics.reduce((m, t) => m + t.questions.length, 0),
+    0,
+  );
 
   return (
     <main className="min-w-0 flex-1 py-10 lg:pl-8">
       <h1 className="text-2xl font-semibold tracking-tight">Pick a topic</h1>
-      <p className="mt-2 text-sm text-fg-muted">
+      <p className="mt-2 max-w-xl text-sm text-fg-muted">
         Rules and a template at the top, then problems to attempt from memory — the crux and the
         code stay hidden until you ask for them.
       </p>
       <p className="mt-3 font-mono text-xs text-fg-faint">
         Press <kbd className="rounded border border-border-base bg-bg-sunken px-1">⌘K</kbd> to jump
-        anywhere · {topics.length} topics · {total} problems
+        anywhere · {total} problems
       </p>
 
-      <ul className="mt-8 grid gap-3 sm:grid-cols-2">
-        {topics.map((topic) => (
-          <li key={topic.slug}>
-            <Link
-              href={`/${topic.slug}/`}
-              className="group block h-full rounded-xl border border-border-base bg-bg-raised p-4 transition-colors hover:border-border-strong"
-              style={{ boxShadow: "var(--shadow-card)" }}
-            >
-              <div className="flex items-baseline justify-between gap-3">
-                <h2 className="font-semibold tracking-tight group-hover:text-accent">
-                  {topic.title}
-                </h2>
-                <span className="font-mono text-[11px] text-fg-faint">
-                  {topic.questions.length}
-                </span>
-              </div>
-              <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>
-            </Link>
-          </li>
+      <div className="mt-10 space-y-10">
+        {parts.map((part) => (
+          <section key={part.id}>
+            <h2 className="font-mono text-[11px] font-semibold tracking-[0.1em] text-accent uppercase">
+              {part.title}
+            </h2>
+            <p className="mt-1 text-sm text-fg-faint">{part.blurb}</p>
+
+            <ul className="mt-4 grid gap-3 sm:grid-cols-2">
+              {part.topics.map((topic) => (
+                <li key={topic.slug}>
+                  <Link
+                    href={`/${topic.slug}/`}
+                    className="group block h-full rounded-xl border border-border-base bg-bg-raised p-4 transition-colors hover:border-border-strong"
+                    style={{ boxShadow: "var(--shadow-card)" }}
+                  >
+                    <div className="flex items-baseline justify-between gap-3">
+                      <h3 className="font-semibold tracking-tight group-hover:text-accent">
+                        {topic.title}
+                      </h3>
+                      <span className="font-mono text-[11px] text-fg-faint">
+                        {topic.questions.length}
+                      </span>
+                    </div>
+                    <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </section>
         ))}
-      </ul>
+      </div>
     </main>
   );
 }

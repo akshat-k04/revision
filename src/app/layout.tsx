@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import Link from "next/link";
-import { getTopics, getSearchIndex } from "@/lib/content";
+import { getTopicsByPart, getSearchIndex } from "@/lib/content";
 import { Sidebar, MobileNav } from "@/components/sidebar";
 import { CommandPalette } from "@/components/command-palette";
 import { ThemeToggle, THEME_INIT_SCRIPT } from "@/components/theme-toggle";
@@ -20,10 +20,14 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
-  const nav = getTopics().map((t) => ({
-    slug: t.slug,
-    title: t.title,
-    questions: t.questions.map((q) => ({ slug: q.slug, title: q.title })),
+  const nav = getTopicsByPart().map((part) => ({
+    id: part.id,
+    title: part.title,
+    topics: part.topics.map((t) => ({
+      slug: t.slug,
+      title: t.title,
+      questions: t.questions.map((q) => ({ slug: q.slug, title: q.title })),
+    })),
   }));
 
   return (
@@ -47,13 +51,13 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <div className="ml-auto flex items-center gap-2">
               <CommandPalette entries={getSearchIndex()} />
               <ThemeToggle />
-              <MobileNav topics={nav} />
+              <MobileNav parts={nav} />
             </div>
           </div>
         </header>
 
         <div className="mx-auto flex max-w-[80rem] px-6">
-          <Sidebar topics={nav} />
+          <Sidebar parts={nav} />
           {children}
         </div>
       </body>

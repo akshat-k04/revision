@@ -7,6 +7,32 @@ const TOPIC_FILE = "_topic.mdx";
 
 export type Difficulty = "easy" | "medium" | "hard";
 
+export type PartId = "machinery" | "state" | "patterns" | "reference";
+
+/** The three kinds of hard, plus a know-of shelf. Order drives the sidebar. */
+export const PARTS: { id: PartId; title: string; blurb: string }[] = [
+  {
+    id: "machinery",
+    title: "Machinery",
+    blurb: "You know which structure it is — can you write one?",
+  },
+  {
+    id: "state",
+    title: "State",
+    blurb: "You know it's DP — can you define the state?",
+  },
+  {
+    id: "patterns",
+    title: "Patterns",
+    blurb: "The structure is trivial. Seeing the move is not.",
+  },
+  {
+    id: "reference",
+    title: "Reference",
+    blurb: "Know-of, not know-how. Enough to talk about it.",
+  },
+];
+
 /** One problem to attempt from memory. Crux and code live in the body, hidden. */
 export interface Question {
   slug: string;
@@ -24,6 +50,7 @@ export interface TopicMeta {
   slug: string;
   title: string;
   oneLiner: string;
+  part: PartId;
   order: number;
 }
 
@@ -74,12 +101,22 @@ export function getTopics(): Topic[] {
         slug,
         title: String(data.title ?? slug),
         oneLiner: String(data.oneLiner ?? ""),
+        part: (data.part as PartId) ?? "patterns",
         order: Number(data.order ?? 999),
         body: content,
         questions: loadQuestions(slug),
       };
     })
     .sort((a, b) => a.order - b.order);
+}
+
+/** Topics bucketed by part, in PARTS order, empty parts dropped. */
+export function getTopicsByPart() {
+  const topics = getTopics();
+  return PARTS.map((part) => ({
+    ...part,
+    topics: topics.filter((t) => t.part === part.id),
+  })).filter((g) => g.topics.length > 0);
 }
 
 export function getTopic(slug: string): Topic | undefined {

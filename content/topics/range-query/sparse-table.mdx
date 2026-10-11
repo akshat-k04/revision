@@ -1,0 +1,82 @@
+---
+title: Sparse Table
+order: 3
+difficulty: medium
+time: "O(n log n) build · O(1) query"
+space: "O(n log n)"
+---
+
+<UseWhen>
+Array never changes, operation is **idempotent** (min, max, gcd, and, or), and you want `O(1)` per
+query. If the op isn't idempotent — sum, say — this is wrong; use prefix or a Fenwick tree.
+</UseWhen>
+
+Given a static array `a[0..n-1]` and `q` queries `(l, r)`, return `min(a[l..r])` for each in `O(1)`
+after preprocessing.
+
+<Spec
+  input="a[0..n-1], then q queries (l, r), inclusive"
+  output="minimum of a[l..r] for each query"
+  limits="1 ≤ n ≤ 1e5 · 1 ≤ q ≤ 1e6 · array is read-only"
+/>
+
+<Example>
+
+```text
+a = [7, 2, 3, 0, 5, 10, 3, 12, 18]
+
+query(1, 4) -> 0
+query(5, 8) -> 3
+```
+
+</Example>
+
+<Logic>
+
+1. Any range `[l, r]` can be covered by **two overlapping blocks of length `2^k`**, where
+   `k = floor(log2(r-l+1))`: one starting at `l`, one *ending* at `r`. Together they cover
+   everything, and they overlap in the middle.
+2. Overlap is only safe when `f(x, x) = x` — idempotence. That is the entire precondition.
+3. So precompute `t[k][i] = f` over `a[i .. i+2^k-1]`. Each level is built from the one below, by
+   gluing two half-blocks: `t[k][i] = f(t[k-1][i], t[k-1][i + 2^(k-1)])`.
+4. Level 0 is the array itself. There are `log n` levels, each `O(n)` to fill → `O(n log n)`.
+5. Query: `k = lg[r-l+1]`, answer `f(t[k][l], t[k][r - 2^k + 1])`. The second block is anchored at
+   the *right* end — that's what guarantees full coverage.
+6. Precompute `lg[i] = lg[i/2] + 1` in `O(n)`. Never call `pow()` here: it returns a `double` and
+   silently loses exactness at larger sizes.
+
+`O(n log n)` build · `O(1)` query · `O(n log n)` space
+
+</Logic>
+
+<Code>
+
+```cpp
+struct SparseTable {
+    vector<vector<int>> t;                       // t[k][i] = min over a[i .. i+2^k-1]
+    vector<int> lg;
+
+    SparseTable(const vector<int>& a) {
+        int n = a.size();
+        lg.assign(n + 1, 0);
+        for (int i = 2; i <= n; ++i) lg[i] = lg[i / 2] + 1;   // integer log, no pow()
+
+        int LOG = lg[n] + 1;
+        t.assign(LOG, vector<int>(n));
+        t[0] = a;                                 // level 0 is the array itself
+
+        for (int k = 1; k < LOG; ++k)
+            for (int i = 0; i + (1 << k) <= n; ++i)
+                t[k][i] = min(t[k - 1][i],                      // left half
+                              t[k - 1][i + (1 << (k - 1))]);    // right half
+    }
+
+    int query(int l, int r) const {               // inclusive
+        int k = lg[r - l + 1];
+        return min(t[k][l],                       // block anchored at l
+                   t[k][r - (1 << k) + 1]);       // block anchored at r — they overlap
+    }
+};
+```
+
+</Code>

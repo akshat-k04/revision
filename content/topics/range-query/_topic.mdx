@@ -1,0 +1,171 @@
+---
+title: Range Query & Update
+slug: range-query
+part: machinery
+order: 1
+oneLiner: "Two questions pick the structure: does it update, and is the operation invertible?"
+---
+
+## Rules
+
+<Rules>
+<Rule>
+**Two questions decide everything.** Does the array change? Is the operation invertible? Answer
+those and the structure is forced — see the table below. Never start by picking a segment tree.
+</Rule>
+<Rule>
+**The merge function _is_ the segment tree.** Build, query and update never change. Swap `merge`
+and its identity and you have a different structure: `+`/`0` for sum, `min`/`+inf` for minimum,
+`gcd`/`0` for gcd.
+</Rule>
+<Rule>
+**Range update means lazy.** Push the pending tag down before recursing past a node, pull the
+children back up after. A tag you forget to push is the only way lazy propagation ever breaks.
+</Rule>
+</Rules>
+
+## Pick the structure
+
+| Updates? | Operation | Structure | Build | Query | Update |
+| --- | --- | --- | --- | --- | --- |
+| none | invertible — sum, xor | prefix array | `O(n)` | `O(1)` | — |
+| none | idempotent — min, max, gcd | sparse table | `O(n log n)` | `O(1)` | — |
+| point | invertible — sum, xor | Fenwick (BIT) | `O(n log n)` | `O(log n)` | `O(log n)` |
+| point | any associative | segment tree | `O(n)` | `O(log n)` | `O(log n)` |
+| range | any associative | segment tree + lazy | `O(n)` | `O(log n)` | `O(log n)` |
+| range add, point read | any group | difference array | `O(n)` | `O(1)` after one pass | `O(1)` |
+
+Three words carry that table:
+
+- **Invertible** — there's a minus, so `f(l..r) = f(0..r) ⊖ f(0..l-1)`. Sum, xor. Min and max are not.
+- **Idempotent** — `f(x,x) = x`, so overlapping blocks are harmless. Min, max, gcd, and, or. Sum is not.
+- **Associative** — `f(f(a,b),c) = f(a,f(b,c))`. All a segment tree needs. Almost everything is.
+
+## Template
+
+```cpp
+// Point update, range query. Change ONLY merge() and IDENT.
+struct SegTree {
+    int n; vector<long long> t;
+
+    static long long merge(long long a, long long b) { return a + b; }
+    static constexpr long long IDENT = 0;            // merge(x, IDENT) == x
+
+    SegTree(const vector<long long>& a) : n(a.size()), t(4 * n) { build(1, 0, n-1, a); }
+
+    void build(int v, int lo, int hi, const vector<long long>& a) {
+        if (lo == hi) { t[v] = a[lo]; return; }
+        int mid = (lo + hi) / 2;
+        build(2*v, lo, mid, a);  build(2*v+1, mid+1, hi, a);
+        t[v] = merge(t[2*v], t[2*v+1]);              // pull up
+    }
+    void update(int v, int lo, int hi, int pos, long long val) {
+        if (lo == hi) { t[v] = val; return; }
+        int mid = (lo + hi) / 2;
+        if (pos <= mid) update(2*v, lo, mid, pos, val);
+        else            update(2*v+1, mid+1, hi, pos, val);
+        t[v] = merge(t[2*v], t[2*v+1]);              // pull up
+    }
+    long long query(int v, int lo, int hi, int l, int r) {
+        if (r < lo || hi < l)   return IDENT;        // disjoint  → contributes nothing
+        if (l <= lo && hi <= r) return t[v];         // contained → take the node whole
+        int mid = (lo + hi) / 2;                     // partial   → split
+        return merge(query(2*v, lo, mid, l, r), query(2*v+1, mid+1, hi, l, r));
+    }
+};
+```
+
+## Using it
+
+```cpp
+// Only these two lines move. Everything above stays byte-for-byte identical.
+
+// range sum
+static long long merge(long long a, long long b) { return a + b; }
+static constexpr long long IDENT = 0;              // a + 0 == a
+
+// range minimum
+static long long merge(long long a, long long b) { return min(a, b); }
+static constexpr long long IDENT = LLONG_MAX;      // min(a, INF) == a
+
+// range maximum
+static long long merge(long long a, long long b) { return max(a, b); }
+static constexpr long long IDENT = LLONG_MIN;
+
+// range gcd
+static long long merge(long long a, long long b) { return __gcd(a, b); }
+static constexpr long long IDENT = 0;              // gcd(a, 0) == a
+
+// range OR / AND
+static long long merge(long long a, long long b) { return a | b; }   // IDENT = 0
+static long long merge(long long a, long long b) { return a & b; }   // IDENT = -1 (all ones)
+```
+
+<Note>
+Get `IDENT` wrong and only the *disjoint* branch misbehaves — queries that happen to align with
+node boundaries still pass. That is why a broken identity survives small tests and dies on the
+judge.
+</Note>
+
+## Where these dies
+
+<Fails>
+
+<Fail name="Sparse table for sums" tempting="it's O(1) for min, so use it for sum too">
+
+A sparse table answers `query(l, r)` by merging **two overlapping** blocks of length `2^k` that
+together cover `[l, r]`.
+
+<Spec
+  input="static array a[1..n], then q queries (l, r)"
+  output="the reduction of a[l..r]"
+  limits="overlap is unavoidable unless r - l + 1 is an exact power of two"
+/>
+
+<Example label="Counterexample">
+
+```text
+a = [5, 5, 5]      query(0, 2),  k = log2(3) = 1
+
+blocks: a[0..1] and a[1..2]   ← index 1 is in BOTH
+
+min -> min(5, 5) = 5          correct, min is idempotent
+sum -> 10 + 10  = 20          WRONG, true sum is 15 (a[1] counted twice)
+```
+
+</Example>
+
+**Why:** idempotence is what makes the double-count harmless. Sum doesn't have it.
+→ use a prefix array (no updates) or a Fenwick tree (point updates).
+
+</Fail>
+
+<Fail name="Prefix array for minimum" tempting="prefix works for sum, so subtract for min too">
+
+You precompute `pre[i] = f(a[0..i])` and answer `f(l..r)` as `pre[r] ⊖ pre[l-1]`.
+
+<Spec
+  input="static array a[1..n], then q queries (l, r)"
+  output="f over a[l..r]"
+  limits="requires f to have an inverse"
+/>
+
+<Example label="Counterexample">
+
+```text
+a = [1, 9, 9]
+
+pre_min = [1, 1, 1]
+query(1, 2) wants min(9, 9) = 9
+but pre_min[2] and pre_min[0] are both 1 — the 1 at index 0
+has already swallowed everything. No subtraction recovers 9.
+```
+
+</Example>
+
+**Why:** min has no inverse — information is destroyed, not accumulated.
+→ sparse table (static) or segment tree (with updates).
+
+</Fail>
+
+</Fails>

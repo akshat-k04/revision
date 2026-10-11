@@ -1,0 +1,37 @@
+---
+title: AVL Tree
+order: 1
+difficulty: medium
+time: "O(log n) all ops"
+space: "O(n)"
+---
+
+<UseWhen>
+Lookup-heavy ordered data where you want the **shallowest possible** tree. Rarely the right answer
+in practice — the standard library gives you red-black for free.
+</UseWhen>
+
+A BST where, for every node, the heights of its two subtrees differ by at most 1.
+
+<Spec
+  input="a sequence of insert / erase / search operations by key"
+  output="ordered-set semantics with O(log n) worst case"
+  limits="height stays ≤ 1.44 log2(n) — the tightest of the three"
+/>
+
+<Logic>
+
+1. Store a **height** (or balance factor `height(left) - height(right)`) in each node.
+2. Insert or erase as in a plain BST, then walk back up the path recomputing heights.
+3. The first node where the balance factor hits `±2` is unbalanced. Four cases, two primitives:
+   - **LL** → one right rotation
+   - **RR** → one left rotation
+   - **LR** → left-rotate the child, then right-rotate the node
+   - **RL** → right-rotate the child, then left-rotate the node
+4. Insert needs **at most one** rotation (possibly a double). Erase can need rebalancing at
+   **every** ancestor — that's the whole reason it loses to red-black on write-heavy loads.
+
+What to say out loud: *"AVL keeps subtree heights within 1, so it's shallower than red-black and
+better for lookups, but erase can cascade rotations all the way to the root."*
+
+</Logic>

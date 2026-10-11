@@ -1,0 +1,75 @@
+---
+title: Count Inversions
+order: 8
+difficulty: medium
+time: "O(n log n)"
+space: "O(n)"
+---
+
+<UseWhen>
+The classic sign you need a **BIT over value space, not index space**. Any "how many earlier/later
+elements are smaller than this one" question is this problem in disguise.
+</UseWhen>
+
+An inversion is a pair of indices `i < j` with `a[i] > a[j]`. Given an array, count its inversions.
+
+<Spec
+  input="a[0..n-1]"
+  output="number of pairs (i, j) with i < j and a[i] > a[j]"
+  limits="1 ≤ n ≤ 1e5 · |a[i]| ≤ 1e9 · answer up to n(n-1)/2, needs 64-bit"
+/>
+
+<Example>
+
+```text
+a = [8, 4, 2, 1]        -> 6     every pair is inverted
+a = [1, 20, 6, 4, 5]    -> 5     (20,6) (20,4) (20,5) (6,4) (6,5)
+```
+
+</Example>
+
+<Logic>
+
+1. Rephrase the pair condition as a counting question about one element: walk **right to left**,
+   and for each `a[i]` ask *"how many already-seen values are strictly smaller than `a[i]`?"*. Each
+   such value sits to the right and is smaller — one inversion. Summing over `i` counts every pair
+   exactly once.
+2. "How many seen values are `< x`" is a **prefix count** — if you index a Fenwick tree by
+   **value** rather than position. Seeing a value means `update(rank(x), +1)`; the question is
+   `prefix(rank(x) - 1)`.
+3. Values can be up to `1e9`, so a tree over raw values is impossible. **Coordinate compress**:
+   sort the distinct values, and replace each with its rank. Order is all that matters, and ranks
+   preserve order.
+4. `n` updates and `n` prefix queries, each `O(log n)`.
+
+Merge sort gives the same bound by counting cross-pairs during the merge. The BIT version
+generalises better — swap the query and you get "count greater", "count in a range", and so on.
+
+`O(n log n)` · `O(n)` space
+
+</Logic>
+
+<Code>
+
+```cpp
+// needs the BIT from the Fenwick card
+long long countInversions(const vector<int>& a) {
+    // 1. coordinate compress: value -> rank in [0, m)
+    vector<int> sorted = a;
+    sort(sorted.begin(), sorted.end());
+    sorted.erase(unique(sorted.begin(), sorted.end()), sorted.end());
+
+    BIT bit(sorted.size());
+    long long inv = 0;
+
+    // 2. right to left: count already-seen values strictly smaller
+    for (int i = (int)a.size() - 1; i >= 0; --i) {
+        int r = lower_bound(sorted.begin(), sorted.end(), a[i]) - sorted.begin();
+        if (r > 0) inv += bit.prefix(r - 1);        // strictly smaller ⇒ r-1
+        bit.update(r, 1);                           // mark a[i] as seen
+    }
+    return inv;
+}
+```
+
+</Code>

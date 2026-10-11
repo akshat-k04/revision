@@ -1,0 +1,117 @@
+---
+title: Lazy Propagation
+order: 6
+difficulty: hard
+time: "O(log n) range update + range query"
+space: "O(n)"
+---
+
+<UseWhen>
+**Range update** as well as range query. The moment an update touches a whole interval rather than
+one index, a plain segment tree degrades to `O(n)` — add a lazy tag.
+</UseWhen>
+
+Maintain an array under `update(l, r, v)` which adds `v` to every element in `a[l..r]`, and
+`query(l, r)` which returns the sum of `a[l..r]`. Both must be `O(log n)`.
+
+<Spec
+  input="a[0..n-1], then q operations: update(l, r, v) or query(l, r)"
+  output="the sum for each query, reflecting all earlier range adds"
+  limits="1 ≤ n, q ≤ 1e5 · |v| ≤ 1e9 · sums need 64-bit"
+/>
+
+<Example>
+
+```text
+a = [1, 2, 3, 4, 5]
+
+query(0, 4)       -> 15
+update(1, 3, +10)                  a is now [1, 12, 13, 14, 5]
+query(1, 2)       -> 25
+query(0, 4)       -> 45
+```
+
+</Example>
+
+<Logic>
+
+1. A range update can't walk to every leaf — that's `O(n)`. But notice a plain query already stops
+   at **fully-covered** nodes. Do the same for updates: stop there, and leave a note.
+2. The note — the **lazy tag** `lz[v]` — means *"this whole subtree still owes this update"*. Two
+   halves, and keeping them straight is the whole technique:
+   - the node's **own** value is corrected **immediately**
+   - the **children** are corrected **later**
+3. `apply(v, lo, hi, add)` does both halves: `t[v] += add * (hi - lo + 1)` and `lz[v] += add`. That
+   **length factor** is the most common bug — adding `v` to a range of 5 raises the sum by `5v`,
+   not `v`. For a min-tree it would be `t[v] += add` with no factor, because the length doesn't
+   scale a minimum.
+4. `push(v)` — before you ever recurse **past** a node, hand its tag to both children and clear it.
+   A tag you forget to push is the only way this breaks.
+5. After recursing, pull up as usual: `t[v] = t[2v] + t[2v+1]`.
+6. So every recursive function gains one line at the top (`push`) and keeps its line at the bottom
+   (pull up). Query changes in exactly the same way as update.
+
+Order matters: push **before** descending, pull **after** returning.
+
+`O(log n)` for both · `O(4n)` for the tree plus `O(4n)` for the tags
+
+</Logic>
+
+<Code>
+
+```cpp
+struct LazySeg {
+    int n;
+    vector<long long> t, lz;                       // lz[v] = pending add for this subtree
+
+    LazySeg(const vector<long long>& a) : n(a.size()), t(4 * n), lz(4 * n, 0) {
+        build(1, 0, n - 1, a);
+    }
+
+    void build(int v, int lo, int hi, const vector<long long>& a) {
+        if (lo == hi) { t[v] = a[lo]; return; }
+        int mid = (lo + hi) / 2;
+        build(2 * v, lo, mid, a);
+        build(2 * v + 1, mid + 1, hi, a);
+        t[v] = t[2 * v] + t[2 * v + 1];
+    }
+
+    // correct this node NOW, remember the debt for its children
+    void apply(int v, int lo, int hi, long long add) {
+        t[v]  += add * (hi - lo + 1);              // ← length factor: sum scales, min would not
+        lz[v] += add;
+    }
+
+    // hand the tag down before looking at children
+    void push(int v, int lo, int hi) {
+        if (!lz[v]) return;
+        int mid = (lo + hi) / 2;
+        apply(2 * v, lo, mid, lz[v]);
+        apply(2 * v + 1, mid + 1, hi, lz[v]);
+        lz[v] = 0;
+    }
+
+    void update(int v, int lo, int hi, int l, int r, long long add) {
+        if (r < lo || hi < l) return;                       // disjoint
+        if (l <= lo && hi <= r) { apply(v, lo, hi, add); return; }   // contained — stop, tag it
+        push(v, lo, hi);                                    // partial — must descend, so push
+        int mid = (lo + hi) / 2;
+        update(2 * v, lo, mid, l, r, add);
+        update(2 * v + 1, mid + 1, hi, l, r, add);
+        t[v] = t[2 * v] + t[2 * v + 1];                     // pull up
+    }
+
+    long long query(int v, int lo, int hi, int l, int r) {
+        if (r < lo || hi < l)   return 0;                   // 0 is the identity for sum
+        if (l <= lo && hi <= r) return t[v];
+        push(v, lo, hi);                                    // same push, same place
+        int mid = (lo + hi) / 2;
+        return query(2 * v, lo, mid, l, r) + query(2 * v + 1, mid + 1, hi, l, r);
+    }
+
+    void update(int l, int r, long long add) { update(1, 0, n - 1, l, r, add); }
+    long long query(int l, int r)            { return query(1, 0, n - 1, l, r); }
+};
+```
+
+</Code>

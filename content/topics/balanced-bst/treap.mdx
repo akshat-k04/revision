@@ -1,0 +1,76 @@
+---
+title: Treap
+order: 3
+difficulty: hard
+time: "O(log n) expected"
+space: "O(n)"
+---
+
+<UseWhen>
+The one balanced BST worth writing from memory. Competitive programming, when you need **split**
+and **merge** on an ordered sequence — implicit treaps give you "insert at position k", "reverse a
+subarray", "move a block", none of which `std::map` can do.
+</UseWhen>
+
+A BST by key that is simultaneously a **max-heap by a random priority**. Randomness does the
+balancing, so there is no rotation case analysis at all.
+
+<Spec
+  input="a sequence of insert / erase / split / merge operations"
+  output="ordered-set or ordered-sequence semantics, O(log n) expected"
+  limits="expected, not worst case — a bad RNG seed can degrade it"
+/>
+
+<Logic>
+
+1. Each node gets a key and a **random priority**. Keys obey the BST property; priorities obey the
+   heap property. For a fixed set of keys and distinct priorities, that tree is **unique**.
+2. The shape is therefore the BST you'd get by inserting the keys in decreasing priority order —
+   i.e. a **random** insertion order. Random BSTs are `O(log n)` deep in expectation. That is the
+   entire balance argument, and why there are no rotation cases to memorise.
+3. Everything is built from two primitives:
+   - **split(t, k)** → two treaps, keys `≤ k` and keys `> k`
+   - **merge(a, b)** → one treap, assuming every key in `a` is `<` every key in `b`
+4. Then `insert` = split, merge, merge. `erase` = split twice, merge the outer parts. You never
+   write a rotation.
+5. **Implicit treap**: replace the key with *subtree size*, so position in the sequence becomes the
+   search key. Now split means "first `k` elements", and you have an array with `O(log n)`
+   insert-at-position, erase-at-position and reverse-range.
+
+</Logic>
+
+<Code>
+
+```cpp
+struct Node {
+    int key, pri, size = 1;
+    Node *l = nullptr, *r = nullptr;
+    Node(int k) : key(k), pri(rand()) {}
+};
+
+int sz(Node* t) { return t ? t->size : 0; }
+void pull(Node* t) { if (t) t->size = 1 + sz(t->l) + sz(t->r); }
+
+// every key in a < every key in b
+Node* merge(Node* a, Node* b) {
+    if (!a || !b) return a ? a : b;
+    if (a->pri > b->pri) { a->r = merge(a->r, b); pull(a); return a; }
+    else                 { b->l = merge(a, b->l); pull(b); return b; }
+}
+
+// left gets keys <= k, right gets keys > k
+void split(Node* t, int k, Node*& left, Node*& right) {
+    if (!t) { left = right = nullptr; return; }
+    if (t->key <= k) { split(t->r, k, t->r, right); left = t; }
+    else             { split(t->l, k, left, t->l); right = t; }
+    pull(t);
+}
+
+Node* insert(Node* t, int key) {
+    Node *a, *b;
+    split(t, key, a, b);
+    return merge(merge(a, new Node(key)), b);
+}
+```
+
+</Code>

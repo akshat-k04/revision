@@ -1,0 +1,67 @@
+---
+title: Red-Black Tree
+order: 2
+difficulty: medium
+time: "O(log n) all ops"
+space: "O(n)"
+---
+
+<UseWhen>
+You don't choose it — you **get** it. `std::map`, `std::set`, `std::multimap` and Java's `TreeMap`
+are all red-black trees. Know the invariants so you can reason about the guarantees.
+</UseWhen>
+
+A BST where every node is red or black, satisfying four invariants that together bound the height
+at `2 log2(n+1)`.
+
+<Spec
+  input="a sequence of insert / erase / search operations by key"
+  output="ordered-set semantics with O(log n) worst case"
+  limits="height ≤ 2 log2(n+1) — looser than AVL, cheaper to maintain"
+/>
+
+<Logic>
+
+The four invariants, and the one consequence:
+
+1. Every node is red or black; the root is black.
+2. Every leaf (the null sentinel) is black.
+3. **A red node's children are both black** — no two reds in a row.
+4. **Every path from a node down to its leaves contains the same number of black nodes** — equal
+   black-height.
+
+From 3 and 4: the longest root-to-leaf path is at most **twice** the shortest. Alternating
+red/black is the worst you can do, all-black is the best. Hence `O(log n)`.
+
+Why it beats AVL on writes: insert needs **at most 2** rotations, erase **at most 3** — both
+constant, unlike AVL's possible `O(log n)` cascade on erase. The recolouring may propagate upward,
+but recolouring is cheap.
+
+What to say out loud: *"Red-black trades a slightly deeper tree for constant-bounded rotations per
+update, which is why the STL uses it for general-purpose ordered containers."*
+
+</Logic>
+
+<Code>
+
+```cpp
+// You use it, you don't write it:
+#include <map>
+#include <set>
+
+std::map<int, string> m;          // red-black tree, ordered by key
+m[5] = "five";
+auto it = m.lower_bound(3);       // first key >= 3, O(log n)
+
+std::set<int> s{4, 1, 9};
+auto nxt = s.upper_bound(4);      // successor of 4  -> 9
+if (nxt != s.begin()) --nxt;      // predecessor walk
+
+// Need order statistics (k-th smallest, rank of x)? std::map can't.
+// Use a BIT over compressed values, or GNU pbds:
+//   __gnu_pbds::tree<int, null_type, less<int>, rb_tree_tag,
+//                    tree_order_statistics_node_update>
+//   .find_by_order(k)  .order_of_key(x)
+```
+
+</Code>
