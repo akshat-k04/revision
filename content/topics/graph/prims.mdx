@@ -1,0 +1,102 @@
+---
+title: MST — Prim's
+order: 10
+difficulty: medium
+time: "O(E log V)"
+space: "O(V + E)"
+---
+
+<UseWhen>
+Cheapest set of edges connecting **every** vertex — cabling, road networks, clustering. Prefer
+Prim's on **dense** graphs; prefer [Kruskal's](#mst-kruskals) when the edges arrive as a list or
+are already sorted.
+</UseWhen>
+
+Return the total weight of a minimum spanning tree, or that the graph is disconnected.
+
+### Approach
+
+Grow **one tree** outward from an arbitrary start vertex.
+
+1. Keep a set of vertices already in the tree (`inMST`) and a min-heap of candidate edges
+   `{weight, vertex}`.
+2. Seed the heap with the start vertex at weight 0.
+3. Pop the cheapest edge. If its vertex is already in the tree, it's a stale entry — skip it.
+   (This is the same lazy-deletion idea as Dijkstra.)
+4. Otherwise add the vertex, add the weight, and push all **its** edges that lead outside the tree.
+5. Stop after `V` vertices. If the heap empties first, the graph was disconnected — no spanning
+   tree exists.
+
+**Why greedy is safe — the cut property.** Split the vertices into "in the tree" and "not in the
+tree". The cheapest edge crossing that divide belongs to *some* MST. Proof: take an MST without it;
+adding that edge makes a cycle, which must cross back over the divide via some other edge of
+weight `≥` it; swap them and the tree is no worse. Prim's picks exactly that cheapest crossing
+edge every step, so it never makes a wrong move.
+
+Note the shape is almost identical to [Dijkstra](#dijkstra) — the one difference is what you push:
+Dijkstra pushes `dist[node] + w` (distance from the **source**), Prim's pushes just `w` (distance
+from the **tree**).
+
+### Complexity
+
+`O(E log V)` — every edge can be pushed once, every heap operation `log`. `O(V + E)` space.
+The `O(V²)` array version has no heap and **wins on dense graphs** where `E ≈ V²`.
+
+<Code>
+
+```cpp
+// returns total MST weight, or -1 if the graph is disconnected
+long long primMST(int n, vector<vector<pair<int,int>>>& adj) {
+    vector<bool> inMST(n, false);
+
+    // min-heap of {edge weight, vertex} — weight to reach it FROM THE TREE
+    priority_queue<pair<long long,int>,
+                   vector<pair<long long,int>>,
+                   greater<pair<long long,int>>> pq;
+
+    pq.push({0, 0});                            // start anywhere; vertex 0 costs nothing
+    long long total = 0;
+    int taken = 0;
+
+    while (!pq.empty() && taken < n) {
+        auto [w, node] = pq.top(); pq.pop();
+
+        if (inMST[node]) continue;              // stale entry, already absorbed
+
+        inMST[node] = true;                     // ← commit here, not when pushing
+        total += w;
+        ++taken;
+
+        for (auto [next, weight] : adj[node])
+            if (!inMST[next])
+                pq.push({weight, next});        // NOTE: just `weight`, not total + weight.
+                                                // That single difference is what separates
+                                                // Prim's from Dijkstra.
+    }
+    return taken == n ? total : -1;             // heap ran dry ⇒ disconnected
+}
+
+// Keeping the actual edges: remember who pulled each vertex in.
+long long primWithEdges(int n, vector<vector<pair<int,int>>>& adj,
+                        vector<pair<int,int>>& mstEdges) {
+    vector<bool> inMST(n, false);
+    vector<int> parent(n, -1);
+    priority_queue<pair<long long,int>, vector<pair<long long,int>>,
+                   greater<pair<long long,int>>> pq;
+    pq.push({0, 0});
+    long long total = 0; int taken = 0;
+
+    while (!pq.empty() && taken < n) {
+        auto [w, node] = pq.top(); pq.pop();
+        if (inMST[node]) continue;
+        inMST[node] = true; total += w; ++taken;
+        if (parent[node] != -1) mstEdges.push_back({parent[node], node});
+
+        for (auto [next, weight] : adj[node])
+            if (!inMST[next]) { pq.push({weight, next}); }
+    }
+    return taken == n ? total : -1;
+}
+```
+
+</Code>

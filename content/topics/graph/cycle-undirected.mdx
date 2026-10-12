@@ -1,0 +1,98 @@
+---
+title: Cycle Detection — Undirected
+order: 3
+difficulty: easy
+time: "O(V + E)"
+space: "O(V)"
+---
+
+<UseWhen>
+"Is this graph a tree?", "would adding this edge create a loop?", "are there redundant
+connections?". A connected undirected graph is a tree exactly when it has no cycle.
+</UseWhen>
+
+Return whether the undirected graph contains at least one cycle.
+
+### Approach
+
+The naive idea — "I reached a visited vertex, so there's a cycle" — is wrong. In an undirected
+graph every edge goes both ways, so from `v` you *always* see `u` again immediately. That isn't a
+cycle, it's the edge you just walked.
+
+1. Carry the vertex you came from as `parent`.
+2. A neighbour that is **visited and is not the parent** means you've found a second, different way
+   into that vertex → cycle.
+3. For BFS, store the parent in an array instead of a function argument; same test.
+4. Loop the driver over all components.
+
+The DSU alternative is often shorter: process each edge, and if its two endpoints are already in
+the same set, that edge closes a cycle.
+
+<Note>
+`next != parent` assumes **no parallel edges**. If `u—v` appears twice, those two edges *are* a
+cycle, but each looks like the other's parent and both get skipped. With multi-edges, track the
+edge id you arrived on, not the vertex. A self-loop `u—u` is also a cycle and needs its own check.
+</Note>
+
+### Complexity
+
+`O(V + E)` time, `O(V)` space for `visited` plus recursion or the queue.
+The DSU version is `O(E · α(V))`, effectively `O(E)`.
+
+<Code>
+
+```cpp
+// ── DFS: carry the parent ────────────────────────────────────────
+bool dfsCycle(int node, int parent, vector<vector<int>>& adj, vector<bool>& visited) {
+    visited[node] = true;
+
+    for (int next : adj[node]) {
+        if (!visited[next]) {
+            if (dfsCycle(next, node, adj, visited)) return true;
+        }
+        else if (next != parent) {
+            return true;              // visited, and NOT where we came from ⇒ cycle
+        }
+    }
+    return false;
+}
+
+bool hasCycleUndirected(int n, vector<vector<int>>& adj) {
+    vector<bool> visited(n, false);
+    for (int i = 0; i < n; ++i)
+        if (!visited[i] && dfsCycle(i, -1, adj, visited))
+            return true;
+    return false;
+}
+
+// ── BFS: same test, parent kept in an array ──────────────────────
+bool bfsCycle(int src, vector<vector<int>>& adj, vector<bool>& visited) {
+    vector<int> parent(adj.size(), -1);
+    queue<int> q;
+    visited[src] = true;
+    q.push(src);
+
+    while (!q.empty()) {
+        int node = q.front(); q.pop();
+        for (int next : adj[node]) {
+            if (!visited[next]) {
+                visited[next] = true;
+                parent[next] = node;
+                q.push(next);
+            }
+            else if (next != parent[node]) return true;
+        }
+    }
+    return false;
+}
+
+// ── DSU: an edge inside an existing component closes a cycle ─────
+bool hasCycleDSU(int n, vector<pair<int,int>>& edges) {
+    DSU dsu(n);
+    for (auto [u, v] : edges)
+        if (!dsu.unite(u, v)) return true;     // already connected
+    return false;
+}
+```
+
+</Code>

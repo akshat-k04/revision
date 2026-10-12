@@ -1,0 +1,108 @@
+---
+title: Kosaraju — SCC
+order: 12
+difficulty: hard
+time: "O(V + E)"
+space: "O(V + E)"
+---
+
+<UseWhen>
+Find **strongly connected components** of a directed graph — maximal groups where every vertex can
+reach every other. Used to collapse a cyclic graph into a DAG of components, for 2-SAT, and for
+dependency-cycle analysis.
+</UseWhen>
+
+Return the vertices partitioned into strongly connected components.
+
+### Approach
+
+Two DFS passes, and the order between them is the entire trick.
+
+1. **Pass 1 — on the original graph.** DFS everything, pushing each vertex onto a list **on exit**
+   (post-order). This is a topological-ish order: a vertex finishes only after everything it can
+   reach has finished.
+2. **Build the reverse graph** — flip every edge.
+3. **Pass 2 — on the reversed graph, taking vertices in reverse finish order.** Each DFS tree you
+   grow is exactly one SCC.
+
+**Why that works.** Reversing the edges doesn't change which vertices are mutually reachable — if
+`u ⇄ v` before, then `u ⇄ v` after. So the SCCs are identical in both graphs. What reversing *does*
+change is everything else: a one-way path `A → B` between components becomes `B → A`.
+
+Start pass 2 at the vertex that finished **last**. It belongs to a "source" component — nothing
+outside can reach it. In the **reversed** graph, that source becomes a sink, so a DFS from it is
+trapped inside its own component and cannot leak into any other. It collects exactly one SCC, you
+remove it, and the next unvisited vertex in reverse-finish order is a source of what's left.
+
+Finish order is what guarantees you always start at a component that can't leak. That is the whole
+algorithm.
+
+**Tarjan's SCC** does the same job in a **single** pass using `low`-links, and is faster for it.
+Kosaraju survives in interviews because it is far easier to reconstruct under pressure — two plain
+DFS passes and a reversal, with nothing to misremember.
+
+### Complexity
+
+`O(V + E)` time — two full traversals plus one pass to build the reversed graph.
+`O(V + E)` space, dominated by storing that reversed graph.
+
+<Code>
+
+```cpp
+vector<vector<int>> kosaraju(int n, vector<vector<int>>& adj) {
+    // ── pass 1: record finish order on the ORIGINAL graph ────────
+    vector<bool> visited(n, false);
+    vector<int> order;                          // order.back() finished last
+
+    function<void(int)> dfs1 = [&](int node) {
+        visited[node] = true;
+        for (int next : adj[node])
+            if (!visited[next]) dfs1(next);
+        order.push_back(node);                  // ON EXIT
+    };
+    for (int i = 0; i < n; ++i)
+        if (!visited[i]) dfs1(i);
+
+    // ── reverse every edge ───────────────────────────────────────
+    vector<vector<int>> rev(n);
+    for (int u = 0; u < n; ++u)
+        for (int v : adj[u])
+            rev[v].push_back(u);
+
+    // ── pass 2: reversed graph, REVERSE finish order ─────────────
+    fill(visited.begin(), visited.end(), false);
+    vector<vector<int>> sccs;
+
+    function<void(int, vector<int>&)> dfs2 = [&](int node, vector<int>& comp) {
+        visited[node] = true;
+        comp.push_back(node);
+        for (int next : rev[node])
+            if (!visited[next]) dfs2(next, comp);
+    };
+
+    for (int i = n - 1; i >= 0; --i) {          // last finished goes first
+        int node = order[i];
+        if (!visited[node]) {
+            vector<int> comp;
+            dfs2(node, comp);                   // trapped inside one SCC
+            sccs.push_back(comp);
+        }
+    }
+    return sccs;
+}
+
+// Collapsing to the condensation DAG — the usual reason you wanted SCCs.
+vector<vector<int>> condense(int n, vector<vector<int>>& adj, vector<vector<int>>& sccs) {
+    vector<int> id(n);
+    for (int c = 0; c < (int)sccs.size(); ++c)
+        for (int v : sccs[c]) id[v] = c;
+
+    vector<vector<int>> dag(sccs.size());
+    for (int u = 0; u < n; ++u)
+        for (int v : adj[u])
+            if (id[u] != id[v]) dag[id[u]].push_back(id[v]);   // cross-component edges only
+    return dag;                                  // guaranteed acyclic
+}
+```
+
+</Code>

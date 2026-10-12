@@ -51,6 +51,8 @@ export interface TopicMeta {
   title: string;
   oneLiner: string;
   part: PartId;
+  /** Heading for the cards section — "Problems" by default, "Algorithms" for graph. */
+  itemsLabel: string;
   order: number;
 }
 
@@ -128,6 +130,7 @@ export function getTopics(): Topic[] {
         title: String(data.title ?? slug),
         oneLiner: String(data.oneLiner ?? ""),
         part: (data.part as PartId) ?? "patterns",
+        itemsLabel: String(data.itemsLabel ?? "Problems"),
         order: Number(data.order ?? 999),
         body: content,
         templates: extractTemplates(content),

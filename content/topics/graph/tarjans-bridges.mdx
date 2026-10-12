@@ -1,0 +1,126 @@
+---
+title: Tarjan — Bridges
+order: 13
+difficulty: hard
+time: "O(V + E)"
+space: "O(V)"
+---
+
+<UseWhen>
+Find **critical connections** — edges whose removal disconnects the graph. Network single points of
+failure, "which cable is critical". The same `low`-link machinery gives articulation points
+(critical *vertices*) with one changed comparison.
+</UseWhen>
+
+Return every bridge in an undirected graph.
+
+### Approach
+
+Run a DFS and track two numbers per vertex:
+
+1. **`disc[u]`** — the timestamp when `u` was first discovered. Fixed forever.
+2. **`low[u]`** — the smallest `disc` reachable from `u`'s subtree using tree edges plus **at most
+   one back edge**. This answers: *"from down here, what is the highest point I can climb back to
+   without reusing my parent edge?"*
+
+Then, for a tree edge `u → v`:
+
+3. **`low[v] > disc[u]` ⇒ `u—v` is a bridge.** Read it literally: everything in `v`'s subtree can
+   only climb back as far as `v` itself — nothing down there has a back edge reaching `u` or
+   above. So the only way out of that subtree is through this edge. Cut it, and the subtree is
+   stranded.
+4. If `low[v] <= disc[u]`, some back edge bypasses the edge, so it's redundant.
+
+Updating `low`:
+
+5. After recursing into a child: `low[u] = min(low[u], low[v])` — inherit whatever the child could
+   reach.
+6. On a back edge to an already-visited `v`: `low[u] = min(low[u], disc[v])` — **`disc[v]`, not
+   `low[v]`**. You're recording the vertex you can jump to, not where *that* vertex could get to;
+   using `low` here silently over-reports reachability and loses bridges.
+
+Skip the edge back to your parent — that's the one you arrived on, not a genuine alternative route.
+
+<Note>
+`next == parent` breaks with **parallel edges**: two separate `u—v` edges mean neither is a bridge,
+but both get skipped as "the parent edge". Track the **edge id** you arrived on and skip only that
+one. For articulation points instead of bridges, the test becomes `low[v] >= disc[u]` for non-root
+vertices, and the root is an articulation point iff it has more than one DFS child.
+</Note>
+
+### Complexity
+
+`O(V + E)` time — one DFS, constant work per edge. `O(V)` space for `disc`, `low` and the
+recursion stack.
+
+<Code>
+
+```cpp
+vector<pair<int,int>> findBridges(int n, vector<vector<int>>& adj) {
+    vector<int> disc(n, -1), low(n, -1);
+    vector<pair<int,int>> bridges;
+    int timer = 0;
+
+    function<void(int,int)> dfs = [&](int node, int parent) {
+        disc[node] = low[node] = timer++;       // discovered now; can reach at least here
+
+        for (int next : adj[node]) {
+            if (next == parent) continue;       // the edge we arrived on — not an alternative
+
+            if (disc[next] == -1) {             // tree edge: unvisited child
+                dfs(next, node);
+                low[node] = min(low[node], low[next]);      // inherit the child's reach
+
+                if (low[next] > disc[node])     // child's subtree cannot climb past me
+                    bridges.push_back({node, next});
+            }
+            else {                              // back edge to an ancestor
+                low[node] = min(low[node], disc[next]);     // disc, NOT low
+            }
+        }
+    };
+
+    for (int i = 0; i < n; ++i)
+        if (disc[i] == -1) dfs(i, -1);          // graph may be disconnected
+
+    return bridges;
+}
+
+// Articulation points — same machinery, two changes:
+//   >= instead of >, and the root is special.
+vector<int> findArticulationPoints(int n, vector<vector<int>>& adj) {
+    vector<int> disc(n, -1), low(n, -1);
+    vector<bool> isCut(n, false);
+    int timer = 0;
+
+    function<void(int,int)> dfs = [&](int node, int parent) {
+        disc[node] = low[node] = timer++;
+        int children = 0;
+
+        for (int next : adj[node]) {
+            if (next == parent) continue;
+            if (disc[next] == -1) {
+                ++children;
+                dfs(next, node);
+                low[node] = min(low[node], low[next]);
+
+                if (parent != -1 && low[next] >= disc[node])   // >= : node itself is the chokepoint
+                    isCut[node] = true;
+            }
+            else low[node] = min(low[node], disc[next]);
+        }
+
+        if (parent == -1 && children > 1)       // root splits two subtrees
+            isCut[node] = true;
+    };
+
+    for (int i = 0; i < n; ++i)
+        if (disc[i] == -1) dfs(i, -1);
+
+    vector<int> out;
+    for (int i = 0; i < n; ++i) if (isCut[i]) out.push_back(i);
+    return out;
+}
+```
+
+</Code>

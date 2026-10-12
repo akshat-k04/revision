@@ -1,0 +1,73 @@
+---
+title: BFS
+order: 2
+difficulty: easy
+time: "O(V + E)"
+space: "O(V)"
+---
+
+<UseWhen>
+**Shortest path in an unweighted graph** — this is the headline use. Also level-order processing,
+and anything phrased as "minimum number of steps/moves".
+</UseWhen>
+
+Visit vertices in order of distance from the source: all at distance 1, then all at distance 2, and
+so on. Returns the number of edges from `src` to every vertex, or `-1` if unreachable.
+
+### Approach
+
+1. Keep a `dist` array initialised to `-1`, doubling as "not visited yet".
+2. Set `dist[src] = 0`, push `src`.
+3. Pop a node, and for each unvisited neighbour set `dist[next] = dist[node] + 1` and push it.
+4. **Mark visited at push time, not pop time.** If you mark on pop, a vertex with two in-edges gets
+   queued twice and processed twice. This is the single most common BFS bug.
+
+Why the first arrival is optimal: the queue only ever holds vertices at distance `d` and `d+1`, so
+it hands them out in non-decreasing distance order. The first time you reach a vertex is therefore
+via a shortest path — **provided every edge costs the same**. The moment weights differ, this
+breaks and you need [Dijkstra](#dijkstra).
+
+### Complexity
+
+`O(V + E)` time — each vertex enters the queue once, each edge is examined once.
+`O(V)` space for the queue and the distance array.
+
+<Code>
+
+```cpp
+vector<int> bfs(int src, int n, vector<vector<int>>& adj) {
+    vector<int> dist(n, -1);                    // -1 doubles as "not visited"
+    queue<int> q;
+
+    dist[src] = 0;
+    q.push(src);
+
+    while (!q.empty()) {
+        int node = q.front(); q.pop();
+
+        for (int next : adj[node])
+            if (dist[next] == -1) {             // first time we see it = shortest
+                dist[next] = dist[node] + 1;
+                q.push(next);                   // mark AND push together
+            }
+    }
+    return dist;
+}
+
+// Multi-source: seed the queue with every source at distance 0.
+// "Nearest exit", "rotting oranges", "distance to nearest 1" are all this.
+vector<int> multiSourceBfs(vector<int>& sources, int n, vector<vector<int>>& adj) {
+    vector<int> dist(n, -1);
+    queue<int> q;
+    for (int s : sources) { dist[s] = 0; q.push(s); }
+
+    while (!q.empty()) {
+        int node = q.front(); q.pop();
+        for (int next : adj[node])
+            if (dist[next] == -1) { dist[next] = dist[node] + 1; q.push(next); }
+    }
+    return dist;
+}
+```
+
+</Code>

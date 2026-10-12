@@ -1,0 +1,91 @@
+---
+title: Floyd–Warshall
+order: 9
+difficulty: medium
+time: "O(V³)"
+space: "O(V²)"
+---
+
+<UseWhen>
+Shortest path between **every pair** of vertices, on a small graph (`V ≤ ~400`). Handles negative
+weights. Also the cleanest way to compute **transitive closure** — "can i reach j at all".
+</UseWhen>
+
+Fill in `dist[i][j]` = shortest distance from `i` to `j`, for all pairs.
+
+### Approach
+
+It's a DP over **which vertices you're allowed to pass through**.
+
+1. Start with `dist[i][j]` = the direct edge, `0` on the diagonal, infinity otherwise.
+2. For each `k`, allow `k` as an intermediate vertex and ask: is going `i → k → j` better than what
+   I have? `dist[i][j] = min(dist[i][j], dist[i][k] + dist[k][j])`.
+3. After the `k` iteration finishes, `dist[i][j]` is the best path using only
+   `{0 … k}` as intermediates. After `k = V-1`, every vertex is allowed → the true answer.
+
+**`k` must be the outermost loop.** This is the entire algorithm and the only thing to get right.
+`k` indexes the DP layer; `i` and `j` just fill that layer in. Put `k` inside and you're computing
+a layer from itself — a meaningless recurrence that happens to produce plausible-looking numbers,
+which is why the bug survives small tests.
+
+4. **Negative cycle detection:** afterwards, if any `dist[i][i] < 0`, vertex `i` sits on a negative
+   cycle — it left and came back having *gained*.
+
+### Complexity
+
+`O(V³)` time, `O(V²)` space — three nested loops over `V`, flat, no recursion, extremely cache
+friendly. At `V = 500` that's 1.25 × 10⁸ simple operations, roughly the practical ceiling.
+
+Running Dijkstra from every source is `O(V · E log V)`, which beats this on **sparse** graphs — but
+can't take negative weights.
+
+<Code>
+
+```cpp
+const long long INF = 1e18;
+
+void floydWarshall(vector<vector<long long>>& dist) {
+    int n = dist.size();
+
+    // dist[i][j] starts as the direct edge weight, 0 on the diagonal, INF otherwise.
+    for (int k = 0; k < n; ++k)                 // ← k OUTERMOST. Not negotiable.
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j) {
+                if (dist[i][k] == INF || dist[k][j] == INF) continue;   // no overflow
+                dist[i][j] = min(dist[i][j], dist[i][k] + dist[k][j]);
+            }
+    // after the k-th pass: best path using only {0..k} as intermediate vertices
+}
+
+bool hasNegativeCycle(vector<vector<long long>>& dist) {
+    for (int i = 0; i < (int)dist.size(); ++i)
+        if (dist[i][i] < 0) return true;        // left and came back richer
+    return false;
+}
+
+// Transitive closure — same shape, booleans instead of sums.
+void reachability(vector<vector<bool>>& reach) {
+    int n = reach.size();
+    for (int k = 0; k < n; ++k)
+        for (int i = 0; i < n; ++i)
+            if (reach[i][k])                    // skip the inner loop entirely
+                for (int j = 0; j < n; ++j)
+                    reach[i][j] = reach[i][j] || reach[k][j];
+}
+
+// Path reconstruction: record the first hop of the best route.
+void floydWithPath(vector<vector<long long>>& dist, vector<vector<int>>& nxt) {
+    int n = dist.size();
+    for (int k = 0; k < n; ++k)
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j) {
+                if (dist[i][k] == INF || dist[k][j] == INF) continue;
+                if (dist[i][k] + dist[k][j] < dist[i][j]) {
+                    dist[i][j] = dist[i][k] + dist[k][j];
+                    nxt[i][j] = nxt[i][k];      // to get to j, first go where you'd go for k
+                }
+            }
+}
+```
+
+</Code>

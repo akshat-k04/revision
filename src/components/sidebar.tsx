@@ -7,6 +7,7 @@ import { useState } from "react";
 export interface NavTopic {
   slug: string;
   title: string;
+  itemsLabel: string;
   templates: { slug: string; title: string }[];
   questions: { slug: string; title: string }[];
 }
@@ -74,7 +75,7 @@ function TopicLinks({ topics, onNavigate }: { topics: NavTopic[]; onNavigate?: (
             {active && (
               <div className="mt-1 mb-2 ml-2 space-y-2">
                 <AnchorGroup label="Templates" items={topic.templates} onNavigate={onNavigate} />
-                <AnchorGroup label="Problems" items={topic.questions} onNavigate={onNavigate} />
+                <AnchorGroup label={topic.itemsLabel} items={topic.questions} onNavigate={onNavigate} />
               </div>
             )}
           </div>

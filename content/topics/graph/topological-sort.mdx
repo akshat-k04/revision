@@ -1,0 +1,89 @@
+---
+title: Topological Sort
+order: 6
+difficulty: medium
+time: "O(V + E)"
+space: "O(V)"
+---
+
+<UseWhen>
+Anything phrased as "do X before Y": course prerequisites, build order, task scheduling, formula
+evaluation order. Requires a **DAG** — a cycle means no valid order exists.
+</UseWhen>
+
+Produce an ordering of the vertices such that for every edge `u → v`, `u` appears before `v`.
+Several valid orders usually exist; any one is fine.
+
+### Approach
+
+**DFS version — post-order, reversed.**
+
+1. DFS as usual, but push the node onto a list **on exit**, after all its descendants are done.
+2. A node finishes only once everything it points to has finished, so it lands *after* all its
+   dependents in that list.
+3. Reverse the list — now it's before. (Or push to a `stack` and pop.)
+
+**Kahn's version — peel off indegree zero.**
+
+1. Compute `indegree[v]` = number of edges pointing into `v`.
+2. Push every vertex with indegree 0 — these depend on nothing, so they can go first.
+3. Pop one, append it to the order, and decrement the indegree of each neighbour. Any neighbour
+   that drops to 0 has all its dependencies satisfied → push it.
+4. If the order ends up shorter than `V`, the graph had a cycle and no valid order exists.
+
+**Which one:** Kahn's, usually. It detects cycles for free, avoids recursion depth limits, and
+extends naturally — swap the queue for a `priority_queue` and you get the
+lexicographically smallest valid order.
+
+### Complexity
+
+Both are `O(V + E)` time and `O(V)` space. Kahn's does one extra `O(V + E)` pass to build the
+indegree array, which doesn't change the bound.
+
+<Code>
+
+```cpp
+// ── DFS: post-order, then reverse ────────────────────────────────
+void dfsTopo(int node, vector<vector<int>>& adj, vector<bool>& visited, vector<int>& order) {
+    visited[node] = true;
+    for (int next : adj[node])
+        if (!visited[next]) dfsTopo(next, adj, visited, order);
+    order.push_back(node);                      // ON EXIT — everything after me is already in
+}
+
+vector<int> topoSortDfs(int n, vector<vector<int>>& adj) {
+    vector<bool> visited(n, false);
+    vector<int> order;
+    for (int i = 0; i < n; ++i)
+        if (!visited[i]) dfsTopo(i, adj, visited, order);
+
+    reverse(order.begin(), order.end());        // post-order is backwards
+    return order;                               // NOTE: no cycle check — use Kahn if unsure
+}
+
+// ── Kahn / BFS: peel indegree-zero vertices ──────────────────────
+vector<int> topoSortKahn(int n, vector<vector<int>>& adj) {
+    vector<int> indegree(n, 0);
+    for (int u = 0; u < n; ++u)
+        for (int v : adj[u]) ++indegree[v];
+
+    queue<int> q;                               // priority_queue ⇒ lexicographically smallest
+    for (int i = 0; i < n; ++i)
+        if (indegree[i] == 0) q.push(i);        // depends on nothing
+
+    vector<int> order;
+    while (!q.empty()) {
+        int node = q.front(); q.pop();
+        order.push_back(node);
+
+        for (int next : adj[node])
+            if (--indegree[next] == 0)          // last dependency just cleared
+                q.push(next);
+    }
+
+    if ((int)order.size() != n) return {};      // cycle ⇒ no valid order
+    return order;
+}
+```
+
+</Code>

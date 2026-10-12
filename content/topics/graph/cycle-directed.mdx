@@ -1,0 +1,92 @@
+---
+title: Cycle Detection — Directed
+order: 5
+difficulty: medium
+time: "O(V + E)"
+space: "O(V)"
+---
+
+<UseWhen>
+Dependency graphs: circular imports, deadlock, "can all courses be finished", "is this build
+graph valid". A directed graph is a **DAG** exactly when it has no cycle.
+</UseWhen>
+
+Return whether the directed graph contains a cycle.
+
+### Approach
+
+The parent trick from the undirected case is **useless here** — edges are one-way, so revisiting a
+vertex is normal and says nothing. Example: `0→1`, `0→2`, `1→2`. You reach 2 twice, no cycle.
+
+What actually signals a cycle is reaching a vertex that is **still on the path you are currently
+walking**. That needs three states, not two:
+
+1. `0` — **unvisited**
+2. `1` — **in the current recursion path** (entered, not yet finished)
+3. `2` — **fully explored** (all descendants done, we backed out)
+
+Then:
+
+4. Set `state = 1` on entry, `state = 2` on exit.
+5. Hitting a neighbour with `state == 1` means you've looped back onto your own path → cycle.
+6. Hitting `state == 2` is fine — that subtree is finished and led nowhere.
+
+The whole insight is the difference between states 1 and 2: **on my path right now** versus
+**visited at some point**. Collapsing them into one boolean is the classic wrong answer.
+
+**Kahn's alternative:** run a topological sort. If it emits fewer than `V` vertices, the leftovers
+are exactly the vertices trapped in cycles — their indegree never reaches zero.
+
+### Complexity
+
+`O(V + E)` time, `O(V)` space for the state array plus recursion depth.
+Kahn's is the same bound and avoids recursion entirely.
+
+<Code>
+
+```cpp
+// ── DFS: three states ────────────────────────────────────────────
+// 0 = unvisited   1 = on the CURRENT path   2 = fully explored
+bool dfsCycleDirected(int node, vector<vector<int>>& adj, vector<int>& state) {
+    state[node] = 1;                            // entering: now on the path
+
+    for (int next : adj[node]) {
+        if (state[next] == 1) return true;      // back-edge onto the current path ⇒ cycle
+        if (state[next] == 0 && dfsCycleDirected(next, adj, state)) return true;
+        // state[next] == 2 ⇒ already explored, led nowhere, ignore
+    }
+
+    state[node] = 2;                            // leaving: done with this subtree
+    return false;
+}
+
+bool hasCycleDirected(int n, vector<vector<int>>& adj) {
+    vector<int> state(n, 0);
+    for (int i = 0; i < n; ++i)
+        if (state[i] == 0 && dfsCycleDirected(i, adj, state))
+            return true;
+    return false;
+}
+
+// ── Kahn / BFS: a cycle is whatever the topological sort can't emit ──
+bool hasCycleKahn(int n, vector<vector<int>>& adj) {
+    vector<int> indegree(n, 0);
+    for (int u = 0; u < n; ++u)
+        for (int v : adj[u]) ++indegree[v];
+
+    queue<int> q;
+    for (int i = 0; i < n; ++i)
+        if (indegree[i] == 0) q.push(i);
+
+    int emitted = 0;
+    while (!q.empty()) {
+        int node = q.front(); q.pop();
+        ++emitted;
+        for (int next : adj[node])
+            if (--indegree[next] == 0) q.push(next);
+    }
+    return emitted != n;        // stuck vertices are exactly the ones in cycles
+}
+```
+
+</Code>

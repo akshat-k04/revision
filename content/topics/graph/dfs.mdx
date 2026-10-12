@@ -1,0 +1,79 @@
+---
+title: DFS
+order: 1
+difficulty: easy
+time: "O(V + E)"
+space: "O(V)"
+---
+
+<UseWhen>
+You need to touch everything reachable and don't care about distance. Counting connected
+components, testing reachability, flood fill — and as the engine inside cycle detection,
+topological sort, SCC and bridges.
+</UseWhen>
+
+Walk as deep as possible before backtracking. Returns the vertices in the order they were first
+visited.
+
+### Approach
+
+1. Mark the current node visited **on entry**, before looking at any neighbour. This is what stops
+   you revisiting and what terminates the recursion on a cycle.
+2. For each neighbour, recurse if it isn't visited yet.
+3. The recursion unwinds by itself — "backtracking" isn't extra code, it's the `return`.
+4. **Loop the driver over every vertex.** One `dfs(0)` only covers the component containing 0; a
+   disconnected graph needs a restart from each unvisited vertex.
+
+The two useful moments are **entry** (pre-order, used for discovery time) and **exit** (post-order,
+used for topological sort and SCC). Most algorithms here are just DFS plus code at one of those
+two points.
+
+### Complexity
+
+`O(V + E)` time — every vertex is entered once, every edge inspected once (twice if undirected).
+`O(V)` space for the visited array plus up to `O(V)` recursion depth.
+
+<Code>
+
+```cpp
+void dfs(int node, vector<vector<int>>& adj, vector<bool>& visited, vector<int>& order) {
+    visited[node] = true;                       // mark on ENTRY
+    order.push_back(node);                      // pre-order: "discovered"
+
+    for (int next : adj[node])
+        if (!visited[next])
+            dfs(next, adj, visited, order);
+
+    // post-order point is HERE — after all descendants are done.
+    // Topological sort and Kosaraju both hook in at this line.
+}
+
+vector<int> dfsAll(int n, vector<vector<int>>& adj) {
+    vector<bool> visited(n, false);
+    vector<int> order;
+    for (int i = 0; i < n; ++i)                 // the graph may be disconnected
+        if (!visited[i])
+            dfs(i, adj, visited, order);
+    return order;
+}
+
+// Iterative, when V is ~1e5+ and recursion would blow the stack.
+vector<int> dfsIterative(int src, int n, vector<vector<int>>& adj) {
+    vector<bool> visited(n, false);
+    vector<int> order;
+    stack<int> st;
+    st.push(src);
+
+    while (!st.empty()) {
+        int node = st.top(); st.pop();
+        if (visited[node]) continue;            // may have been queued twice
+        visited[node] = true;
+        order.push_back(node);
+        for (int next : adj[node])
+            if (!visited[next]) st.push(next);
+    }
+    return order;
+}
+```
+
+</Code>

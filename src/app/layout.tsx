@@ -27,6 +27,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     topics: part.topics.map((t) => ({
       slug: t.slug,
       title: t.title,
+      itemsLabel: t.itemsLabel,
       templates: t.templates.map((x) => ({ slug: x.slug, title: x.name })),
       questions: t.questions.map((q) => ({ slug: q.slug, title: q.title })),
     })),

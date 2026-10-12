@@ -1,0 +1,146 @@
+---
+title: Bellman–Ford
+order: 8
+difficulty: medium
+time: "O(V · E)"
+space: "O(V)"
+---
+
+<UseWhen>
+Single-source shortest path when **any edge weight can be negative** — currency arbitrage, profit
+and loss along a route, any cost that can be a refund. Also the only one of the three that
+**detects a negative cycle**. Slower than Dijkstra, so don't reach for it unless a weight really
+can go below zero.
+</UseWhen>
+
+Return shortest distances from `src`, or report that a negative cycle is reachable.
+
+## Why Dijkstra can't do this
+
+Dijkstra rests on one claim: **when you pop the closest unfinalised vertex, its distance is
+final.** The proof is that any alternative route must leave through a frontier vertex already at
+distance `≥ d` and then travel further — and with non-negative edges, travelling further can only
+add.
+
+A negative edge breaks exactly that step. Travelling further can now **subtract**, so a route that
+looks worse at the frontier can end up better. "Closest so far" stops meaning "closest".
+
+Here is the smallest graph where it goes wrong:
+
+```text
+        2
+   0 ──────▶ 1
+   │         ▲
+ 5 │         │ -4
+   ▼         │
+   2 ────────┘
+
+true shortest 0→1  =  min( 2 ,  5 + (-4) )  =  1   via 0→2→1
+```
+
+Dijkstra's trace from 0:
+
+```text
+pop 0 (d=0)   relax ⇒ dist[1] = 2,  dist[2] = 5
+pop 1 (d=2)   ← smallest unfinalised, so Dijkstra FINALISES it at 2
+pop 2 (d=5)   relax 2→1: 5 + (-4) = 1 < 2 … but 1 is already finalised
+
+returns dist[1] = 2        WRONG — the true answer is 1
+```
+
+Nothing about the graph is pathological: it is three vertices and one negative edge. Dijkstra
+committed to vertex 1 before seeing the detour that undercuts it.
+
+<Note>
+A Dijkstra written **without** a `visited` array (the lazy-heap version on the
+[Dijkstra](#dijkstra) card) may re-push vertex 1 and stumble onto the right answer on a graph this
+small. Don't be reassured: it has no correctness guarantee with negative edges, degrades toward
+exponential re-pushes, and **never terminates** on a negative cycle. The failure is in the
+algorithm, not the implementation.
+</Note>
+
+### Approach
+
+Bellman–Ford gives up on finalising anything. It just relaxes **every edge**, over and over.
+
+1. `dist[src] = 0`, everything else infinity.
+2. Repeat `V - 1` times: for every edge `(u, v, w)`, if `dist[u] + w < dist[v]`, improve `dist[v]`.
+3. After pass `i`, every shortest path using **at most `i` edges** is correct. Pass 1 gets the
+   1-edge paths right, pass 2 the 2-edge paths, and so on.
+4. **Why `V - 1` passes is enough:** a shortest path can't repeat a vertex (a repeat means a cycle,
+   and dropping a non-negative cycle never makes a path worse), so it uses at most `V - 1` edges.
+5. **Negative cycle detection:** run **one more** pass. If anything still improves, there is no
+   "shortest" path at all — you can loop the negative cycle forever and keep getting cheaper. Any
+   improvement on pass `V` proves one exists.
+
+That last step is what makes Bellman–Ford the tool for arbitrage detection: a negative cycle in a
+graph of log-exchange-rates *is* a profitable trade loop.
+
+### Complexity
+
+`O(V · E)` time — `V - 1` passes over all `E` edges. `O(V)` space, just the distance array.
+
+Against the alternatives: Dijkstra is `O(E log V)` but needs non-negative weights;
+[Floyd–Warshall](#floyd-warshall) is `O(V³)` but gives you all pairs at once. For single-source
+with negatives on a sparse graph, Bellman–Ford wins.
+
+**SPFA** (queue-based Bellman–Ford) only relaxes edges out of vertices that changed. Much faster in
+practice, same `O(V·E)` worst case, and there are test cases built to hit it.
+
+<Code>
+
+```cpp
+const long long INF = 1e18;
+
+// edges are {u, v, w} — Bellman-Ford wants an EDGE LIST, not an adjacency list.
+// returns false if a negative cycle is reachable from src
+bool bellmanFord(int src, int n, vector<array<long long,3>>& edges, vector<long long>& dist) {
+    dist.assign(n, INF);
+    dist[src] = 0;
+
+    // pass i fixes every shortest path that uses at most i edges
+    for (int pass = 0; pass < n - 1; ++pass) {
+        bool changed = false;
+
+        for (auto& e : edges) {
+            int u = (int)e[0], v = (int)e[1];
+            long long w = e[2];
+
+            if (dist[u] == INF) continue;              // can't relax from unreachable
+            if (dist[u] + w < dist[v]) {
+                dist[v] = dist[u] + w;
+                changed = true;
+            }
+        }
+        if (!changed) break;                           // settled early, nothing left to improve
+    }
+
+    // one extra pass: anything that still improves sits behind a negative cycle
+    for (auto& e : edges) {
+        int u = (int)e[0], v = (int)e[1];
+        long long w = e[2];
+        if (dist[u] != INF && dist[u] + w < dist[v])
+            return false;
+    }
+    return true;
+}
+
+// Which vertices are actually ruined by a negative cycle (not just "one exists"):
+// relax V more times and mark everything that keeps improving, then flood from there.
+vector<bool> affectedByNegativeCycle(int n, vector<array<long long,3>>& edges,
+                                     vector<long long>& dist) {
+    vector<bool> bad(n, false);
+    for (int pass = 0; pass < n; ++pass)
+        for (auto& e : edges) {
+            int u = (int)e[0], v = (int)e[1];
+            long long w = e[2];
+            if (dist[u] != INF && (dist[u] + w < dist[v] || bad[u])) {
+                dist[v] = dist[u] + w;
+                bad[v] = true;
+            }
+        }
+    return bad;
+}
+```
+
+</Code>

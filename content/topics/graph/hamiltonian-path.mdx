@@ -1,0 +1,115 @@
+---
+title: Hamiltonian Path
+order: 14
+difficulty: hard
+time: "O(2ⁿ · n²)"
+space: "O(2ⁿ · n)"
+---
+
+<UseWhen>
+"Visit every **vertex** exactly once." Travelling salesman, seating arrangements, reordering with
+pairwise constraints. **NP-complete** — if `n` is large there is no polynomial algorithm, and the
+right answer in an interview is to say so.
+</UseWhen>
+
+Return whether a path exists that visits every vertex exactly once.
+
+### Approach
+
+First, know what you're dealing with:
+
+- **Hamiltonian** — every **vertex** once. NP-complete. No shortcut.
+- **Eulerian** — every **edge** once. Easy: just check degrees (all even, or exactly two odd).
+
+The names look alike and the difficulty is nothing alike. Confusing them is the real trap.
+
+**Bitmask DP** is the standard answer for `n ≤ ~20`:
+
+1. State: `dp[mask][last]` = "can I visit exactly the vertices in `mask`, finishing at `last`?"
+2. `mask` is an `n`-bit set — bit `i` means vertex `i` has been used. That's why `n ≤ 20`:
+   `2²⁰ · 20` is about 20 million states, and `2²⁵` is already too many.
+3. Base: `dp[1 << i][i] = true` — a path of one vertex, sitting at `i`.
+4. Transition: from a reachable `dp[mask][last]`, for every `next` **not** in `mask` with an edge
+   `last → next`, set `dp[mask | (1 << next)][next] = true`.
+5. Answer: any `dp[(1 << n) - 1][i]` is true — every bit set, ending anywhere.
+
+For **TSP** (shortest such path/cycle) the state becomes a cost instead of a boolean and the
+transition takes a `min` — same `O(2ⁿ · n²)` shape, the Held–Karp algorithm.
+
+Plain **backtracking** is simpler and fine for tiny `n`, but it's `O(n!)` worst case. The bitmask
+DP wins because it merges all orderings that reach the same `(set, endpoint)` into one state —
+`2ⁿ` instead of `n!`.
+
+<Note>
+**Degenerate sizes.** A Hamiltonian *cycle* needs a real closing edge, so `n = 1` is false unless
+there's a self-loop, and `n = 2` needs edges **both** ways. The path version has no such issue —
+a single vertex is a valid path. Decide which convention the problem wants before you submit;
+judges differ.
+</Note>
+
+### Complexity
+
+`O(2ⁿ · n²)` time — `2ⁿ` masks × `n` endpoints × `n` candidate next vertices.
+`O(2ⁿ · n)` space for the table. Practical to about `n = 20`.
+
+<Code>
+
+```cpp
+// adj[i][j] = 1 if there is an edge i -> j.  n <= ~20.
+bool hamiltonianPath(int n, vector<vector<int>>& adj) {
+    // dp[mask][last] = can we visit exactly `mask`, ending at `last`?
+    vector<vector<char>> dp(1 << n, vector<char>(n, false));
+
+    for (int i = 0; i < n; ++i)
+        dp[1 << i][i] = true;                   // a single vertex is a valid path
+
+    for (int mask = 1; mask < (1 << n); ++mask)
+        for (int last = 0; last < n; ++last) {
+            if (!dp[mask][last]) continue;      // unreachable state
+            if (!(mask >> last & 1)) continue;  // `last` must actually be in the mask
+
+            for (int next = 0; next < n; ++next)
+                if (!(mask >> next & 1) && adj[last][next])     // unused AND connected
+                    dp[mask | (1 << next)][next] = true;
+        }
+
+    int full = (1 << n) - 1;
+    for (int i = 0; i < n; ++i)
+        if (dp[full][i]) return true;           // every vertex used, ending anywhere
+    return false;
+}
+
+// Hamiltonian CYCLE: same, but it must be able to close back to the start.
+bool hamiltonianCycle(int n, vector<vector<int>>& adj) {
+    vector<vector<char>> dp(1 << n, vector<char>(n, false));
+    dp[1][0] = true;                            // fix the start at vertex 0 — a cycle has no
+                                                // distinguished start, so this avoids n× work
+
+    for (int mask = 1; mask < (1 << n); ++mask)
+        for (int last = 0; last < n; ++last) {
+            if (!dp[mask][last]) continue;
+            for (int next = 0; next < n; ++next)
+                if (!(mask >> next & 1) && adj[last][next])
+                    dp[mask | (1 << next)][next] = true;
+        }
+
+    int full = (1 << n) - 1;
+    for (int last = 0; last < n; ++last)
+        if (dp[full][last] && adj[last][0]) return true;   // and an edge back to the start
+    return false;
+}
+
+// Backtracking — simpler, O(n!), fine only for very small n.
+bool backtrack(int node, int count, int n, vector<vector<int>>& adj, vector<bool>& used) {
+    if (count == n) return true;                // used every vertex
+    for (int next = 0; next < n; ++next)
+        if (!used[next] && adj[node][next]) {
+            used[next] = true;
+            if (backtrack(next, count + 1, n, adj, used)) return true;
+            used[next] = false;                 // undo — this is the "backtrack"
+        }
+    return false;
+}
+```
+
+</Code>

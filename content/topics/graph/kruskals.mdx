@@ -1,0 +1,93 @@
+---
+title: MST — Kruskal's
+order: 11
+difficulty: medium
+time: "O(E log E)"
+space: "O(V)"
+---
+
+<UseWhen>
+Same job as [Prim's](#mst-prims) — cheapest edges connecting everything. Prefer Kruskal's when the
+input is already an **edge list**, when the graph is **sparse**, or when edges arrive pre-sorted
+(then it's effectively `O(E · α)`).
+</UseWhen>
+
+Return the total weight of a minimum spanning tree, or that the graph is disconnected.
+
+### Approach
+
+Forget growing a tree. Sort the edges and take the cheap ones that don't hurt.
+
+1. Sort all edges by weight ascending.
+2. Walk them in order. For each edge, ask: **are these two endpoints already connected?**
+3. If yes, taking it would close a cycle — skip it.
+4. If no, take it; it merges two components into one.
+5. Stop after `V - 1` edges. Fewer than that when the list runs out means the graph is
+   disconnected.
+
+Step 2 is the whole implementation problem, and [DSU](/balanced-bst/) — union-find — answers it in
+near-constant time. `unite(u, v)` returns false when they already share a root, which doubles as
+the cycle test. That's why Kruskal's and DSU are always taught together.
+
+**Why greedy is safe — the cycle property.** For any cycle, the single heaviest edge is in no MST:
+drop it and the graph stays connected and gets cheaper. Kruskal's only ever rejects an edge that
+closes a cycle, and since edges arrive in increasing order, the rejected one is always that cycle's
+heaviest. So it never discards anything an MST needed.
+
+### Complexity
+
+`O(E log E)` — the sort dominates; the `E` union-find operations are `O(E · α(V))`, effectively
+linear. `O(V)` space for the DSU. Pre-sorted input drops it to near-linear.
+
+Against Prim's: identical `O(E log V)`-ish bound, and `log E ≤ 2 log V`, so they're the same class.
+Sparse favours Kruskal's, dense favours Prim's.
+
+<Code>
+
+```cpp
+struct DSU {
+    vector<int> parent, size;
+
+    DSU(int n) : parent(n), size(n, 1) {
+        for (int i = 0; i < n; ++i) parent[i] = i;
+    }
+
+    int find(int x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];      // path halving
+            x = parent[x];
+        }
+        return x;
+    }
+
+    bool unite(int a, int b) {                  // false ⇒ already connected ⇒ would make a cycle
+        a = find(a); b = find(b);
+        if (a == b) return false;
+        if (size[a] < size[b]) swap(a, b);      // union by size
+        parent[b] = a;
+        size[a] += size[b];
+        return true;
+    }
+};
+
+// edges are {weight, u, v} so the default pair/array ordering sorts by weight
+long long kruskalMST(int n, vector<array<long long,3>> edges) {
+    sort(edges.begin(), edges.end());
+
+    DSU dsu(n);
+    long long total = 0;
+    int taken = 0;
+
+    for (auto& e : edges) {
+        if (taken == n - 1) break;              // a spanning tree has exactly V-1 edges
+
+        if (dsu.unite((int)e[1], (int)e[2])) {  // different components ⇒ no cycle ⇒ take it
+            total += e[0];
+            ++taken;
+        }
+    }
+    return taken == n - 1 ? total : -1;         // ran out of edges ⇒ disconnected
+}
+```
+
+</Code>

@@ -35,7 +35,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
 
       {topic.questions.length > 0 && (
         <section className="mt-12 max-w-3xl">
-          <h2 className="mb-1 text-lg font-semibold tracking-tight">Problems</h2>
+          <h2 className="mb-1 text-lg font-semibold tracking-tight">{topic.itemsLabel}</h2>
           <p className="mb-5 text-sm text-fg-muted">
             Work out the approach before opening anything.
           </p>

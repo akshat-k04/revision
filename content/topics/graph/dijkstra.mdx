@@ -1,0 +1,107 @@
+---
+title: Dijkstra
+order: 7
+difficulty: medium
+time: "O(E log V)"
+space: "O(V)"
+---
+
+<UseWhen>
+Single-source shortest path with **non-negative** weights. If every weight is equal, use
+[BFS](#bfs) instead — it's the same answer for less work. If **any** weight is negative, this is
+not merely slow but **wrong**: use [Bellman–Ford](#bellman-ford).
+</UseWhen>
+
+Return the shortest distance from `src` to every vertex.
+
+### Approach
+
+1. `dist[]` starts at infinity, `dist[src] = 0`.
+2. Keep a min-heap of `{distance, vertex}`. Always expand the **closest unfinalised vertex**.
+3. Pop the smallest. If the popped distance is worse than the recorded one, it's a stale entry
+   left behind by a later improvement — `continue`.
+4. Relax every outgoing edge: if `dist[node] + w < dist[next]`, improve it and push the new pair.
+5. Never decrease a key in place — just push a second entry and skip stale ones on pop. Simpler,
+   and the same complexity.
+
+**The invariant that makes it work:** when you pop the vertex with the smallest tentative distance
+`d`, that `d` is already final. Any *other* route to it must leave the finalised set through some
+frontier vertex whose tentative distance is `≥ d`, and then travel further edges. With every edge
+`≥ 0`, travelling further can only **add**. So no alternative can beat `d`.
+
+That one sentence is the whole proof — and it's also exactly what a negative edge destroys, since
+travelling further could then *subtract*. See [Bellman–Ford](#bellman-ford).
+
+<Note>
+Use `long long` for distances. Summing `1e5` edges of weight `1e9` overflows a 32-bit int, and a
+sentinel of `INT_MAX` overflows the moment you add anything to it — guard the relaxation with
+`dist[node] != INF` or use a sentinel you can safely add to.
+</Note>
+
+### Complexity
+
+`O(E log V)` — each edge can push at most one heap entry, and each heap operation is `log`.
+`O(V + E)` space for the distance array and the heap.
+
+With an array instead of a heap it's `O(V²)`, which actually **wins on dense graphs** where
+`E ≈ V²`. With a Fibonacci heap it's `O(E + V log V)` in theory and slower in practice.
+
+<Code>
+
+```cpp
+const long long INF = 1e18;                     // addable sentinel, unlike LLONG_MAX
+
+vector<long long> dijkstra(int src, int n, vector<vector<pair<int,int>>>& adj) {
+    vector<long long> dist(n, INF);
+
+    // min-heap of {distance, vertex}
+    priority_queue<pair<long long,int>,
+                   vector<pair<long long,int>>,
+                   greater<pair<long long,int>>> pq;
+
+    dist[src] = 0;
+    pq.push({0, src});
+
+    while (!pq.empty()) {
+        auto [d, node] = pq.top(); pq.pop();
+
+        if (d > dist[node]) continue;           // stale: a better route already landed
+
+        for (auto [next, w] : adj[node]) {
+            if (dist[node] + w < dist[next]) {  // relax
+                dist[next] = dist[node] + w;
+                pq.push({dist[next], next});    // lazy "decrease-key"
+            }
+        }
+    }
+    return dist;                                // INF ⇒ unreachable
+}
+
+// Reconstructing the path: remember who improved you.
+vector<int> dijkstraPath(int src, int dst, int n, vector<vector<pair<int,int>>>& adj) {
+    vector<long long> dist(n, INF);
+    vector<int> parent(n, -1);
+    priority_queue<pair<long long,int>, vector<pair<long long,int>>,
+                   greater<pair<long long,int>>> pq;
+    dist[src] = 0; pq.push({0, src});
+
+    while (!pq.empty()) {
+        auto [d, node] = pq.top(); pq.pop();
+        if (d > dist[node]) continue;
+        for (auto [next, w] : adj[node])
+            if (dist[node] + w < dist[next]) {
+                dist[next] = dist[node] + w;
+                parent[next] = node;            // ← the only addition
+                pq.push({dist[next], next});
+            }
+    }
+
+    if (dist[dst] == INF) return {};            // unreachable
+    vector<int> path;
+    for (int at = dst; at != -1; at = parent[at]) path.push_back(at);
+    reverse(path.begin(), path.end());
+    return path;
+}
+```
+
+</Code>
