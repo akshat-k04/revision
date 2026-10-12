@@ -28,6 +28,16 @@ The names look alike and the difficulty is nothing alike. Confusing them is the 
 1. State: `dp[mask][last]` = "can I visit exactly the vertices in `mask`, finishing at `last`?"
 2. `mask` is an `n`-bit set — bit `i` means vertex `i` has been used. That's why `n ≤ 20`:
    `2²⁰ · 20` is about 20 million states, and `2²⁵` is already too many.
+
+   The shifts below are set operations written as arithmetic on bits:
+
+   | Written | Means | In words |
+   | --- | --- | --- |
+   | `1 << i` | `2^i` | the set containing only vertex `i` |
+   | `1 << n` | `2^n` | how many subsets of `n` vertices exist |
+   | `(1 << n) - 1` | `2^n - 1` | all `n` bits set — every vertex used |
+   | `mask >> i & 1` | `(mask / 2^i) mod 2` | is vertex `i` in the set? |
+   | `mask \| (1 << i)` | `mask + 2^i` (when `i` isn't already in) | add vertex `i` to the set |
 3. Base: `dp[1 << i][i] = true` — a path of one vertex, sitting at `i`.
 4. Transition: from a reachable `dp[mask][last]`, for every `next` **not** in `mask` with an edge
    `last → next`, set `dp[mask | (1 << next)][next] = true`.
@@ -56,6 +66,13 @@ judges differ.
 
 ```cpp
 // adj[i][j] = 1 if there is an edge i -> j.  n <= ~20.
+//
+// SHIFT LEGEND — left shift by k multiplies by 2^k, right shift by k divides by it:
+//   1 << i          == 2^i                  the set holding only vertex i
+//   1 << n          == 2^n                  number of subsets of n vertices
+//   (1 << n) - 1    == 2^n - 1              all n bits set: every vertex used
+//   mask >> i & 1   == (mask / 2^i) mod 2   bit i — is vertex i in the set?
+//   mask | (1 << i) == mask + 2^i           add vertex i (when it wasn't there)
 bool hamiltonianPath(int n, vector<vector<int>>& adj) {
     // dp[mask][last] = can we visit exactly `mask`, ending at `last`?
     vector<vector<char>> dp(1 << n, vector<char>(n, false));

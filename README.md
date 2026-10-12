@@ -129,6 +129,16 @@ Single letters that aren't obvious get spelled out, so a sample reads without de
 
 `add` stays `add` in lazy propagation — it names the operation, which `value` would lose.
 
+**Bit shifts.** Avoid `<<` / `>>` where plain arithmetic reads the same: precompute a `pw[k] = 2^k`
+table, or use `% 2` and `/= 2` to walk a number's binary digits. Where shifts really are the right
+tool — bitmask DP, where they express set operations — keep them but state the arithmetic:
+
+```
+//   1 << i          == 2^i                  the set holding only vertex i
+//   mask >> i & 1   == (mask / 2^i) mod 2   bit i — is vertex i in the set?
+//   mask | (1 << i) == mask + 2^i           add vertex i (when it wasn't there)
+```
+
 ## Authoring notes
 
 - MDX reads `{` and `<` in prose as JSX. Write `` `a < b` `` in backticks. No restriction inside
