@@ -28,10 +28,12 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
         <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>
       </header>
 
-      {/* Rules + template. Deliberately short. */}
-      <section className="prose-handbook prose mt-8 max-w-3xl">
-        <Mdx source={topic.body} />
-      </section>
+      {/* Rules + templates. Some topics have none — don't leave the gap. */}
+      {topic.body.trim() && (
+        <section className="prose-handbook prose mt-8 max-w-3xl">
+          <Mdx source={topic.body} />
+        </section>
+      )}
 
       {topic.questions.length > 0 && (
         <section className="mt-12 max-w-3xl">

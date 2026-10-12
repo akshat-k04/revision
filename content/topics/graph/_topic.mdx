@@ -6,28 +6,3 @@ order: 2
 itemsLabel: Algorithms
 oneLiner: "Nearly every graph question is one of fourteen algorithms. The skill is matching the question to the algorithm."
 ---
-
-## Pick the algorithm
-
-| The question being asked | Algorithm | Time |
-| --- | --- | --- |
-| Can I reach X? how many components? | DFS **or** BFS | `O(V+E)` |
-| Shortest path, **unweighted** | BFS | `O(V+E)` |
-| Shortest path, weights **≥ 0** | Dijkstra | `O(E log V)` |
-| Shortest path, **negative** weights | Bellman–Ford | `O(V·E)` |
-| Shortest path between **all pairs** | Floyd–Warshall | `O(V³)` |
-| Is there a cycle? (undirected) | DFS with parent, or DSU | `O(V+E)` |
-| Is there a cycle? (directed) | DFS with recursion stack, or Kahn | `O(V+E)` |
-| Valid order under dependencies | Topological sort | `O(V+E)` |
-| Two-colourable? any odd cycle? | Bipartite check | `O(V+E)` |
-| Cheapest set of edges connecting everything | Prim **or** Kruskal | `O(E log V)` |
-| Groups where everyone reaches everyone | Kosaraju (SCC) | `O(V+E)` |
-| Edges whose removal disconnects the graph | Tarjan (bridges) | `O(V+E)` |
-| Visit every vertex exactly once | Hamiltonian — **NP-complete** | `O(2ⁿ·n²)` |
-
-Two rows deserve their own note:
-
-- **BFS for unweighted shortest path.** Not Dijkstra. Every edge costs 1, so the first time BFS
-  reaches a vertex is already the shortest way — no priority queue needed.
-- **Negative weights break Dijkstra.** Not slow — *wrong*. The reason is worked out in full on the
-  [Bellman–Ford](#bellman-ford) card.
