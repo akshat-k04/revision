@@ -1,0 +1,162 @@
+---
+title: Tree
+slug: tree
+part: machinery
+order: 5
+oneLiner: "Traversals, ancestors, and the tricks that need no extra space."
+---
+
+## Templates
+
+<Template name="LCA — binary lifting" note="O(n log n) build, O(log n) per query" open>
+
+```cpp
+// up[k][v] = the 2^k-th ancestor of v.  Any jump of `d` steps is a sum of
+// powers of two, so d's binary representation tells you which rows to use —
+// at most log n of them.
+//
+//   build : O(n log n) time and space
+//   query : O(log n)
+struct LCA {
+    int n, LOG;
+    vector<vector<int>> up;
+    vector<int> depth;
+
+    LCA(int n, vector<vector<int>>& adj, int root = 0) : n(n) {
+        LOG = 1;
+        while ((1 << LOG) < n) ++LOG;
+
+        up.assign(LOG + 1, vector<int>(n, root));   // root's ancestor is itself —
+        depth.assign(n, 0);                         // makes over-jumping harmless
+        dfs(root, root, adj);
+
+        // row k is just row k-1 applied twice:  2^k = 2^(k-1) + 2^(k-1)
+        for (int k = 1; k <= LOG; ++k)
+            for (int v = 0; v < n; ++v)
+                up[k][v] = up[k - 1][ up[k - 1][v] ];
+    }
+
+    void dfs(int node, int parent, vector<vector<int>>& adj) {
+        up[0][node] = parent;                       // row 0 = direct parent
+        for (int next : adj[node])
+            if (next != parent) {
+                depth[next] = depth[node] + 1;
+                dfs(next, node, adj);
+            }
+    }
+
+    int lift(int v, int steps) {                    // climb exactly `steps` edges
+        for (int k = 0; k <= LOG; ++k)
+            if (steps >> k & 1)                     // this power of two is in `steps`
+                v = up[k][v];
+        return v;
+    }
+
+    int query(int a, int b) {
+        if (depth[a] < depth[b]) swap(a, b);        // a is the deeper one
+
+        a = lift(a, depth[a] - depth[b]);           // 1. level them
+        if (a == b) return a;                       //    one was the other's ancestor
+
+        // 2. climb both together, but ONLY while they stay different.
+        //    Stopping just below the LCA is what makes this work: equal ancestors
+        //    tell you nothing (could be the LCA or anything above it).
+        for (int k = LOG; k >= 0; --k)
+            if (up[k][a] != up[k][b]) {
+                a = up[k][a];
+                b = up[k][b];
+            }
+        return up[0][a];                            // 3. their parent is the LCA
+    }
+
+    // Falls straight out: the path goes up to the LCA and back down.
+    int dist(int a, int b) {
+        return depth[a] + depth[b] - 2 * depth[query(a, b)];
+    }
+
+    bool isAncestor(int a, int b) { return query(a, b) == a; }
+};
+```
+
+For `n` past ~1e5 the `dfs` will blow the stack — replace it with an explicit stack, or run an
+iterative Euler tour and fill `up[0]` and `depth` from that.
+
+</Template>
+
+<Template name="Morris traversal" note="inorder and preorder in O(1) space">
+
+```cpp
+struct TreeNode {
+    int val;
+    TreeNode *left = nullptr, *right = nullptr;
+    TreeNode(int v) : val(v) {}
+};
+
+// Recursion costs O(h) stack, an explicit stack costs O(h) heap. Morris uses O(1)
+// by borrowing the null right-pointers already in the tree as temporary "threads"
+// back to the ancestor — then removing them, so the tree ends up unchanged.
+//
+//   time  : O(n)   each edge is walked at most 3 times
+//   space : O(1)   excluding the output
+vector<int> morrisInorder(TreeNode* root) {
+    vector<int> out;
+    TreeNode* cur = root;
+
+    while (cur) {
+        if (!cur->left) {
+            out.push_back(cur->val);                // no left subtree ⇒ cur is next in order
+            cur = cur->right;                       // (this is also where a thread returns us)
+            continue;
+        }
+
+        // predecessor = rightmost node of the left subtree, i.e. the node visited
+        // immediately before cur in inorder.
+        TreeNode* pred = cur->left;
+        while (pred->right && pred->right != cur)
+            pred = pred->right;                     // stop at a real end OR at our own thread
+
+        if (!pred->right) {                         // FIRST visit — build the thread and
+            pred->right = cur;                      // go left. cur is not output yet.
+            cur = cur->left;
+        } else {                                    // SECOND visit — the left subtree is
+            pred->right = nullptr;                  // done, so undo the thread,
+            out.push_back(cur->val);                // output cur,
+            cur = cur->right;                       // and move right.
+        }
+    }
+    return out;                                     // tree is back exactly as it started
+}
+
+// Preorder is the SAME walk — only the line where you output moves:
+// emit when you CREATE the thread (before descending) instead of when you remove it.
+vector<int> morrisPreorder(TreeNode* root) {
+    vector<int> out;
+    TreeNode* cur = root;
+
+    while (cur) {
+        if (!cur->left) {
+            out.push_back(cur->val);
+            cur = cur->right;
+            continue;
+        }
+
+        TreeNode* pred = cur->left;
+        while (pred->right && pred->right != cur) pred = pred->right;
+
+        if (!pred->right) {
+            out.push_back(cur->val);                // ← the only change: output on the way DOWN
+            pred->right = cur;
+            cur = cur->left;
+        } else {
+            pred->right = nullptr;
+            cur = cur->right;
+        }
+    }
+    return out;
+}
+```
+
+Postorder needs a reversed-path trick on top of this and is rarely worth it — use two stacks, or
+reverse a modified preorder.
+
+</Template>
