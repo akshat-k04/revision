@@ -1,0 +1,62 @@
+---
+title: Cycle Detection (Undirected)
+order: 2
+difficulty: easy
+time: "O(E · α(n))"
+space: "O(n)"
+---
+
+<UseWhen>
+"Is this a tree?", "is there a redundant connection?". For **undirected** graphs only — DSU cannot
+detect directed cycles, because it has no notion of edge direction. For those use
+[DFS with a recursion stack](/graph/#cycle-directed).
+</UseWhen>
+
+Return whether an undirected graph contains a cycle.
+
+### Approach
+
+1. Process edges one at a time.
+2. Before adding edge `(u, v)`, ask whether `u` and `v` are **already** connected.
+3. If they are, there is already a path between them — this edge gives a second one, which closes
+   a cycle.
+4. `unite` already answers this: it returns `false` exactly when the two were in the same family.
+
+So the whole algorithm is "if `unite` returns false, you found a cycle". No parent tracking, none
+of the `next != parent` care that the [DFS version](/graph/#cycle-undirected) needs — DSU never
+walks back along an edge, so there is nothing to confuse.
+
+<Note>
+**Self-loops and parallel edges** still need thought. `unite(u, u)` returns false and correctly
+reports a cycle. Two copies of the same edge also correctly report one — the second finds them
+already united. This is strictly better behaved than the DFS parent trick, which gets both wrong.
+</Note>
+
+### Complexity
+
+`O(E · α(n))`, `O(n)` space. Same bound as DFS but with a smaller constant and no recursion — and
+it works **online**, answering after each edge as it arrives.
+
+<Code>
+
+```cpp
+bool hasCycle(int n, vector<pair<int,int>>& edges) {
+    DSU dsu(n);
+    for (auto [u, v] : edges)
+        if (!dsu.unite(u, v))       // already connected ⇒ this edge closes a loop
+            return true;
+    return false;
+}
+
+// Is it a tree? Connected AND acyclic, which forces exactly n-1 edges.
+bool isTree(int n, vector<pair<int,int>>& edges) {
+    if ((int)edges.size() != n - 1) return false;     // too few ⇒ disconnected
+                                                      // too many ⇒ must contain a cycle
+    DSU dsu(n);
+    for (auto [u, v] : edges)
+        if (!dsu.unite(u, v)) return false;
+    return dsu.components == 1;
+}
+```
+
+</Code>

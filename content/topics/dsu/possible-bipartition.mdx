@@ -1,0 +1,87 @@
+---
+title: Possible Bipartition
+order: 6
+difficulty: medium
+time: "O(E · α(n))"
+space: "O(n)"
+---
+
+<UseWhen>
+LeetCode 886. The constraint is **"these two must be apart"**, not "these two are together" — plain
+DSU can't express that. This is what [parity DSU](#parity-dsu) is for.
+</UseWhen>
+
+`n` people, and a list of pairs who dislike each other. Split everyone into **two** groups so no
+disliking pair ends up together. Return whether that's possible.
+
+<Spec
+  input="n, dislikes[] as pairs (a, b), 1-indexed people"
+  output="true if a valid 2-way split exists"
+  limits="1 ≤ n ≤ 2000 · up to 10^4 dislike pairs"
+/>
+
+<Example>
+
+```text
+n = 4,  dislikes = [[1,2],[1,3],[2,4]]
+-> true     {1,4} and {2,3}
+
+n = 3,  dislikes = [[1,2],[1,3],[2,3]]
+-> false    a triangle — an odd cycle can't be 2-coloured
+```
+
+</Example>
+
+### Approach
+
+Plain DSU only records "same family". Here every edge says the opposite: **different sides**. So
+carry one extra bit per node — its parity relative to its parent — and the family becomes "these
+people's sides are all determined relative to each other".
+
+1. For each dislike pair, `unite(a, b, 1)` — relation 1 meaning *opposite sides*.
+2. If `a` and `b` are already in the same family, don't merge; **check**. Their known relative
+   parity is `rel[a] ^ rel[b]`. If that says "same side" while the edge demands "opposite", the
+   constraints contradict → false.
+3. Survive every edge and a valid split exists.
+
+This is the same fact as [bipartite checking](/graph/#bipartite): a graph is 2-colourable exactly
+when it has no odd-length cycle. The triangle above fails because walking three "must differ" edges
+returns you to where you started with the parity flipped.
+
+**DSU or BFS colouring?** BFS is more obvious and equally fast. DSU wins when edges arrive
+**online** and you must answer after each one — the colouring would have to restart every time.
+
+### Complexity
+
+`O(E · α(n))` time, `O(n)` space for the three parity-DSU arrays.
+
+<Code>
+
+```cpp
+// needs the ParityDSU template above
+bool possibleBipartition(int n, vector<vector<int>>& dislikes) {
+    ParityDSU dsu(n + 1);                        // 1-indexed people
+
+    for (auto& d : dislikes)
+        if (!dsu.unite(d[0], d[1], 1))           // 1 = must be on OPPOSITE sides
+            return false;                        // contradicts something already known
+
+    return true;
+}
+
+// Reading off the actual split, once you know it's possible
+pair<vector<int>, vector<int>> getGroups(int n, vector<vector<int>>& dislikes) {
+    ParityDSU dsu(n + 1);
+    for (auto& d : dislikes)
+        if (!dsu.unite(d[0], d[1], 1)) return {{}, {}};
+
+    vector<int> groupA, groupB;
+    for (int i = 1; i <= n; ++i) {
+        dsu.find(i);                             // force rel[i] to be relative to the ROOT
+        (dsu.rel[i] == 0 ? groupA : groupB).push_back(i);
+    }
+    return {groupA, groupB};
+}
+```
+
+</Code>

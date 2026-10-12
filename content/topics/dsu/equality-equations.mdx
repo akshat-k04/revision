@@ -1,0 +1,76 @@
+---
+title: Satisfiability of Equality Equations
+order: 4
+difficulty: medium
+time: "O(n · α)"
+space: "O(1)"
+---
+
+<UseWhen>
+LeetCode 990. The pattern is **two passes: merge all the positives first, then check the
+negatives.** Any constraint problem mixing "these are the same" with "these must differ" has this
+shape.
+</UseWhen>
+
+Given equations like `"a==b"` and `"c!=a"`, return whether some assignment of values to variables
+satisfies all of them.
+
+<Spec
+  input="equations[], each exactly 4 chars: x==y or x!=y, lowercase letters"
+  output="true if all can hold simultaneously"
+  limits="1 ≤ equations.length ≤ 500 · variables are the 26 lowercase letters"
+/>
+
+<Example>
+
+```text
+["a==b", "b!=a"]          -> false    a==b forces them equal, then b!=a contradicts
+["a==b", "b==c", "a==c"]  -> true     all consistent
+["a==b", "b!=c", "c==a"]  -> false    a==b and c==a put c with a, but b!=c says otherwise
+```
+
+</Example>
+
+### Approach
+
+The order matters, and that's the whole insight.
+
+1. **Pass 1 — every `==` only.** `unite` both sides. Equality is transitive, so after this pass
+   each DSU family is a set of variables forced to share one value.
+2. **Pass 2 — every `!=` only.** If both sides are in the **same** family, they are forced equal
+   *and* forced different → contradiction, return false.
+3. If no `!=` lands inside a family, the assignment exists: give each family its own number.
+
+**Why `==` must come first.** Equality constraints are the ones that *build* structure; inequality
+constraints only *test* it. If you interleave them, a `!=` checked early can pass against families
+that a later `==` merges together — and you'd never recheck it. Separating the passes means every
+inequality is tested against the final grouping.
+
+`a != a` is handled for free: it's trivially in the same family as itself.
+
+### Complexity
+
+`O(n · α)` time over the equations. Space is `O(1)` — the alphabet is fixed at 26, so the DSU is a
+constant-size array no matter how many equations arrive.
+
+<Code>
+
+```cpp
+bool equationsPossible(vector<string>& equations) {
+    DSU dsu(26);                                  // one slot per lowercase letter
+
+    // PASS 1: merge everything that must be equal
+    for (auto& e : equations)
+        if (e[1] == '=')
+            dsu.unite(e[0] - 'a', e[3] - 'a');
+
+    // PASS 2: now test every inequality against the FINAL grouping
+    for (auto& e : equations)
+        if (e[1] == '!' && dsu.same(e[0] - 'a', e[3] - 'a'))
+            return false;                         // forced equal and forced different
+
+    return true;
+}
+```
+
+</Code>

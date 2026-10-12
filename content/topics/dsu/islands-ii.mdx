@@ -1,0 +1,110 @@
+---
+title: Number of Islands II
+order: 7
+difficulty: hard
+time: "O(k · α)"
+space: "O(m · n)"
+---
+
+<UseWhen>
+LeetCode 305. **Dynamic connectivity** — the shape DSU exists for. Land appears one cell at a time
+and you must answer after every addition, so re-running a flood fill each step would be
+`O(k · m · n)`.
+</UseWhen>
+
+An `m × n` grid starts as all water. Each operation turns one cell into land. After each operation,
+return the current number of islands (4-directionally connected groups of land).
+
+<Spec
+  input="m, n, positions[] — each a cell (r, c) to turn into land"
+  output="an array: the island count after each operation"
+  limits="1 ≤ m, n ≤ 10^4 · up to 10^4 operations · m·n may exceed what you can allocate"
+/>
+
+<Example>
+
+```text
+m = 3, n = 3,  positions = [(0,0), (0,1), (1,2), (2,1)]
+
+-> [1, 1, 2, 3]
+
+   (0,0)  one island
+   (0,1)  touches (0,0), merges — still 1
+   (1,2)  isolated — now 2
+   (2,1)  isolated — now 3
+```
+
+</Example>
+
+### Approach
+
+1. **Flatten the grid.** DSU indexes a 1-D array, so cell `(r, c)` becomes `r * n + c`. Use `n`
+   (the column count) as the multiplier — swapping `m` and `n` here is the classic bug and it only
+   shows up on non-square grids.
+2. Keep a `count` of islands and an `isLand` grid.
+3. On each new cell: if it's **already land**, the count is unchanged — record it and move on.
+   Repeated positions are in the test data.
+4. Otherwise mark it land and `++count` — provisionally its own island.
+5. Look at the four neighbours. For each that is in bounds **and** already land, `unite`. Every
+   **successful** union merged two separate islands, so `--count`.
+6. Record `count`.
+
+Step 5 is the crux: a new cell can touch up to four existing islands, so the count can drop by as
+much as 3 in one step. Decrementing blindly per neighbour is wrong — two neighbours may already be
+the same island. Only a *successful* `unite` is a real merge, which is exactly what its return
+value tells you.
+
+<Note>
+If `m · n` is too large to allocate (`10⁴ × 10⁴` is 10⁸ cells), switch the DSU's arrays to a
+`unordered_map<int,int>`, keyed by the flattened index. Only the `k` cells that actually become
+land ever get an entry, so memory tracks the operations rather than the grid.
+</Note>
+
+### Complexity
+
+`O(k · α)` time — each operation does up to 4 unions. `O(m · n)` space for the dense DSU, or
+`O(k)` with the hash-map variant.
+
+A flood fill after every operation would be `O(k · m · n)`; this is the entire reason DSU is
+reached for.
+
+<Code>
+
+```cpp
+vector<int> numIslands2(int m, int n, vector<pair<int,int>>& positions) {
+    DSU dsu(m * n);
+    vector<bool> isLand(m * n, false);
+    vector<int> out;
+    int count = 0;
+
+    const int dr[] = {-1, 1, 0, 0};
+    const int dc[] = {0, 0, -1, 1};
+
+    for (auto [r, c] : positions) {
+        int id = r * n + c;                       // ← n = COLUMN count, not m
+
+        if (isLand[id]) {                         // duplicate position: nothing changes
+            out.push_back(count);
+            continue;
+        }
+
+        isLand[id] = true;
+        ++count;                                  // provisionally its own island
+
+        for (int d = 0; d < 4; ++d) {
+            int nr = r + dr[d], nc = c + dc[d];
+            if (nr < 0 || nr >= m || nc < 0 || nc >= n) continue;
+
+            int nid = nr * n + nc;
+            if (!isLand[nid]) continue;
+
+            if (dsu.unite(id, nid))               // only a REAL merge decrements —
+                --count;                          // two neighbours may be one island already
+        }
+        out.push_back(count);
+    }
+    return out;
+}
+```
+
+</Code>

@@ -1,0 +1,243 @@
+---
+title: DSU (Union-Find)
+slug: dsu
+part: machinery
+order: 3
+oneLiner: "Are these two in the same family? Groups only ever merge, never split."
+---
+
+## What it answers
+
+One question, asked over and over while groups keep merging:
+
+> **Are `a` and `b` in the same family?**
+
+Everyone starts in their own family of one. Each `unite(a, b)` merges two families into one. Both
+`find` and `unite` are effectively `O(1)`.
+
+The hard constraint: **families only merge, never split.** There is no `split` or `remove`. If the
+problem deletes edges, DSU is the wrong tool — unless you can reverse time and process the
+deletions backwards as insertions, which is the standard trick.
+
+| You see | Reach for |
+| --- | --- |
+| "same group / connected / related?" with merges over time | DSU |
+| count components while edges are added | DSU, track `components` |
+| "would this edge create a cycle?" (undirected) | DSU — `unite` returning false **is** the cycle test |
+| cheapest spanning tree | [Kruskal](/graph/#kruskals), which is DSU + a sort |
+| relations like "a and b differ" | parity DSU |
+| edges being **removed** | not DSU — reverse the timeline, or use link-cut trees |
+
+## Templates
+
+<Template name="DSU" note="from scratch — the one to have memorised" open>
+
+### Building it up
+
+**The naive version.** Give everyone a group id in an array. `find` is `O(1)` — just read it. But
+`unite` has to relabel every member of one group: `O(n)`. Merging `n` times costs `O(n²)`.
+
+**Point at a parent instead.** Make each element point to *one* other element; follow the chain
+until you hit something pointing at itself — that's the **root**, and the root's identity *is* the
+family name.
+
+```text
+find(x)      follow parents until a self-loop
+unite(a, b)  point one root at the other     ← now O(1), it's a single assignment
+same(a, b)   find(a) == find(b)
+```
+
+Union is now trivial. But `find` walks a chain, and nothing stops that chain from becoming a line
+of `n` elements — so `find` degrades to `O(n)` and we've moved the problem rather than solved it.
+
+**Fix 1 — union by size.** Always hang the **smaller** tree under the bigger root.
+
+Now a tree of depth `d` must contain at least `2^d` nodes: a node only gets deeper when its tree is
+absorbed by one at least as big, which doubles the total. So depth ≤ `log n`, and `find` is
+`O(log n)`. (Union by *rank* — height instead of size — gives the same bound; size is easier to
+reason about and survives path compression unchanged.)
+
+**Fix 2 — path compression.** Having walked from `x` up to the root, you now know the answer for
+every node on that path. So point them all **straight at the root** on the way back. You paid for
+the walk; make it the last time.
+
+```text
+before:  a → b → c → d → root            after find(a):   a ─┐
+                                                          b ─┼→ root
+                                                          c ─┤
+                                                          d ─┘
+```
+
+### Why the two together are special
+
+- **Union by size alone** — `O(log n)` worst case, guaranteed.
+- **Path compression alone** — `O(log n)` amortised.
+- **Both together** — `O(α(n))` amortised.
+
+`α` is the **inverse Ackermann function**. It grows so slowly that `α(n) ≤ 4` for every `n` that
+can be written down in this universe — `α` only reaches 5 somewhere past 2↑↑↑↑3, a number with more
+digits than there are atoms. So in practice both operations are **constant time**, and quoting DSU
+as `O(1)` in an interview is fine as long as you can say "amortised inverse Ackermann" when pushed.
+
+It is *amortised*, not worst case: one individual `find` can still walk a long path — it just pays
+to flatten it, so that path is never walked again.
+
+<Note>
+That answers the line left open in most notes: **`O(α(n))` amortised per operation, with both
+optimisations. Effectively `O(1)`, and never worse than 4 steps.**
+</Note>
+
+### The code
+
+```cpp
+struct DSU {
+    vector<int> parent, size;
+    int components;                             // handy more often than you'd expect
+
+    DSU(int n) : parent(n), size(n, 1), components(n) {
+        for (int i = 0; i < n; ++i)
+            parent[i] = i;                      // everyone starts in their own family
+    }
+
+    int find(int x) {
+        if (parent[x] == x) return x;           // a root points at itself
+        return parent[x] = find(parent[x]);     // path compression: re-point on the way back
+    }
+
+    bool unite(int a, int b) {
+        a = find(a);
+        b = find(b);
+
+        if (a == b) return false;               // already family — and this doubles as
+                                                // the cycle test in an undirected graph
+        if (size[a] < size[b]) swap(a, b);      // union by size: small hangs under big
+        parent[b] = a;
+        size[a] += size[b];
+        --components;
+        return true;
+    }
+
+    bool same(int a, int b) { return find(a) == find(b); }
+    int  groupSize(int x)   { return size[find(x)]; }
+};
+```
+
+### Iterative find
+
+Recursive `find` can blow the stack on a degenerate chain of `10⁵`+ before compression kicks in.
+Two loop-based versions:
+
+```cpp
+// full compression — two passes, same flattening as the recursive one
+int find(int x) {
+    int root = x;
+    while (parent[root] != root) root = parent[root];       // 1. locate the root
+    while (parent[x] != root) {                             // 2. re-point everything behind us
+        int next = parent[x];
+        parent[x] = root;
+        x = next;
+    }
+    return root;
+}
+
+// path HALVING — one pass, points each node at its grandparent.
+// Slightly less flattening, same O(α(n)) bound, and the fastest in practice.
+int find(int x) {
+    while (parent[x] != x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    return x;
+}
+```
+
+</Template>
+
+<Template name="Parity DSU" note="when the relation is 'these two DIFFER'">
+
+```cpp
+// Plain DSU answers "same family?". This one also tracks HOW two members relate —
+// here a single bit: 0 = same side, 1 = opposite sides.
+// Use for bipartite-style constraints: enemies, two teams, a[i] - a[j] = 0 or 1.
+struct ParityDSU {
+    vector<int> parent, size, rel;      // rel[x] = parity of x relative to parent[x]
+
+    ParityDSU(int n) : parent(n), size(n, 1), rel(n, 0) {
+        for (int i = 0; i < n; ++i) parent[i] = i;
+    }
+
+    int find(int x) {
+        if (parent[x] == x) return x;
+        int root = find(parent[x]);
+        rel[x] ^= rel[parent[x]];       // x→oldParent  XOR  oldParent→root
+        parent[x] = root;               // (must XOR BEFORE re-pointing)
+        return root;
+    }
+
+    // relation: 0 = a and b on the SAME side, 1 = OPPOSITE sides.
+    // returns false if that contradicts what we already know.
+    bool unite(int a, int b, int relation) {
+        int ra = find(a), rb = find(b);
+
+        if (ra == rb)                   // already related — just check consistency
+            return (rel[a] ^ rel[b]) == relation;
+
+        if (size[ra] < size[rb]) { swap(ra, rb); swap(a, b); }
+
+        parent[rb] = ra;
+        rel[rb] = rel[a] ^ rel[b] ^ relation;   // parity of rb relative to ra
+        size[ra] += size[rb];
+        return true;
+    }
+
+    bool sameSide(int a, int b) { return find(a) == find(b) && rel[a] == rel[b]; }
+};
+```
+
+Generalises past one bit: store an integer offset instead of a parity and use `+`/`-` in place of
+XOR, and you can answer "what is `a[i] - a[j]`" under merging constraints.
+
+</Template>
+
+<Template name="Rollback DSU" note="when you need to undo a union">
+
+```cpp
+// Path compression is destructive — it rewrites parents you'd need to restore.
+// So rollback DSU drops it and keeps union by size only: find is O(log n), but
+// every union can be undone. Needed for offline dynamic connectivity
+// (segment tree on time) and for DSU inside a backtracking search.
+struct RollbackDSU {
+    vector<int> parent, size;
+    vector<pair<int,int>> history;      // {absorbed root, absorbing root}
+
+    RollbackDSU(int n) : parent(n), size(n, 1) {
+        for (int i = 0; i < n; ++i) parent[i] = i;
+    }
+
+    int find(int x) {                   // NO compression — that's the whole trade
+        while (parent[x] != x) x = parent[x];
+        return x;
+    }
+
+    bool unite(int a, int b) {
+        a = find(a); b = find(b);
+        if (a == b) { history.push_back({-1, -1}); return false; }   // record the no-op too,
+                                                                     // so rollback stays paired
+        if (size[a] < size[b]) swap(a, b);
+        history.push_back({b, a});
+        parent[b] = a;
+        size[a] += size[b];
+        return true;
+    }
+
+    void rollback() {
+        auto [b, a] = history.back();
+        history.pop_back();
+        if (b == -1) return;            // it was a no-op union
+        size[a] -= size[b];
+        parent[b] = b;                  // b is its own root again
+    }
+};
+```
+
+</Template>

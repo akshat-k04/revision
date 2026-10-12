@@ -1,0 +1,94 @@
+---
+title: Accounts Merge
+order: 5
+difficulty: medium
+time: "O(N log N)"
+space: "O(N)"
+---
+
+<UseWhen>
+LeetCode 721. The standard **DSU over non-integer keys** problem — when the things being merged are
+strings, not array indices. Any "merge duplicate records" task is this.
+</UseWhen>
+
+Each account is a name followed by a list of emails. Two accounts belong to the same person if they
+share **any** email. Merge them, returning each person's name followed by their emails sorted.
+
+<Spec
+  input="accounts[i] = [name, email1, email2, ...]"
+  output="merged accounts, emails sorted, any order of accounts"
+  limits="up to 1000 accounts, up to 10 emails each; names are NOT unique"
+/>
+
+<Example>
+
+```text
+[["John","a@x","b@x"], ["John","b@x","c@x"], ["Mary","m@x"], ["John","d@x"]]
+
+-> [["John","a@x","b@x","c@x"], ["Mary","m@x"], ["John","d@x"]]
+
+   the first two Johns share b@x so they merge;
+   the third John shares nothing and stays separate
+```
+
+</Example>
+
+### Approach
+
+DSU indexes an array, so the first job is turning emails into integers.
+
+1. **Map each distinct email to an id** with a `unordered_map<string,int>`, and remember which name
+   it came with.
+2. For each account, `unite` its first email with every other email it lists. One account's emails
+   are transitively connected, so chaining to the first is enough — no need for every pair.
+3. Group every email by `find(id)`. Each root is one person.
+4. Sort each group's emails and prepend the name.
+
+**The trap: names are not identifiers.** Two different people can both be "John". Merging by name
+is wrong — merging by *shared email* is the rule, and the name is only carried along for output.
+That's why the mapping is email → id, never name → id.
+
+The emails end up sorted because the problem asks for it, and that sort is what dominates the
+runtime — not the DSU.
+
+### Complexity
+
+`O(N log N)` where `N` is the total number of emails — the sort dominates; the DSU work is
+`O(N · α)`. `O(N)` space for the map and the groups.
+
+<Code>
+
+```cpp
+vector<vector<string>> accountsMerge(vector<vector<string>>& accounts) {
+    unordered_map<string, int> emailId;          // email -> dsu index
+    unordered_map<string, string> emailName;     // email -> owner's display name
+    int next = 0;
+
+    for (auto& acc : accounts)
+        for (size_t i = 1; i < acc.size(); ++i) {
+            if (!emailId.count(acc[i])) emailId[acc[i]] = next++;
+            emailName[acc[i]] = acc[0];          // name travels with the email
+        }
+
+    DSU dsu(next);
+    for (auto& acc : accounts)
+        for (size_t i = 2; i < acc.size(); ++i)
+            dsu.unite(emailId[acc[1]], emailId[acc[i]]);   // chain to the first email
+
+    // group every email under its root
+    unordered_map<int, vector<string>> groups;
+    for (auto& [email, id] : emailId)
+        groups[dsu.find(id)].push_back(email);
+
+    vector<vector<string>> out;
+    for (auto& [root, emails] : groups) {
+        sort(emails.begin(), emails.end());
+        vector<string> entry{emailName[emails[0]]};        // any member's name works
+        entry.insert(entry.end(), emails.begin(), emails.end());
+        out.push_back(entry);
+    }
+    return out;
+}
+```
+
+</Code>

@@ -1,0 +1,71 @@
+---
+title: Count Connected Components
+order: 1
+difficulty: easy
+time: "O(E · α(n))"
+space: "O(n)"
+---
+
+<UseWhen>
+The simplest DSU application, and the one every other problem here is a variation of. Also the
+shape of "number of provinces", "number of islands", "groups of friends".
+</UseWhen>
+
+Given `n` vertices and a list of undirected edges, return the number of connected components.
+
+### Approach
+
+1. Start with `components = n` — every vertex is its own family.
+2. For each edge, `unite(u, v)`. A **successful** union merged two distinct families into one, so
+   decrement the counter.
+3. `unite` returning `false` means they were already connected — that edge changed nothing.
+
+That's the whole thing: track the count inside the DSU and read it at the end. No traversal, no
+visited array.
+
+**Versus DFS/BFS.** Both are `O(V + E)` and both are correct here. DSU wins when the edges arrive
+**one at a time** and you must answer after each — a traversal would have to re-run from scratch
+every time, DSU just keeps a running total. DFS wins when you already have the full graph and also
+need the *contents* of each component.
+
+### Complexity
+
+`O(E · α(n))` time — one `unite` per edge, effectively constant each. `O(n)` space for the two DSU
+arrays. Building an adjacency list isn't needed at all, which is a real saving on sparse input.
+
+<Code>
+
+```cpp
+// needs the DSU template above
+int countComponents(int n, vector<pair<int,int>>& edges) {
+    DSU dsu(n);
+    for (auto [u, v] : edges)
+        dsu.unite(u, v);            // the counter lives inside unite()
+    return dsu.components;
+}
+
+// Largest component — size[] is already maintained, just read the maximum
+int largestComponent(int n, vector<pair<int,int>>& edges) {
+    DSU dsu(n);
+    for (auto [u, v] : edges) dsu.unite(u, v);
+
+    int best = 0;
+    for (int i = 0; i < n; ++i)
+        if (dsu.find(i) == i)                  // only count each root once
+            best = max(best, dsu.size[i]);
+    return best;
+}
+
+// Components after each edge — the case DSU is actually built for
+vector<int> componentsOverTime(int n, vector<pair<int,int>>& edges) {
+    DSU dsu(n);
+    vector<int> out;
+    for (auto [u, v] : edges) {
+        dsu.unite(u, v);
+        out.push_back(dsu.components);          // O(1) per query, no re-traversal
+    }
+    return out;
+}
+```
+
+</Code>
