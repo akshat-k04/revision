@@ -19,15 +19,6 @@ The hard constraint: **families only merge, never split.** There is no `split` o
 problem deletes edges, DSU is the wrong tool — unless you can reverse time and process the
 deletions backwards as insertions, which is the standard trick.
 
-| You see | Reach for |
-| --- | --- |
-| "same group / connected / related?" with merges over time | DSU |
-| count components while edges are added | DSU, track `components` |
-| "would this edge create a cycle?" (undirected) | DSU — `unite` returning false **is** the cycle test |
-| cheapest spanning tree | [Kruskal](/graph/#kruskals), which is DSU + a sort |
-| relations like "a and b differ" | parity DSU |
-| edges being **removed** | not DSU — reverse the timeline, or use link-cut trees |
-
 ## Templates
 
 <Template name="DSU" note="from scratch — the one to have memorised" open>
@@ -149,95 +140,6 @@ int find(int x) {
     }
     return x;
 }
-```
-
-</Template>
-
-<Template name="Parity DSU" note="when the relation is 'these two DIFFER'">
-
-```cpp
-// Plain DSU answers "same family?". This one also tracks HOW two members relate —
-// here a single bit: 0 = same side, 1 = opposite sides.
-// Use for bipartite-style constraints: enemies, two teams, a[i] - a[j] = 0 or 1.
-struct ParityDSU {
-    vector<int> parent, size, rel;      // rel[x] = parity of x relative to parent[x]
-
-    ParityDSU(int n) : parent(n), size(n, 1), rel(n, 0) {
-        for (int i = 0; i < n; ++i) parent[i] = i;
-    }
-
-    int find(int x) {
-        if (parent[x] == x) return x;
-        int root = find(parent[x]);
-        rel[x] ^= rel[parent[x]];       // x→oldParent  XOR  oldParent→root
-        parent[x] = root;               // (must XOR BEFORE re-pointing)
-        return root;
-    }
-
-    // relation: 0 = a and b on the SAME side, 1 = OPPOSITE sides.
-    // returns false if that contradicts what we already know.
-    bool unite(int a, int b, int relation) {
-        int ra = find(a), rb = find(b);
-
-        if (ra == rb)                   // already related — just check consistency
-            return (rel[a] ^ rel[b]) == relation;
-
-        if (size[ra] < size[rb]) { swap(ra, rb); swap(a, b); }
-
-        parent[rb] = ra;
-        rel[rb] = rel[a] ^ rel[b] ^ relation;   // parity of rb relative to ra
-        size[ra] += size[rb];
-        return true;
-    }
-
-    bool sameSide(int a, int b) { return find(a) == find(b) && rel[a] == rel[b]; }
-};
-```
-
-Generalises past one bit: store an integer offset instead of a parity and use `+`/`-` in place of
-XOR, and you can answer "what is `a[i] - a[j]`" under merging constraints.
-
-</Template>
-
-<Template name="Rollback DSU" note="when you need to undo a union">
-
-```cpp
-// Path compression is destructive — it rewrites parents you'd need to restore.
-// So rollback DSU drops it and keeps union by size only: find is O(log n), but
-// every union can be undone. Needed for offline dynamic connectivity
-// (segment tree on time) and for DSU inside a backtracking search.
-struct RollbackDSU {
-    vector<int> parent, size;
-    vector<pair<int,int>> history;      // {absorbed root, absorbing root}
-
-    RollbackDSU(int n) : parent(n), size(n, 1) {
-        for (int i = 0; i < n; ++i) parent[i] = i;
-    }
-
-    int find(int x) {                   // NO compression — that's the whole trade
-        while (parent[x] != x) x = parent[x];
-        return x;
-    }
-
-    bool unite(int a, int b) {
-        a = find(a); b = find(b);
-        if (a == b) { history.push_back({-1, -1}); return false; }   // record the no-op too,
-                                                                     // so rollback stays paired
-        if (size[a] < size[b]) swap(a, b);
-        history.push_back({b, a});
-        parent[b] = a;
-        size[a] += size[b];
-        return true;
-    }
-
-    void rollback() {
-        auto [b, a] = history.back();
-        history.pop_back();
-        if (b == -1) return;            // it was a no-op union
-        size[a] -= size[b];
-        parent[b] = b;                  // b is its own root again
-    }
-};
 ```
 
 </Template>

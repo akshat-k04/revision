@@ -8,7 +8,7 @@ space: "O(n)"
 
 <UseWhen>
 LeetCode 886. The constraint is **"these two must be apart"**, not "these two are together" — plain
-DSU can't express that. This is what [parity DSU](#parity-dsu) is for.
+DSU can't express that — it needs one extra bit per node, its parity relative to its parent.
 </UseWhen>
 
 `n` people, and a list of pairs who dislike each other. Split everyone into **two** groups so no
@@ -58,7 +58,43 @@ returns you to where you started with the parity flipped.
 <Code>
 
 ```cpp
-// needs the ParityDSU template above
+// Plain DSU answers "same family?". This one also tracks HOW two members relate —
+// here a single bit: 0 = same side, 1 = opposite sides.
+// Use for bipartite-style constraints: enemies, two teams, a[i] - a[j] = 0 or 1.
+struct ParityDSU {
+    vector<int> parent, size, rel;      // rel[x] = parity of x relative to parent[x]
+
+    ParityDSU(int n) : parent(n), size(n, 1), rel(n, 0) {
+        for (int i = 0; i < n; ++i) parent[i] = i;
+    }
+
+    int find(int x) {
+        if (parent[x] == x) return x;
+        int root = find(parent[x]);
+        rel[x] ^= rel[parent[x]];       // x→oldParent  XOR  oldParent→root
+        parent[x] = root;               // (must XOR BEFORE re-pointing)
+        return root;
+    }
+
+    // relation: 0 = a and b on the SAME side, 1 = OPPOSITE sides.
+    // returns false if that contradicts what we already know.
+    bool unite(int a, int b, int relation) {
+        int ra = find(a), rb = find(b);
+
+        if (ra == rb)                   // already related — just check consistency
+            return (rel[a] ^ rel[b]) == relation;
+
+        if (size[ra] < size[rb]) { swap(ra, rb); swap(a, b); }
+
+        parent[rb] = ra;
+        rel[rb] = rel[a] ^ rel[b] ^ relation;   // parity of rb relative to ra
+        size[ra] += size[rb];
+        return true;
+    }
+
+    bool sameSide(int a, int b) { return find(a) == find(b) && rel[a] == rel[b]; }
+};
+
 bool possibleBipartition(int n, vector<vector<int>>& dislikes) {
     ParityDSU dsu(n + 1);                        // 1-indexed people
 
