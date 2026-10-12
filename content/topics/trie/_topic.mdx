@@ -1,0 +1,248 @@
+---
+title: Trie
+slug: trie
+part: machinery
+order: 4
+oneLiner: "Prefix tree. One node per prefix, one edge per character."
+---
+
+## Templates
+
+<Template name="Trie" note="insert · search · startsWith · counts · erase" open>
+
+```cpp
+// Node per PREFIX, edge per CHARACTER. Depth = length of the string.
+//
+//   insert / search / startsWith / erase :  O(L)   L = length of the word
+//   space                                :  O(total characters inserted × 26)
+//
+// Nothing here depends on how many words are stored — that is the whole point.
+struct Trie {
+    struct Node {
+        Node* child[26] = {};        // nullptr ⇒ no word continues with that letter
+        int endsHere = 0;            // how many inserted words STOP at this node
+        int passesThrough = 0;       // how many inserted words go through it — prefix counts
+    };
+
+    Node* root = new Node();
+
+    void insert(const string& word) {
+        Node* cur = root;
+        ++cur->passesThrough;                       // the empty prefix precedes every word
+        for (char ch : word) {
+            int i = ch - 'a';
+            if (!cur->child[i]) cur->child[i] = new Node();
+            cur = cur->child[i];
+            ++cur->passesThrough;
+        }
+        ++cur->endsHere;                            // mark the END — without this,
+    }                                               // "app" would match inside "apple"
+
+    // Walk the string; nullptr if the path runs out. Everything else is built on this.
+    Node* walk(const string& s) const {
+        Node* cur = root;
+        for (char ch : s) {
+            int i = ch - 'a';
+            if (!cur->child[i]) return nullptr;
+            cur = cur->child[i];
+        }
+        return cur;
+    }
+
+    bool search(const string& word) const {         // is this exact word stored?
+        Node* n = walk(word);
+        return n && n->endsHere > 0;                // reaching the node is NOT enough
+    }
+
+    bool startsWith(const string& prefix) const {   // is any LIVE word prefixed by this?
+        Node* n = walk(prefix);
+        return n && n->passesThrough > 0;           // the count, not the pointer — erase()
+    }                                               // leaves dead nodes behind
+
+    int countWord(const string& word) const {       // how many copies of this word
+        Node* n = walk(word);
+        return n ? n->endsHere : 0;
+    }
+
+    int countPrefix(const string& prefix) const {   // how many words start with this
+        Node* n = walk(prefix);
+        return n ? n->passesThrough : 0;
+    }
+
+    void erase(const string& word) {                // assumes the word IS present —
+        Node* cur = root;                           // check with countWord() first
+        --cur->passesThrough;
+        for (char ch : word) {
+            cur = cur->child[ch - 'a'];
+            --cur->passesThrough;
+        }
+        --cur->endsHere;
+        // Counts only — nodes are never freed. That is why every query above tests a
+        // COUNT and not just the pointer: after erasing "apple", the path a-p-p-l-e is
+        // still physically there, so a pointer-only startsWith("app") would wrongly
+        // say true on a logically empty trie.
+    }
+
+    // Longest stored word that is a prefix of `s` (dictionary / word-break lookups).
+    string longestPrefixOf(const string& s) const {
+        Node* cur = root;
+        string best;
+        for (int i = 0; i < (int)s.size(); ++i) {
+            int c = s[i] - 'a';
+            if (!cur->child[c]) break;
+            cur = cur->child[c];
+            if (cur->endsHere > 0) best = s.substr(0, i + 1);
+        }
+        return best;
+    }
+};
+```
+
+</Template>
+
+<Template name="Trie — flat arrays" note="no allocation; what you'd write in a contest">
+
+```cpp
+// Same structure, one big array instead of a node per new(). Node 0 is the root,
+// 0 doubles as "no child" because the root can never BE a child.
+//
+//   same O(L) per operation, far better cache behaviour, nothing to free
+struct Trie {
+    static const int ALPHA = 26;
+
+    vector<array<int, ALPHA>> child;
+    vector<int> endsHere, passesThrough;
+
+    Trie() { newNode(); }                           // create the root
+
+    int newNode() {
+        child.push_back({});                        // all zeros ⇒ all "no child"
+        endsHere.push_back(0);
+        passesThrough.push_back(0);
+        return child.size() - 1;
+    }
+
+    void insert(const string& word) {
+        int cur = 0;
+        ++passesThrough[cur];
+        for (char ch : word) {
+            int i = ch - 'a';
+            if (!child[cur][i]) child[cur][i] = newNode();
+            cur = child[cur][i];
+            ++passesThrough[cur];
+        }
+        ++endsHere[cur];
+    }
+
+    int walk(const string& s) const {               // -1 if the path doesn't exist
+        int cur = 0;
+        for (char ch : s) {
+            int i = ch - 'a';
+            if (!child[cur][i]) return -1;
+            cur = child[cur][i];
+        }
+        return cur;
+    }
+
+    bool search(const string& word)    const { int n = walk(word);   return n != -1 && endsHere[n]; }
+    bool startsWith(const string& pre) const { int n = walk(pre); return n != -1 && passesThrough[n]; }
+    int  countPrefix(const string& pre)const { int n = walk(pre);    return n == -1 ? 0 : passesThrough[n]; }
+};
+
+// Arbitrary alphabet (unicode, mixed case, words): swap the array for a map.
+// O(L log A) per op instead of O(L), but no 26-wide array per node.
+struct MapTrie {
+    struct Node {
+        unordered_map<char, Node*> child;
+        int endsHere = 0, passesThrough = 0;
+    };
+    Node* root = new Node();
+
+    void insert(const string& word) {
+        Node* cur = root;
+        ++cur->passesThrough;
+        for (char ch : word) {
+            if (!cur->child.count(ch)) cur->child[ch] = new Node();
+            cur = cur->child[ch];
+            ++cur->passesThrough;
+        }
+        ++cur->endsHere;
+    }
+};
+```
+
+</Template>
+
+<Template name="Bitwise trie (XOR)" note="max XOR pair · XOR with a query value">
+
+```cpp
+// A number is just a fixed-width bit string, so it goes in a trie like any other —
+// MSB first, branching factor 2 instead of 26.
+//
+//   insert / erase / maxXor :  O(BITS)     ≈ 30 for values under 1e9
+//   space                   :  O(n × BITS)
+//
+// Greedy query: XOR gives a 1 wherever the bits DIFFER, and the high bits dominate,
+// so at every level take the OPPOSITE branch if it exists.
+struct XorTrie {
+    static const int BITS = 29;                     // top bit index; 29 covers < 2^30
+
+    struct Node {
+        Node* child[2] = {};
+        int count = 0;                              // live values below — lets erase() work
+    };
+    Node* root = new Node();
+
+    void insert(int value) {
+        Node* cur = root;
+        for (int b = BITS; b >= 0; --b) {
+            int bit = (value >> b) & 1;
+            if (!cur->child[bit]) cur->child[bit] = new Node();
+            cur = cur->child[bit];
+            ++cur->count;
+        }
+    }
+
+    void erase(int value) {                         // assumes `value` was inserted
+        Node* cur = root;
+        for (int b = BITS; b >= 0; --b) {
+            int bit = (value >> b) & 1;
+            cur = cur->child[bit];
+            --cur->count;                           // node stays, count drops to 0
+        }
+    }
+
+    // Best XOR achievable between `value` and anything currently stored.
+    // UNDEFINED on an empty trie — guard with a size counter if that's possible.
+    int maxXor(int value) const {
+        Node* cur = root;
+        int result = 0;
+        for (int b = BITS; b >= 0; --b) {
+            int bit  = (value >> b) & 1;
+            int want = bit ^ 1;                     // opposite ⇒ this bit of the XOR is 1
+
+            if (cur->child[want] && cur->child[want]->count > 0) {
+                result |= 1 << b;                   // got the 1 — high bits first, so greedy wins
+                cur = cur->child[want];
+            } else {
+                cur = cur->child[bit];              // forced to match; this bit stays 0
+            }
+        }
+        return result;
+    }
+};
+
+// Max XOR over all pairs: insert each value, then query with it.
+int maxXorPair(vector<int>& a) {
+    XorTrie trie;
+    int best = 0;
+    trie.insert(a[0]);
+    for (size_t i = 1; i < a.size(); ++i) {
+        best = max(best, trie.maxXor(a[i]));        // query BEFORE inserting ⇒ never pairs
+        trie.insert(a[i]);                          // a value with itself (which is 0 anyway)
+    }
+    return best;
+}
+```
+
+</Template>
