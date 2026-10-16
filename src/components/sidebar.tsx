@@ -91,8 +91,8 @@ function NavTree({ subjects, onNavigate }: { subjects: NavSubject[]; onNavigate?
 
   return (
     <nav className="space-y-6">
-      {subjects.length > 1 && (
-        <div>
+      {subjects.length > 0 && (
+        <div className="border-b border-border-base pb-5">
           <p className="mb-2 px-2 font-mono text-xs font-bold tracking-[0.12em] text-fg uppercase">
             Subject
           </p>
@@ -168,17 +168,16 @@ function NavTree({ subjects, onNavigate }: { subjects: NavSubject[]; onNavigate?
 }
 
 /**
- * An index page — / or /<subject>/ — already lists every topic as cards, so a
- * sidebar beside it repeats the same list twice. Only show it once you are
- * inside a topic, where it is navigation rather than a duplicate.
+ * The sidebar belongs to a subject. The base page is the subject chooser and
+ * has no subject yet, so it gets none.
  */
-function useInsideTopic() {
-  const [, , topicSlug = ""] = usePathname().split("/");
-  return topicSlug !== "";
+function useInsideSubject() {
+  const [, subjectSlug = ""] = usePathname().split("/");
+  return subjectSlug !== "";
 }
 
 export function Sidebar({ subjects }: { subjects: NavSubject[] }) {
-  const inside = useInsideTopic();
+  const inside = useInsideSubject();
   if (!inside) return null;
 
   return (
@@ -190,7 +189,7 @@ export function Sidebar({ subjects }: { subjects: NavSubject[] }) {
 
 export function MobileNav({ subjects }: { subjects: NavSubject[] }) {
   const [open, setOpen] = useState(false);
-  const inside = useInsideTopic();
+  const inside = useInsideSubject();
 
   if (!inside) return null;
 

@@ -63,8 +63,13 @@ A subject that declares none gets one unnamed group, so a flat subject needs no 
 names its part with `part: machinery`; topics naming a part the subject does not declare land in
 an "Other" group rather than disappearing.
 
-When only one subject exists, `/` renders it directly instead of showing a chooser. It does **not**
-`redirect()` — under `output: export` that emits an error page.
+`/` is always the subject chooser, even with one subject. Going into a subject reveals its topics,
+and the sidebar there is pinned with a **Subject** switcher above the parts, so moving between
+subjects never needs a trip back to the root. The base page has no sidebar — there is no subject
+selected yet.
+
+Do not `redirect()` from `/` to the only subject: under `output: export` that emits an error page
+rather than a redirect.
 
 ```
 content/topics/greedy/

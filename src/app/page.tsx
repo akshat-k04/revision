@@ -1,24 +1,23 @@
 import Link from "next/link";
 import { getSubjects, getPartGroups } from "@/lib/content";
-import { SubjectBody } from "@/components/subject-body";
 
 const PREVIEW = 6;
 
+/**
+ * The base page is always the list of subjects — DSA, Kafka, and whatever
+ * follows — even when there is only one. Going into a subject is what reveals
+ * its topics, and the sidebar there carries a switcher back out.
+ */
 export default function HomePage() {
   const subjects = getSubjects();
-
-  // One subject means there is nothing to choose, so show it directly.
-  // (redirect() cannot be used here — under `output: export` it emits an
-  // error page rather than a redirect.)
-  if (subjects.length === 1) return <SubjectBody subject={subjects[0]} />;
 
   return (
     <main className="mx-auto w-full max-w-5xl min-w-0 flex-1 px-1 py-9">
       <header className="content-dark rounded-xl border border-border-base bg-bg px-5 py-5">
         <h1 className="text-2xl font-semibold tracking-tight">Revision</h1>
         <p className="mt-2 max-w-xl text-sm text-fg-muted">
-          Pick a subject. Rules and templates at the top of each topic, then problems to attempt
-          from memory.
+          Rules and templates at the top of each topic, then problems to attempt from memory — the
+          crux and the code stay hidden until you ask for them.
         </p>
         <p className="mt-4 border-t border-border-base pt-4 font-mono text-xs text-fg-faint">
           <kbd className="rounded border border-border-base bg-bg-sunken px-1">⌘K</kbd> searches
@@ -30,8 +29,8 @@ export default function HomePage() {
         {subjects.map((subject) => {
           const templates = subject.topics.reduce((n, t) => n + t.templates.length, 0);
           const problems = subject.topics.reduce((n, t) => n + t.questions.length, 0);
-          // Flatten in DISPLAY order — topics sort by `order` within a part, so
-          // subject.topics straight off interleaves the parts and reads scrambled.
+          // Flatten in DISPLAY order — `order` is per-part, so reading
+          // subject.topics directly interleaves the parts.
           const ordered = getPartGroups(subject).flatMap((g) => g.topics);
           const shown = ordered.slice(0, PREVIEW);
           const rest = ordered.length - shown.length;
@@ -47,7 +46,6 @@ export default function HomePage() {
                 </h2>
                 <p className="mt-1.5 text-sm text-fg-muted">{subject.oneLiner}</p>
 
-                {/* A glance at what is inside, so the card is worth clicking */}
                 <div className="mt-4 flex flex-1 flex-wrap content-start gap-1.5">
                   {shown.map((t) => (
                     <span
