@@ -169,6 +169,65 @@ long long exactlyKDistinct(vector<int>& arr, int k) {
 
 </Template>
 
+## The template to remember
+
+Both shapes, side by side. The difference is only **where the shrink loop sits** and **where you
+record the answer** — and getting that backwards is the single most common way this goes wrong.
+
+```cpp
+// MINIMUM valid window  —  shrink while VALID, record INSIDE
+for (int right = 0; right < n; right++) {
+
+    // 1. add the new element
+    add(arr[right]);
+
+    // 2. while the window is VALID
+    while (isValid()) {
+
+        // 3. update the minimum  <-- inside, because the window is valid right now
+        ans = min(ans, right - left + 1);
+
+        // 4. remove the leftmost element
+        remove(arr[left]);
+        left++;
+    }
+}
+```
+
+```cpp
+// MAXIMUM valid window  —  shrink while INVALID, record AFTER
+for (int right = 0; right < n; right++) {
+
+    // 1. add the new element
+    add(arr[right]);
+
+    // 2. restore validity
+    while (!isValid()) {
+        remove(arr[left]);
+        left++;
+    }
+
+    // 3. update the maximum  <-- after, because only now is the window valid again
+    ans = max(ans, right - left + 1);
+}
+```
+
+Read it as: **minimum** shrinks *greedily while it still can* and grabs the answer on the way;
+**maximum** shrinks *only as much as it must* and grabs the answer once it has stopped.
+
+<Note>
+These are templates, not rules to apply blindly. Both assume the condition supports the shrinking
+strategy — that adding an element moves validity one way and removing it moves it back. If that
+does not hold, neither template is correct no matter how carefully you fill it in. See
+[when it does not work](#when-it-does-not-work).
+</Note>
+
+**A `for` over `right`, a `while` for the shrink.** Not a style preference — the `for` guarantees
+`right` advances exactly once per iteration, so you cannot forget to increment it and the `O(n)`
+bound is visible on the page. The variable part, which is how far `left` has to travel, is the
+only thing left in the `while`. Two `while` loops, or manual control of `right`, is where
+infinite loops come from.
+
 ## When it does not work
 
 Just as important as knowing when to use it.
