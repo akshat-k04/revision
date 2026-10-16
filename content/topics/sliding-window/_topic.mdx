@@ -1,0 +1,206 @@
+---
+title: Sliding Window
+slug: sliding-window
+part: patterns
+order: 1
+oneLiner: "Three patterns. The only real question is whether adding an element moves the condition one way."
+---
+
+## How to identify
+
+Two things must be true, and the second is the one people skip:
+
+1. The answer is a **contiguous** subarray or substring — not a subsequence.
+2. **Adding an element moves the condition in one direction only.** Growing the window can only
+   push you further from valid (or further toward it), never both.
+
+Point 2 is what makes "expand until invalid, then shrink" correct. Lose it and the whole method
+collapses — see [when it does not work](#when-it-does-not-work).
+
+| The question says | Pattern |
+| --- | --- |
+| "longest / maximum subarray such that …" | [A](#pattern-a--longest-window) |
+| "shortest / minimum subarray such that …" | [B](#pattern-b--shortest-window) |
+| "how many subarrays have **at most** k …" | [C](#pattern-c--count-subarrays) |
+| "how many subarrays have **exactly** k …" | C twice: `atMost(k) - atMost(k-1)` |
+
+All three are `O(n)`: `left` and `right` each move forward at most `n` times and never backwards,
+so the nested `while` does not make it quadratic.
+
+## Patterns
+
+<Template name="Pattern A — longest window" note="longest window satisfying a condition" open>
+
+Expand `right` to add elements. While the window **violates** the condition, shrink from `left`.
+Record the length after the window is valid again.
+
+```cpp
+// SKELETON
+for (int right = 0; right < n; right++) {
+    add(arr[right]);
+
+    while (/* window is invalid */) {
+        remove(arr[left]);
+        left++;
+    }
+
+    ans = max(ans, right - left + 1);      // window is valid HERE
+}
+```
+
+```cpp
+// CONCRETE — longest substring with at most k distinct characters
+int longestKDistinct(const string& s, int k) {
+    unordered_map<char, int> count;        // char -> how many in the window
+    int left = 0, ans = 0;
+
+    for (int right = 0; right < (int)s.size(); ++right) {
+        ++count[s[right]];                 // add()
+
+        while ((int)count.size() > k) {    // invalid: too many distinct
+            if (--count[s[left]] == 0)     // remove()
+                count.erase(s[left]);      // erase, or size() stays wrong
+            ++left;
+        }
+
+        ans = max(ans, right - left + 1);
+    }
+    return ans;
+}
+```
+
+The `erase` is the bug people hit: leaving a zero-count entry in the map keeps `count.size()`
+inflated and the window never shrinks enough.
+
+</Template>
+
+<Template name="Pattern B — shortest window" note="shortest window satisfying a condition">
+
+Expand `right` to grow the sum. While the window is **valid**, record the length and shrink —
+note this is the opposite of A, where you shrink while *invalid*.
+
+```cpp
+// SKELETON
+for (int right = 0; right < n; right++) {
+    add(arr[right]);
+
+    while (/* window is VALID */) {
+        ans = min(ans, right - left + 1);  // record BEFORE shrinking
+        remove(arr[left]);
+        left++;
+    }
+}
+```
+
+```cpp
+// CONCRETE — minimum length subarray with sum >= target
+// REQUIRES all elements positive. With negatives this is wrong — see below.
+int minSubArrayLen(int target, vector<int>& arr) {
+    int n = arr.size(), left = 0, ans = INT_MAX;
+    long long sum = 0;
+
+    for (int right = 0; right < n; ++right) {
+        sum += arr[right];
+
+        while (sum >= target) {            // valid: shrink while it stays valid
+            ans = min(ans, right - left + 1);
+            sum -= arr[left];
+            ++left;
+        }
+    }
+    return ans == INT_MAX ? 0 : ans;       // never valid ⇒ no such subarray
+}
+```
+
+A shrinks while **invalid** and records after; B shrinks while **valid** and records inside. Get
+those the wrong way round and you silently return the wrong extreme.
+
+</Template>
+
+<Template name="Pattern C — count subarrays" note="count valid subarrays">
+
+Expand `right`, shrink until valid, then add `right - left + 1`.
+
+Why that number: with the window `[left, right]` valid, **every** subarray ending at `right` and
+starting anywhere in `[left, right]` is also valid — there are `right - left + 1` of them. This
+only holds for an **at most** constraint, where dropping elements can never break validity.
+
+```cpp
+// SKELETON
+for (int right = 0; right < n; right++) {
+    add(arr[right]);
+
+    while (/* window is invalid */) {
+        remove(arr[left]);
+        left++;
+    }
+
+    ans += right - left + 1;               // every suffix of a valid window is valid
+}
+```
+
+```cpp
+// CONCRETE — number of subarrays with at most k distinct elements
+long long atMostKDistinct(vector<int>& arr, int k) {
+    unordered_map<int, int> count;
+    long long ans = 0;
+    int left = 0;
+
+    for (int right = 0; right < (int)arr.size(); ++right) {
+        ++count[arr[right]];
+
+        while ((int)count.size() > k) {
+            if (--count[arr[left]] == 0) count.erase(arr[left]);
+            ++left;
+        }
+
+        ans += right - left + 1;
+    }
+    return ans;
+}
+
+// EXACTLY k — there is no direct window for it, because "exactly" is not
+// monotone: shrinking a valid window can make it invalid. Subtract instead.
+long long exactlyKDistinct(vector<int>& arr, int k) {
+    if (k == 0) return 0;
+    return atMostKDistinct(arr, k) - atMostKDistinct(arr, k - 1);
+}
+```
+
+</Template>
+
+## When it does not work
+
+Just as important as knowing when to use it.
+
+Take **minimum length subarray with sum at least 7**. With all-positive elements the method is
+valid, because growing the window can only *increase* the sum and shrinking can only *decrease*
+it — the monotonicity from point 2 above.
+
+Now allow negatives:
+
+```text
+arr = [4, -3, 5, -2, 6],   target = 7
+
+Adding an element can RAISE or LOWER the sum.
+Shrinking from the left can RAISE or LOWER it too.
+
+sliding window walks:
+  right=0  sum=4    not >= 7
+  right=1  sum=1    not >= 7
+  right=2  sum=6    not >= 7
+  right=3  sum=4    not >= 7
+  right=4  sum=10   >= 7  ->  ans = 5,  shrink: sum=6, stop
+
+  it returns 5
+
+true answer: [5, -2, 6] has sum 9 and length 3
+```
+
+The window never shrank far enough to find `[5, -2, 6]`, because reaching it required *dropping* a
+prefix whose sum was positive — which the shrink loop stops doing the moment the window turns
+invalid.
+
+For those, use **prefix sums with a monotonic deque** instead: build `pre[i]`, and for each `i`
+find the furthest-left `j` with `pre[i] - pre[j] >= target`, keeping the deque increasing in
+`pre`. Same `O(n)`, no monotonicity assumption on the values.
