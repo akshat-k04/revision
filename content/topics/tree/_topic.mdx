@@ -26,6 +26,8 @@ struct LCA {
         LOG = 1;
         long long power = 2;                        // power == 2^LOG
         while (power < n) { power *= 2; ++LOG; }    // smallest LOG with 2^LOG >= n
+        // Shift form of those two lines:  while ((1 << LOG) < n) ++LOG;
+        //   1 << LOG  ==  2^LOG     left shift by LOG = multiply 1 by 2^LOG
 
         up.assign(LOG + 1, vector<int>(n, root));   // root's ancestor is itself —
         depth.assign(n, 0);                         // makes over-jumping harmless
@@ -50,6 +52,12 @@ struct LCA {
         // Read `steps` in binary, lowest power of two first. 13 = 8 + 4 + 1, so
         // climbing 13 means one jump of 1, one of 4 and one of 8 — three jumps,
         // not thirteen. That is the whole reason this is O(log n).
+        //
+        // Shift form of the same loop — reads bit k directly, so no steps /= 2:
+        //     for (int k = 0; k <= LOG; ++k)
+        //         if (steps >> k & 1) v = up[k][v];
+        //   steps >> k      ==  floor(steps / 2^k)   right shift by k = divide by 2^k
+        //   steps >> k & 1  ==  bit k of steps       is 2^k one of the terms?
         for (int k = 0; k <= LOG && steps > 0; ++k) {
             if (steps % 2 == 1) v = up[k][v];       // 2^k is part of the sum ⇒ take that jump
             steps /= 2;                             // move on to the next power of two

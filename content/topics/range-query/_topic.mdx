@@ -524,6 +524,9 @@ struct SparseTable {
         int LOG = lg[n] + 1;
         pw.assign(LOG + 1, 1);
         for (int k = 1; k <= LOG; ++k) pw[k] = pw[k - 1] * 2;  // pw[k] = 2^k, by doubling
+        // Shift form: drop pw[] entirely and write 1 << k wherever pw[k] appears.
+        //   1 << k        ==  2^k       left shift by k = multiply 1 by 2^k
+        //   1 << (k - 1)  ==  2^(k-1)   half that — the length of each half-block
 
         t.assign(LOG, vector<int>(n));
         t[0] = a;                              // level 0 = blocks of length 1 = the array
@@ -532,12 +535,14 @@ struct SparseTable {
             for (int i = 0; i + pw[k] <= n; ++i)          // block of length 2^k must fit
                 t[k][i] = min(t[k - 1][i],                // left  half, length 2^(k-1)
                               t[k - 1][i + pw[k - 1]]);   // right half, length 2^(k-1)
+                              // shifts: i + (1 << k) <= n  and  t[k-1][i + (1 << (k-1))]
     }
 
     int query(int l, int r) const {            // inclusive
         int k = lg[r - l + 1];                 // biggest power of two that fits
         return min(t[k][l],                    // block anchored at the LEFT end
                    t[k][r - pw[k] + 1]);       // block anchored at the RIGHT end
+        // shift form of that index:  t[k][r - (1 << k) + 1]
         // ↑ they overlap in the middle. Fine for min/max/gcd, WRONG for sum.
     }
 };
