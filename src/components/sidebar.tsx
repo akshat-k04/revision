@@ -60,14 +60,36 @@ function NavTree({ subjects, onNavigate }: { subjects: NavSubject[]; onNavigate?
   const pathname = usePathname();
   // /<subject>/<topic>/ — the sidebar scopes itself to whatever the URL names
   const [, subjectSlug = "", topicSlug = ""] = pathname.split("/");
-  const current = subjects.find((s) => s.slug === subjectSlug) ?? subjects[0];
-  if (!current) return null;
+  const current = subjects.find((s) => s.slug === subjectSlug);
+
+  // On the chooser page there is no subject yet — listing one subject's whole
+  // topic tree there would be misleading, so show just the subjects.
+  if (!current)
+    return (
+      <nav>
+        <p className="mb-2 px-2 font-mono text-xs font-bold tracking-[0.12em] text-fg uppercase">
+          Subjects
+        </p>
+        <div className="space-y-1">
+          {subjects.map((s) => (
+            <Link
+              key={s.slug}
+              href={`/${s.slug}/`}
+              onClick={onNavigate}
+              className="block rounded-md px-2 py-1.5 text-[13px] font-medium text-fg transition-colors hover:bg-bg-raised/60"
+            >
+              {s.title}
+            </Link>
+          ))}
+        </div>
+      </nav>
+    );
 
   return (
     <nav className="space-y-6">
       {subjects.length > 1 && (
         <div>
-          <p className="mb-1.5 px-2 font-mono text-[10px] font-semibold tracking-[0.1em] text-fg-faint uppercase">
+          <p className="mb-2 px-2 font-mono text-xs font-bold tracking-[0.12em] text-fg uppercase">
             Subject
           </p>
           <div className="flex flex-wrap gap-1">
@@ -89,9 +111,12 @@ function NavTree({ subjects, onNavigate }: { subjects: NavSubject[]; onNavigate?
         </div>
       )}
 
-      {current.parts.map((part) => (
-        <div key={part.id || part.title}>
-          <p className="mb-1.5 px-2 font-mono text-[10px] font-semibold tracking-[0.1em] text-fg-faint uppercase">
+      {current.parts.map((part, idx) => (
+        <div
+          key={part.id || part.title}
+          className={idx > 0 ? "border-t border-border-base pt-5" : undefined}
+        >
+          <p className="mb-2 px-2 font-mono text-xs font-bold tracking-[0.12em] text-fg uppercase">
             {part.title}
           </p>
 
@@ -105,10 +130,10 @@ function NavTree({ subjects, onNavigate }: { subjects: NavSubject[]; onNavigate?
                   <Link
                     href={href}
                     onClick={onNavigate}
-                    className={`block rounded-md px-2 py-1.5 text-[13px] font-medium transition-colors ${
+                    className={`block rounded-md px-2 py-1.5 text-[13px] transition-colors ${
                       active
-                        ? "bg-bg-raised text-accent shadow-sm"
-                        : "text-fg hover:bg-bg-raised/60"
+                        ? "bg-bg-raised font-medium text-accent shadow-sm"
+                        : "text-fg-muted hover:bg-bg-raised/60 hover:text-fg"
                     }`}
                   >
                     {topic.title}
