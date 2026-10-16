@@ -1,0 +1,301 @@
+---
+title: Two Pointers
+slug: two-pointers
+part: patterns
+order: 2
+oneLiner: "Four shapes. Which one depends on where the pointers start and what moves them."
+---
+
+## How to identify
+
+| The problem | Pattern | Precondition |
+| --- | --- | --- |
+| compare values from the two **ends** | [A — opposite ends](#pattern-a--opposite-ends) | **sorted**, unless the move rule ignores order |
+| overwrite / remove / compact in place | [B — read and write](#pattern-b--read-and-write) | none |
+| walk **two** sequences at once | [C — two sequences](#pattern-c--two-sequences) | both sorted |
+| detect a cycle, or find a relative position | [D — fast and slow](#pattern-d--fast-and-slow) | a "next" function |
+| maintain a **contiguous window** | [sliding window](/sliding-window/) | the condition must be monotone |
+
+<Note>
+**Opposite-ends almost always needs a sorted array**, and that precondition is the one usually left
+out. It is what makes the move legal: if the sum is too small, only moving `left` right can
+increase it — because everything left of `left` is smaller still. Lose the ordering and that
+reasoning is gone. The exception is a rule that never depends on order, like Container With Most
+Water, where the move is justified by the height *limit* rather than by sortedness.
+</Note>
+
+## Patterns
+
+<Template name="Pattern A — opposite ends" note="converge from both sides · O(n)" open>
+
+Start at the two ends and walk inward. Each step must **rule out** one element forever.
+
+```cpp
+// SKELETON
+int left = 0, right = n - 1;
+while (left < right) {
+    if (/* found it */)            return ...;
+    if (/* need a bigger value */) ++left;      // only left can grow it
+    else                           --right;     // only right can shrink it
+}
+```
+
+```cpp
+// CONCRETE — Two Sum II, input sorted ascending, return 1-based indices
+vector<int> twoSumSorted(vector<int>& a, int target) {
+    int left = 0, right = a.size() - 1;
+    while (left < right) {
+        long long sum = (long long)a[left] + a[right];
+        if (sum == target) return {left + 1, right + 1};
+        if (sum < target) ++left;        // everything left of `left` is even smaller
+        else              --right;       // everything right of `right` is even bigger
+    }
+    return {};
+}
+
+// CONCRETE — Valid Palindrome, skipping non-alphanumeric
+bool isPalindrome(const string& s) {
+    int left = 0, right = s.size() - 1;
+    while (left < right) {
+        while (left < right && !isalnum((unsigned char)s[left]))  ++left;
+        while (left < right && !isalnum((unsigned char)s[right])) --right;
+        if (tolower((unsigned char)s[left]) != tolower((unsigned char)s[right]))
+            return false;
+        ++left; --right;
+    }
+    return true;
+}
+
+// CONCRETE — Container With Most Water. The one that does NOT need sorting:
+// the area is capped by the SHORTER wall, so keeping it and narrowing can
+// never beat what we just recorded. Discarding it is therefore safe.
+int maxArea(vector<int>& h) {
+    int left = 0, right = h.size() - 1, best = 0;
+    while (left < right) {
+        best = max(best, (right - left) * min(h[left], h[right]));
+        if (h[left] < h[right]) ++left; else --right;
+    }
+    return best;
+}
+
+// CONCRETE — 3Sum: sort, fix one element, two-pointer the rest. O(n^2).
+vector<vector<int>> threeSum(vector<int> a) {
+    sort(a.begin(), a.end());
+    int n = a.size();
+    vector<vector<int>> out;
+
+    for (int i = 0; i < n - 2; ++i) {
+        if (i && a[i] == a[i - 1]) continue;          // skip duplicate anchors
+        int left = i + 1, right = n - 1;
+        while (left < right) {
+            long long sum = (long long)a[i] + a[left] + a[right];
+            if (sum < 0) ++left;
+            else if (sum > 0) --right;
+            else {
+                out.push_back({a[i], a[left], a[right]});
+                while (left < right && a[left] == a[left + 1]) ++left;    // and duplicate
+                while (left < right && a[right] == a[right - 1]) --right; // partners
+                ++left; --right;
+            }
+        }
+    }
+    return out;
+}
+```
+
+</Template>
+
+<Template name="Pattern B — read and write" note="compact in place · O(n), O(1) space">
+
+Both pointers move forward but do different jobs: `read` visits every element, `write` marks where
+the next kept element goes. `write` never overtakes `read`, so overwriting is always safe.
+
+```cpp
+// SKELETON
+int write = 0;
+for (int read = 0; read < n; ++read)
+    if (/* keep this one */)
+        a[write++] = a[read];
+return write;                       // the new length
+```
+
+```cpp
+// CONCRETE — remove duplicates from a sorted array
+int removeDuplicates(vector<int>& a) {
+    if (a.empty()) return 0;
+    int write = 1;                             // a[0] is always kept
+    for (int read = 1; read < (int)a.size(); ++read)
+        if (a[read] != a[write - 1])           // compare against the last KEPT value,
+            a[write++] = a[read];              // not against a[read - 1]
+    return write;
+}
+
+// CONCRETE — move all zeroes to the end, keeping the order of the rest
+void moveZeroes(vector<int>& a) {
+    int write = 0;
+    for (int read = 0; read < (int)a.size(); ++read)
+        if (a[read] != 0) a[write++] = a[read];
+    while (write < (int)a.size()) a[write++] = 0;     // fill the tail
+}
+
+// CONCRETE — remove every occurrence of val
+int removeElement(vector<int>& a, int val) {
+    int write = 0;
+    for (int read = 0; read < (int)a.size(); ++read)
+        if (a[read] != val) a[write++] = a[read];
+    return write;
+}
+```
+
+In `removeDuplicates` the comparison is against `a[write - 1]`, the last value actually kept —
+comparing against `a[read - 1]` reads a slot that may already have been overwritten.
+
+</Template>
+
+<Template name="Pattern C — two sequences" note="one pointer per array · O(n + m)">
+
+Not the same as Pattern B. Here each pointer walks its **own** array, and you advance whichever
+side loses the comparison.
+
+```cpp
+// SKELETON
+int i = 0, j = 0;
+while (i < n && j < m) {
+    if (a[i] <= b[j]) take(a[i++]);
+    else              take(b[j++]);
+}
+while (i < n) take(a[i++]);         // drain whichever side is left
+while (j < m) take(b[j++]);
+```
+
+```cpp
+// CONCRETE — merge two sorted arrays
+vector<int> merge(vector<int>& a, vector<int>& b) {
+    vector<int> out;
+    out.reserve(a.size() + b.size());
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size())
+        out.push_back(a[i] <= b[j] ? a[i++] : b[j++]);   // <= keeps it stable
+    while (i < a.size()) out.push_back(a[i++]);
+    while (j < b.size()) out.push_back(b[j++]);
+    return out;
+}
+
+// CONCRETE — merge b INTO a, which has m real values and n spare slots.
+// Fill from the BACK: writing forwards would clobber values of `a` not yet read.
+void mergeInPlace(vector<int>& a, int m, vector<int>& b, int n) {
+    int i = m - 1, j = n - 1, write = m + n - 1;
+    while (j >= 0)
+        a[write--] = (i >= 0 && a[i] > b[j]) ? a[i--] : b[j--];
+    // no need to drain `a` — anything left is already in place
+}
+
+// CONCRETE — intersection of two sorted arrays
+vector<int> intersect(vector<int>& a, vector<int>& b) {
+    vector<int> out;
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (a[i] == b[j]) { out.push_back(a[i]); ++i; ++j; }
+        else if (a[i] < b[j]) ++i;
+        else ++j;
+    }
+    return out;
+}
+```
+
+</Template>
+
+<Template name="Pattern D — fast and slow" note="Floyd's cycle detection · O(n), O(1) space">
+
+Two pointers over the same sequence at **different speeds**. Not only for linked lists — it works
+on anything with a "next" function, including an array read as `i -> a[i]`.
+
+```cpp
+// SKELETON
+slow = start;  fast = start;
+while (fast && fast->next) {
+    slow = slow->next;              // one step
+    fast = fast->next->next;        // two steps
+    if (slow == fast) /* they met: there is a cycle */;
+}
+```
+
+```cpp
+struct ListNode { int val; ListNode* next = nullptr; ListNode(int v) : val(v) {} };
+
+// Is there a cycle? If there is, fast gains one step per iteration and must
+// eventually land on slow — it cannot jump over it.
+bool hasCycle(ListNode* head) {
+    ListNode *slow = head, *fast = head;
+    while (fast && fast->next) {
+        slow = slow->next;
+        fast = fast->next->next;
+        if (slow == fast) return true;
+    }
+    return false;
+}
+
+// Middle of the list. When fast runs off the end, slow is halfway.
+// Even length gives the SECOND middle; start fast at head->next for the first.
+ListNode* middleNode(ListNode* head) {
+    ListNode *slow = head, *fast = head;
+    while (fast && fast->next) { slow = slow->next; fast = fast->next->next; }
+    return slow;
+}
+
+// Where does the cycle start?
+//   head -> start is `a`, start -> meeting point is `b`, cycle length `c`.
+//   slow walked a+b, fast walked 2(a+b), and fast is a whole number of laps
+//   ahead, so a+b = kc, i.e. a = kc - b.
+//   Walking `a` steps from the meeting point lands on b + kc - b = kc == the start.
+//   So: reset one pointer to head, step both ONE at a time, and they meet there.
+ListNode* detectCycle(ListNode* head) {
+    ListNode *slow = head, *fast = head;
+    while (fast && fast->next) {
+        slow = slow->next;
+        fast = fast->next->next;
+        if (slow == fast) {
+            ListNode* p = head;
+            while (p != slow) { p = p->next; slow = slow->next; }
+            return p;
+        }
+    }
+    return nullptr;
+}
+
+// Same trick with no linked list in sight: n+1 values in [1, n] means
+// i -> nums[i] is a function with a cycle, and its entry IS the duplicate.
+int findDuplicate(vector<int>& nums) {
+    int slow = nums[0], fast = nums[0];
+    do { slow = nums[slow]; fast = nums[nums[fast]]; } while (slow != fast);
+
+    slow = nums[0];
+    while (slow != fast) { slow = nums[slow]; fast = nums[fast]; }
+    return slow;
+}
+```
+
+</Template>
+
+## Sliding window or two pointers?
+
+Both move two indices forward, so the names blur. The distinction that matters:
+
+| | Two pointers | [Sliding window](/sliding-window/) |
+| --- | --- | --- |
+| what the pointers mean | two **positions** being compared | the two **ends of one range** |
+| what lives between them | nothing — the gap is not the answer | the answer: a contiguous subarray |
+| what you track | just the two values | state for the whole window (sum, counts, …) |
+| what moves them | a comparison | validity of the window |
+
+Sliding window **is** a two-pointer method — the specialised case where the span between the
+pointers is the thing you care about. Ask: *does the stuff between the pointers matter?* If yes it
+is a window; if you only ever look at `a[left]` and `a[right]`, it is two pointers.
+
+Working through it in order:
+
+1. Contiguous subarray or substring? → **sliding window**, if the condition is monotone.
+2. Comparing values at two positions, often from opposite ends? → **A**, and check it is sorted.
+3. Overwriting, removing or compacting in place? → **B**.
+4. Walking two separate sorted sequences? → **C**.
+5. Cycle, or a position defined by relative speed? → **D**.
