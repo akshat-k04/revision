@@ -1,0 +1,234 @@
+---
+title: Maths
+slug: maths
+part: patterns
+order: 3
+oneLiner: "GCD, sieves, binary exponentiation, and the modular inverse."
+---
+
+## Templates
+
+<Template name="GCD and LCM" note="Euclid · O(log min(a,b))" open>
+
+```cpp
+// gcd(a, b) == gcd(b, a mod b), and gcd(a, 0) == a.
+// Each step at least halves the larger argument, hence the log.
+int gcd(int a, int b) {
+    if (b == 0) return a;
+    return gcd(b, a % b);
+}
+
+// Iterative, if you'd rather not recurse
+int gcdIterative(int a, int b) {
+    while (b) { int t = a % b; a = b; b = t; }
+    return a;
+}
+
+// a * b can overflow, so divide FIRST — a/gcd is exact, so nothing is lost
+long long lcm(long long a, long long b) {
+    return a / gcd(a, b) * b;
+}
+
+// gcd(56, 98) = 14      lcm(4, 6) = 12
+// C++17 has std::gcd and std::lcm in <numeric>
+```
+
+</Template>
+
+<Template name="Sieve of Eratosthenes" note="all primes below n · O(n log log n)">
+
+```cpp
+// Mark every multiple of each prime. Start at e*e: any smaller multiple of e
+// already has a smaller prime factor and was crossed off earlier.
+// The outer loop stops at e*e > n for the same reason.
+vector<char> sieve(int n) {
+    vector<char> is_prime(n + 1, 1);
+    is_prime[0] = is_prime[1] = 0;
+
+    for (int e = 2; (long long)e * e <= n; e++)
+        if (is_prime[e])
+            for (int f = e * e; f <= n; f += e)
+                is_prime[f] = 0;
+
+    return is_prime;                  // ← RETURN it; a void sieve computes and discards
+}
+
+// sieve(30) marks 2 3 5 7 11 13 17 19 23 29
+```
+
+<Note>
+The version in most notes is `void sieve()` with `is_prime` declared **inside** it — so it builds
+the table and throws it away. Return it (or take it by reference); otherwise the function does
+nothing a caller can use.
+</Note>
+
+</Template>
+
+<Template name="Binary exponentiation" note="a^b mod m · O(log b)">
+
+```cpp
+// b in binary: square the base each step, multiply into the answer on a 1 bit.
+//   5^13 = 5^8 * 5^4 * 5^1          13 = 1101
+//   four squarings instead of thirteen multiplications
+long long binpow(long long a, long long b, long long m) {
+    a %= m;                           // ← reduce FIRST: a*a below must not overflow,
+    if (a < 0) a += m;                //   and a may arrive larger than m
+    long long temp = 1;
+
+    while (b) {
+        if (b % 2) temp = (temp * a) % m;   // this bit is set ⇒ fold a in
+        a = (a * a) % m;                    // square for the next bit
+        b /= 2;
+    }
+    return temp;
+}
+
+// binpow(5, 3, 1e9+7) = 125
+// Needs m < 2^31 or so: a and temp are both < m, so a*a < m^2 must fit in long long.
+// For larger m use __int128 for the products.
+```
+
+</Template>
+
+<Template name="Smallest prime factor sieve" note="build once O(n log log n), then factorise in O(log n)">
+
+```cpp
+// spf[x] = the SMALLEST prime that divides x.
+// Same loop as the plain sieve, but record WHICH prime crossed x off
+// instead of just that something did.
+vector<int> buildSpf(int n) {
+    vector<int> spf(n + 1);
+    for (int i = 0; i <= n; i++) spf[i] = i;          // primes stay pointing at themselves
+
+    for (int e = 2; (long long)e * e <= n; e++)
+        if (spf[e] == e)                              // e is prime — nothing smaller hit it
+            for (int f = e * e; f <= n; f += e)
+                if (spf[f] == f) spf[f] = e;          // only if not already claimed by a
+                                                      // SMALLER prime
+    return spf;
+}
+
+// Then every factorisation is just repeated division. O(log x), no sieve rebuild.
+vector<int> factorise(int x, const vector<int>& spf) {
+    vector<int> out;
+    if (x < 2) return out;                            // ← 0 and 1 have no factorisation;
+                                                      //   without this, x = 0 divides by zero
+    while (x != 1) {
+        out.push_back(spf[x]);
+        x /= spf[x];
+    }
+    return out;
+}
+
+// factorise(60, spf) -> 2 2 3 5          factorise(97, spf) -> 97
+```
+
+<Note>
+Build `spf` **once** and pass it in. Rebuilding the sieve inside the factorise function makes every
+single call `O(n log log n)` — 2000 factorisations measured 30 ms that way, versus microseconds
+when the table is reused.
+</Note>
+
+</Template>
+
+<Template name="Modular arithmetic and the inverse" note="why b^(m-2) divides">
+
+```cpp
+// + - * distribute over the modulus:
+//     (a + b) % m == ((a % m) + (b % m)) % m
+//     (a * b) % m == ((a % m) * (b % m)) % m
+//
+// DIVISION DOES NOT.  (a / b) % m != ((a % m) / (b % m)) % m
+// Instead, multiply by the modular inverse of b.
+
+// Fermat: m prime and b not a multiple of m  ⇒  b^(m-1) % m == 1
+// Therefore b * b^(m-2) % m == 1, so b^(m-2) IS the inverse of b.
+long long modInverse(long long b, long long m) {
+    return binpow(b, m - 2, m);       // requires m PRIME
+}
+
+long long divideMod(long long a, long long b, long long m) {
+    return a % m * modInverse(b, m) % m;
+}
+```
+
+### What a modular inverse is
+
+Over the reals, `5` and `1/5` are multiplicative inverses because they multiply to 1; `5` and `-5`
+are additive inverses because they sum to 0. Modulo `m`, two numbers `b` and `c` are
+multiplicative inverses when
+
+```text
+(b * c) % m == 1
+```
+
+### When it exists
+
+An inverse of `b` modulo `m` exists **if and only if `gcd(b, m) == 1`** — they must be coprime.
+The Fermat shortcut above needs more than that: it needs `m` to be **prime**. For a composite `m`,
+use the extended Euclidean algorithm instead.
+
+To use it for `(a / b) % m`, the division must also be **exact**: `a % b == 0`.
+
+<Note>
+Most notes write this condition as `a % b != 0`, which is backwards — and contradicts the
+"division should be exact" line a few paragraphs later in the same notes. It is `a % b == 0`.
+</Note>
+
+### Why multiplying by the inverse is the same as dividing
+
+Let `a = k * b`, so `a` really is a multiple of `b`. Then
+
+```text
+(a / b) % m  =  (k * b / b) % m  =  k % m
+```
+
+Now let `c` be the inverse of `b`, so `(b * c) % m == 1`. Then
+
+```text
+(a * c) % m  =  (k * b * c) % m
+             =  ((b * c) % m  *  (k % m)) % m
+             =  (1 * (k % m)) % m
+             =  k % m
+```
+
+Both come out as `k % m`, so multiplying by the inverse gives exactly what dividing would.
+
+### Why b^(m-2) is the inverse
+
+Fermat's little theorem: if `m` is prime and `b` is not a multiple of `m`, then
+`b^(m-1) % m == 1`. Split off one factor of `b`:
+
+```text
+b^(m-1) % m == 1
+(b * b^(m-2)) % m == 1
+```
+
+which is the definition of `b^(m-2)` being the inverse of `b`. Compute it with
+[binary exponentiation](#binary-exponentiation) in `O(log m)`.
+
+</Template>
+
+## Two more, covered elsewhere
+
+**Counting inversions** — pairs `i < j` with `a[i] > a[j]`. Either count cross-pairs during a
+merge sort, or walk right to left with a **Fenwick tree** over compressed values. Worked through on
+[Count Inversions](/range-query/#count-inversions).
+
+<Note>
+Not a trie. A trie keys on prefixes and has no notion of "how many seen values are smaller", which
+is the question this problem reduces to. The structure you want is a Fenwick tree.
+</Note>
+
+**Finding the missing number** — one number is absent from `1..n`. XOR everything together:
+every present value appears twice and cancels, leaving the missing one.
+
+```cpp
+int missingNumber(vector<int>& a, int n) {
+    int x = 0;
+    for (int i = 1; i <= n; i++) x ^= i;      // x ^ x == 0, x ^ 0 == x,
+    for (int v : a) x ^= v;                   // so every pair cancels
+    return x;
+}
+// Summing and subtracting also works, but overflows where XOR cannot.
+```
