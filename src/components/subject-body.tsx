@@ -51,10 +51,10 @@ export function SubjectBody({ subject }: { subject: Subject }) {
       <div className="mt-8 space-y-10">
         {groups.map((group) => (
           <section key={group.id || group.title}>
-            <h2 className="font-mono text-[11px] font-semibold tracking-[0.1em] text-fg-muted uppercase">
+            <h2 className="font-mono text-base font-bold tracking-[0.12em] text-fg uppercase">
               {group.title}
             </h2>
-            {group.blurb && <p className="mt-1 text-sm text-fg-faint">{group.blurb}</p>}
+            {group.blurb && <p className="mt-1.5 text-sm text-fg-muted">{group.blurb}</p>}
 
             <ul className="mt-4 grid gap-4 sm:grid-cols-2">
               {group.topics.map((topic) => (
