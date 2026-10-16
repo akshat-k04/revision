@@ -165,6 +165,9 @@ tool — bitmask DP, where they express set operations — keep them but state t
 - The "Using it" section should be **code with trailing comments mapping to the template**, not
   prose. One instantiation per distinct shape.
 - Keep a crux short enough that reading it is faster than re-deriving it. That is the whole test.
+- A `// CONCRETE —` block names the problem, states it in two or three lines, and gives at least
+  one worked `input -> output`. A reader should never have to infer what the function solves from
+  its body.
 - **The exception:** a structure you cannot re-derive by drawing it gets a full from-scratch
   explanation, collapsed. Fenwick and sparse table qualify — a Fenwick has no visible tree, only
   an array and `i & -i`, so there is nothing to reconstruct from. A segment tree does not qualify;
