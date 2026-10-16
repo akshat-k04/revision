@@ -22,7 +22,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
   const { prev, next } = getTopicNeighbours(slug);
 
   return (
-    <main className="content-dark min-w-0 flex-1 rounded-xl border border-border-base bg-bg px-6 py-9 sm:px-8 lg:my-6 lg:ml-6 lg:px-10">
+    <main className="min-w-0 flex-1 px-1 py-9 lg:ml-6">
       <header className="max-w-3xl">
         <h1 className="text-2xl font-semibold tracking-tight">{topic.title}</h1>
         <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>
@@ -42,7 +42,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
             Work out the approach before opening anything.
           </p>
 
-          <div className="space-y-3">
+          <div className="space-y-4">
             {topic.questions.map((q, i) => (
               <QuestionCard key={q.slug} question={q} index={i} />
             ))}
@@ -54,7 +54,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
       {topic.questions.length > 0 && (
         <section className="mt-12 max-w-3xl">
           <h2 className="mb-4 text-lg font-semibold tracking-tight">Complexity recap</h2>
-          <div className="overflow-x-auto rounded-xl border border-border-base">
+          <div className="content-dark overflow-x-auto rounded-xl border border-border-base bg-bg">
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-border-base bg-bg-sunken text-left">

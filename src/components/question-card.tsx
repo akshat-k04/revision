@@ -10,7 +10,7 @@ export function QuestionCard({ question, index }: { question: Question; index: n
   return (
     <article
       id={question.slug}
-      className="scroll-mt-20 rounded-xl border border-border-base bg-bg-raised p-5"
+      className="content-dark scroll-mt-20 rounded-xl border border-border-base bg-bg p-5"
     >
       <header className="flex items-baseline gap-3">
         <span className="font-mono text-xs text-fg-faint">

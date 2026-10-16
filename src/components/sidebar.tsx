@@ -104,7 +104,7 @@ function NavTree({ parts, onNavigate }: { parts: NavPart[]; onNavigate?: () => v
 
 export function Sidebar({ parts }: { parts: NavPart[] }) {
   return (
-    <aside className="sticky top-[4.5rem] hidden h-[calc(100vh-6rem)] w-60 shrink-0 overflow-y-auto rounded-xl border border-border-base bg-bg-nav p-4 lg:my-6 lg:block">
+    <aside className="content-dark sticky top-[4.5rem] hidden h-[calc(100vh-6rem)] w-60 shrink-0 overflow-y-auto rounded-xl border border-border-base bg-bg p-4 lg:my-6 lg:block">
       <NavTree parts={parts} />
     </aside>
   );
@@ -128,7 +128,7 @@ export function MobileNav({ parts }: { parts: NavPart[] }) {
       </button>
 
       {open && (
-        <div className="fixed inset-x-0 top-14 bottom-0 z-40 overflow-y-auto border-t border-border-base bg-bg-nav px-6 py-6">
+        <div className="content-dark fixed inset-x-0 top-14 bottom-0 z-40 overflow-y-auto border-t border-border-base bg-bg px-6 py-6">
           <NavTree parts={parts} onNavigate={() => setOpen(false)} />
         </div>
       )}

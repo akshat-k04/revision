@@ -9,7 +9,7 @@ export default function HomePage() {
   );
 
   return (
-    <main className="content-dark min-w-0 flex-1 rounded-xl border border-border-base bg-bg px-6 py-9 sm:px-8 lg:my-6 lg:ml-6 lg:px-10">
+    <main className="min-w-0 flex-1 px-1 py-9 lg:ml-6">
       <h1 className="text-2xl font-semibold tracking-tight">Pick a topic</h1>
       <p className="mt-2 max-w-xl text-sm text-fg-muted">
         Rules and a template at the top, then problems to attempt from memory — the crux and the
@@ -28,12 +28,12 @@ export default function HomePage() {
             </h2>
             <p className="mt-1 text-sm text-fg-faint">{part.blurb}</p>
 
-            <ul className="mt-4 grid gap-3 sm:grid-cols-2">
+            <ul className="mt-4 grid gap-4 sm:grid-cols-2">
               {part.topics.map((topic) => (
                 <li key={topic.slug}>
                   <Link
                     href={`/${topic.slug}/`}
-                    className="group block h-full rounded-xl border border-border-base bg-bg-raised p-4 transition-colors hover:border-border-strong hover:bg-bg-sunken/40"
+                    className="content-dark group block h-full rounded-xl border border-border-base bg-bg p-4 transition-colors hover:border-border-strong"
                   >
                     <div className="flex items-baseline justify-between gap-3">
                       <h3 className="font-semibold tracking-tight group-hover:text-accent">

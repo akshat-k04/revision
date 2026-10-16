@@ -5,10 +5,16 @@ instantiations, then problems whose crux and code stay hidden until you ask.
 
 Next.js 16 · MDX · static export · C++.
 
-**Theme.** One fixed design, no light/dark toggle: a **light shell** (page, header, sidebar)
-wrapping a **dark reading panel**. The shell tokens live on `:root`; `.content-dark` on `<main>`
-redefines the same token names, so every component flips with it and none of them know about the
-theme. To change the panel, edit that one block in `globals.css`.
+**Theme.** One fixed design, no light/dark toggle. The page is light and every **block of
+content** is dark, with the light page showing through between them:
+
+- light — page background, headings, prose, section labels, callouts
+- dark — the sidebar, each `<Template>`, each problem card, the complexity recap
+
+The rule is *boxed content is dark, connective text is light*. It works through `.content-dark`,
+which redefines the same token names (`--bg`, `--fg`, `--border`, …) on whichever element carries
+it. Components only ever reference those tokens, so none of them know a theme exists — to make
+something a dark block, add the class. To retune the dark, edit that one block in `globals.css`.
 
 ```bash
 pnpm install

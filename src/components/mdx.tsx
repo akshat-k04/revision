@@ -97,7 +97,7 @@ export function Template({
     <details
       id={slugifyName(name)}
       open={open}
-      className="group/tpl my-2.5 scroll-mt-20 overflow-hidden rounded-lg border border-border-base bg-bg-raised"
+      className="content-dark group/tpl my-4 scroll-mt-20 overflow-hidden rounded-xl border border-border-base bg-bg"
     >
       <summary className="flex cursor-pointer list-none flex-wrap items-baseline gap-x-3 gap-y-1 px-4 py-2.5 select-none marker:content-none hover:bg-bg-sunken/50">
         <span aria-hidden className="text-accent transition-transform group-open/tpl:rotate-90">
