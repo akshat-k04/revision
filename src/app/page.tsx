@@ -9,7 +9,7 @@ export default function HomePage() {
   );
 
   return (
-    <main className="min-w-0 flex-1 rounded-xl border border-border-base bg-bg-raised px-6 py-9 sm:px-8 lg:my-6 lg:ml-8 lg:px-10">
+    <main className="min-w-0 flex-1 rounded-xl border border-border-base bg-bg-raised px-6 py-9 sm:px-8 lg:my-6 lg:ml-6 lg:px-10">
       <h1 className="text-2xl font-semibold tracking-tight">Pick a topic</h1>
       <p className="mt-2 max-w-xl text-sm text-fg-muted">
         Rules and a template at the top, then problems to attempt from memory — the crux and the

@@ -65,7 +65,9 @@ function TopicLinks({ topics, onNavigate }: { topics: NavTopic[]; onNavigate?: (
               href={href}
               onClick={onNavigate}
               className={`block rounded-md px-2 py-1.5 text-[13px] font-medium transition-colors ${
-                active ? "bg-accent-soft text-accent" : "text-fg hover:bg-bg-sunken"
+                active
+                  ? "bg-bg-raised text-accent shadow-sm"
+                  : "text-fg hover:bg-bg-raised/60"
               }`}
             >
               {topic.title}
@@ -102,7 +104,7 @@ function NavTree({ parts, onNavigate }: { parts: NavPart[]; onNavigate?: () => v
 
 export function Sidebar({ parts }: { parts: NavPart[] }) {
   return (
-    <aside className="sticky top-14 hidden h-[calc(100vh-3.5rem)] w-56 shrink-0 overflow-y-auto border-r border-border-base py-6 pr-4 lg:block">
+    <aside className="sticky top-[4.5rem] hidden h-[calc(100vh-6rem)] w-60 shrink-0 overflow-y-auto rounded-xl border border-border-base bg-bg-nav p-4 lg:my-6 lg:block">
       <NavTree parts={parts} />
     </aside>
   );
@@ -126,7 +128,7 @@ export function MobileNav({ parts }: { parts: NavPart[] }) {
       </button>
 
       {open && (
-        <div className="fixed inset-x-0 top-14 bottom-0 z-40 overflow-y-auto border-t border-border-base bg-bg px-6 py-6">
+        <div className="fixed inset-x-0 top-14 bottom-0 z-40 overflow-y-auto border-t border-border-base bg-bg-nav px-6 py-6">
           <NavTree parts={parts} onNavigate={() => setOpen(false)} />
         </div>
       )}

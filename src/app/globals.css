@@ -9,10 +9,11 @@
    redefine tokens, never introduce new ones.
    --------------------------------------------------------------- */
 :root {
-  --bg: #edeff2;          /* grey surround, so the white reading card is bounded */
+  --bg: #e1e5ec;          /* grey surround, so the white reading card is bounded */
   --bg-raised: #ffffff;   /* the reading card itself */
   --bg-sunken: #f1f3f6;   /* subtle fills: inline code, kbd, table headers */
   --code-bg: #2c3e50;     /* fenced code — dark navy slab in BOTH themes */
+  --bg-nav: #e9f1fd;      /* sidebar — very light blue, lighter than the surround */
   --fg: #15181d;
   --fg-muted: #474e5c;
   --fg-faint: #686f7e;
@@ -47,6 +48,7 @@
   --bg-raised: #1e222c;
   --bg-sunken: #0a0c11;
   --code-bg: #141a24;
+  --bg-nav: #1b212c;
   --fg: #eceef4;
   --fg-muted: #a4acbe;
   --fg-faint: #767e91;
@@ -81,6 +83,7 @@
   --color-bg-raised: var(--bg-raised);
   --color-bg-sunken: var(--bg-sunken);
   --color-code-bg: var(--code-bg);
+  --color-bg-nav: var(--bg-nav);
   --color-fg: var(--fg);
   --color-fg-muted: var(--fg-muted);
   --color-fg-faint: var(--fg-faint);
