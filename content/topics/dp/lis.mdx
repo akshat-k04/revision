@@ -1,0 +1,92 @@
+---
+title: Longest Increasing Subsequence
+order: 9
+difficulty: medium
+time: "O(n log n)"
+space: "O(n)"
+---
+
+Longest strictly increasing subsequence — in order, not necessarily contiguous.
+
+<Spec
+  input="a[0..n-1]"
+  output="length of the longest strictly increasing subsequence"
+  limits="1 ≤ n ≤ 2500 for the O(n^2) version, 10^5 for O(n log n)"
+/>
+
+<Example>
+
+```text
+a = [10, 22, 9, 33, 21, 50, 41, 60]   ->  5     10 22 33 50 60
+                                                (10 22 33 41 60 also works)
+
+a = [10, 9, 2, 5, 3, 7, 101, 18]      ->  4     2 3 7 101
+a = [7, 7, 7]                         ->  1     STRICTLY increasing, so no repeats
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// --- O(n^2): the DP-on-LIS shape ---
+// state      dp[i] = length of the LIS ENDING EXACTLY AT i
+// transition dp[i] = 1 + max(dp[j]) over j < i with a[j] < a[i]
+// answer     max(dp), NOT dp[n-1] — the best subsequence need not end at the end
+int lisQuadratic(vector<int>& a) {
+    int n = a.size();
+    if (!n) return 0;
+    vector<int> dp(n, 1);
+
+    for (int i = 1; i < n; ++i)
+        for (int j = 0; j < i; ++j)
+            if (a[j] < a[i]) dp[i] = max(dp[i], dp[j] + 1);
+
+    return *max_element(dp.begin(), dp.end());
+}
+
+// --- O(n log n): patience sorting ---
+// tails[k] = the SMALLEST possible tail of an increasing subsequence of length k+1.
+// tails is sorted, so binary search finds where each value belongs.
+// NOTE: tails is not an LIS itself, only its LENGTH is meaningful.
+int lis(vector<int>& a) {
+    vector<int> tails;
+    for (int v : a) {
+        auto it = lower_bound(tails.begin(), tails.end(), v);   // first tail >= v
+        if (it == tails.end()) tails.push_back(v);              // v extends the longest run
+        else *it = v;                                           // v gives a SMALLER tail
+    }                                                           // at that length
+    return tails.size();
+}
+
+// Non-decreasing instead of strictly increasing: upper_bound instead of lower_bound.
+int lisNonDecreasing(vector<int>& a) {
+    vector<int> tails;
+    for (int v : a) {
+        auto it = upper_bound(tails.begin(), tails.end(), v);   // first tail > v
+        if (it == tails.end()) tails.push_back(v);
+        else *it = v;
+    }
+    return tails.size();
+}
+
+// Reconstructing the actual subsequence needs the O(n^2) version's parents,
+// or storing indices alongside tails.
+vector<int> lisSequence(vector<int>& a) {
+    int n = a.size();
+    if (!n) return {};
+    vector<int> dp(n, 1), parent(n, -1);
+    int best = 0;
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < i; ++j)
+            if (a[j] < a[i] && dp[j] + 1 > dp[i]) { dp[i] = dp[j] + 1; parent[i] = j; }
+        if (dp[i] > dp[best]) best = i;
+    }
+    vector<int> out;
+    for (int i = best; i != -1; i = parent[i]) out.push_back(a[i]);
+    reverse(out.begin(), out.end());
+    return out;
+}
+```
+
+</Code>

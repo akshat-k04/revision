@@ -1,0 +1,95 @@
+---
+title: Buy and Sell Stock
+order: 14
+difficulty: medium
+time: "O(n)"
+space: "O(1)"
+---
+
+The state-machine shape. `prices[i]` is the price on day `i`. Several variants, all the same idea:
+carry one state per "what am I holding".
+
+<Spec
+  input="prices[0..n-1]"
+  output="maximum profit under the variant's rule"
+  limits="1 ≤ n ≤ 10^5"
+/>
+
+<Example>
+
+```text
+prices = [7, 1, 5, 3, 6, 4]
+
+  one transaction          ->  5     buy at 1, sell at 6
+  unlimited transactions   ->  7     (1->5) + (3->6)  =  4 + 3
+  at most two              ->  7
+  with a cooldown day      ->  5
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// --- I: at most ONE transaction ---
+// Not really DP: track the cheapest price seen, and the best sale against it.
+int maxProfitOne(vector<int>& prices) {
+    int best = 0, minPrice = INT_MAX;
+    for (int p : prices) {
+        minPrice = min(minPrice, p);
+        best = max(best, p - minPrice);
+    }
+    return best;
+}
+
+// --- II: UNLIMITED transactions ---
+// state  hold = best profit while HOLDING a share
+//        free = best profit while holding NOTHING
+int maxProfitUnlimited(vector<int>& prices) {
+    int hold = INT_MIN, free = 0;
+    for (int p : prices) {
+        int prevFree = free;
+        free = max(free, hold + p);              // sell today, or stay out
+        hold = max(hold, prevFree - p);          // buy today, or keep holding
+    }
+    return free;                                 // always end holding nothing
+}
+
+// --- III: at most TWO transactions ---
+// Four states, in the order they must happen.
+int maxProfitTwo(vector<int>& prices) {
+    int buy1 = INT_MIN, sell1 = 0, buy2 = INT_MIN, sell2 = 0;
+    for (int p : prices) {
+        buy1  = max(buy1,  -p);                  // first buy
+        sell1 = max(sell1, buy1 + p);            // first sell
+        buy2  = max(buy2,  sell1 - p);           // second buy, funded by the first sale
+        sell2 = max(sell2, buy2 + p);            // second sell
+    }
+    return sell2;
+}
+
+// --- with a COOLDOWN: cannot buy the day after selling ---
+int maxProfitCooldown(vector<int>& prices) {
+    int hold = INT_MIN, free = 0, justSold = 0;
+    for (int p : prices) {
+        int prevFree = free, prevHold = hold;
+        hold     = max(prevHold, free - p);      // free here is from TWO days ago,
+        free     = max(prevFree, justSold);      // because of the cooldown
+        justSold = prevHold + p;
+    }
+    return max(free, justSold);
+}
+
+// --- with a FEE per transaction ---
+int maxProfitFee(vector<int>& prices, int fee) {
+    int hold = INT_MIN, free = 0;
+    for (int p : prices) {
+        int prevFree = free;
+        free = max(free, hold + p - fee);        // pay the fee on sale
+        hold = max(hold, prevFree - p);
+    }
+    return free;
+}
+```
+
+</Code>

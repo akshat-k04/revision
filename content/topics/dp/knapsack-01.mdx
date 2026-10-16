@@ -1,0 +1,75 @@
+---
+title: 0/1 Knapsack
+order: 3
+difficulty: medium
+time: "O(n · W)"
+space: "O(W)"
+---
+
+`n` items, item `i` with weight `w[i]` and value `v[i]`, and a bag of capacity `W`. Take each item
+**whole or not at all**. Maximise total value.
+
+The parent of half this page: subset sum, partition and coin change are all this with the value or
+the weight specialised.
+
+<Spec
+  input="W, arrays w[0..n-1] and v[0..n-1]"
+  output="maximum total value fitting in W"
+  limits="1 ≤ n ≤ 1000 · 1 ≤ W ≤ 10^4 — O(nW) is pseudo-polynomial, so W matters"
+/>
+
+<Example>
+
+```text
+W = 7,  w = [1, 3, 4, 5],  v = [1, 4, 5, 7]
+
+->  9      items 1 and 2 (weights 3 + 4 = 7, values 4 + 5)
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// state      dp[i][j] = best value using the first i items with capacity j
+// transition dp[i][j] = max( skip it      : dp[i-1][j],
+//                            take it      : dp[i-1][j - w[i]] + v[i] )
+// base       dp[0][*] = 0
+int knapsack01(int W, vector<int>& w, vector<int>& v) {
+    vector<int> dp(W + 1, 0);
+
+    for (size_t i = 0; i < w.size(); ++i)
+        for (int j = W; j >= w[i]; --j)          // ← BACKWARDS over capacity
+            dp[j] = max(dp[j], dp[j - w[i]] + v[i]);
+
+    return dp[W];
+}
+```
+
+The descending loop is the entire difference between 0/1 and unbounded. Going backwards,
+`dp[j - w[i]]` still holds the value from the **previous** item, so each item is used at most once.
+Loop forwards and it holds the value *already updated with this item*, which lets you take it
+again — that is [unbounded knapsack](#unbounded-knapsack--rod-cutting).
+
+```cpp
+// The full table, when you need to reconstruct WHICH items were taken
+vector<int> knapsackItems(int W, vector<int>& w, vector<int>& v) {
+    int n = w.size();
+    vector<vector<int>> dp(n + 1, vector<int>(W + 1, 0));
+    for (int i = 1; i <= n; ++i)
+        for (int j = 0; j <= W; ++j) {
+            dp[i][j] = dp[i-1][j];
+            if (j >= w[i-1]) dp[i][j] = max(dp[i][j], dp[i-1][j - w[i-1]] + v[i-1]);
+        }
+
+    vector<int> taken;
+    for (int i = n, j = W; i > 0; --i)
+        if (dp[i][j] != dp[i-1][j]) {            // the value changed ⇒ item i was used
+            taken.push_back(i - 1);
+            j -= w[i-1];
+        }
+    return taken;
+}
+```
+
+</Code>

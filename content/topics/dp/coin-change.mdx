@@ -1,0 +1,81 @@
+---
+title: Coin Change
+order: 7
+difficulty: medium
+time: "O(n · amount)"
+space: "O(amount)"
+---
+
+Unlimited coins of each denomination. Two different questions, and the loop order is what
+separates them.
+
+<Spec
+  input="coins[0..n-1], amount"
+  output="fewest coins making amount (or -1), and separately the number of combinations"
+  limits="1 ≤ n ≤ 100 · 0 ≤ amount ≤ 10^4"
+/>
+
+<Example>
+
+```text
+coins = [1,2,5],  amount = 11
+   fewest coins    ->  3        5 + 5 + 1
+   combinations    ->  11       {1x11}, {1x9,2}, {1x7,2x2}, ... {5,5,1} etc.
+
+coins = [2],      amount = 3
+   fewest coins    ->  -1       impossible
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// --- FEWEST coins ---
+// state      dp[j] = fewest coins making exactly j
+// transition dp[j] = min over coins of dp[j - c] + 1
+int coinChange(vector<int>& coins, int amount) {
+    const int INF = 1e9;
+    vector<int> dp(amount + 1, INF);
+    dp[0] = 0;
+
+    for (int j = 1; j <= amount; ++j)
+        for (int c : coins)
+            if (c <= j && dp[j - c] != INF)
+                dp[j] = min(dp[j], dp[j - c] + 1);
+
+    return dp[amount] == INF ? -1 : dp[amount];
+}
+
+// --- NUMBER OF COMBINATIONS ---
+// coins OUTSIDE, amount inside: each coin is considered once, so {1,2} and
+// {2,1} are the same combination and counted once.
+int countCombinations(vector<int>& coins, int amount) {
+    vector<long long> dp(amount + 1, 0);
+    dp[0] = 1;
+
+    for (int c : coins)                          // ← coin loop OUTER
+        for (int j = c; j <= amount; ++j)
+            dp[j] += dp[j - c];
+
+    return dp[amount];
+}
+
+// --- NUMBER OF PERMUTATIONS ---
+// Swap the loops and {1,2} and {2,1} become distinct. Same table, different answer.
+int countPermutations(vector<int>& coins, int amount) {
+    vector<long long> dp(amount + 1, 0);
+    dp[0] = 1;
+
+    for (int j = 1; j <= amount; ++j)            // ← amount loop OUTER
+        for (int c : coins)
+            if (c <= j) dp[j] += dp[j - c];
+
+    return dp[amount];
+}
+```
+
+Combinations versus permutations is **only** the loop order. Getting it backwards is the classic
+wrong answer on this problem.
+
+</Code>

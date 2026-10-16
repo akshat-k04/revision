@@ -1,0 +1,46 @@
+---
+title: Dynamic Programming
+slug: dp
+part: state
+order: 2
+oneLiner: "Nine shapes. Name the state and the transition writes itself."
+---
+
+## The three questions
+
+Every DP is these three, in order. If you cannot answer the first, the other two are guesswork.
+
+1. **What is the state?** What does `dp[...]` *mean*, in a sentence. "The best answer using the
+   first `i` items with capacity `j`" — not "the answer at i, j".
+2. **What is the transition?** How does this state follow from smaller ones. Usually "take it or
+   leave it", "match or skip", or "try every split".
+3. **What is the base case?** The smallest state you can fill in without a transition.
+
+Memoise top-down when the transition is easier to see; tabulate bottom-up when you then want to
+drop a dimension and save space.
+
+## The nine shapes
+
+| Shape | State | Transition | Example |
+| --- | --- | --- | --- |
+| **1D** | `dp[i]` — best up to `i` | from `dp[i-1]`, `dp[i-2]`, … | [Fibonacci / Climbing Stairs](#fibonacci--climbing-stairs) |
+| **2D grid** | `dp[i][j]` — best to reach cell `(i,j)` | from the neighbours you may arrive from | [Minimum Path Sum](#minimum-path-sum) |
+| **3D** | `dp[i][j][k]` — one more constraint | same, with an extra axis | knapsack with weight **and** volume |
+| **Subsequence** | `dp[i][j]` — two sequences, prefix `i` and `j` | characters match or they don't | [LCS](#longest-common-subsequence) |
+| **String** | `dp[i][j]` — substring `i..j`, or two prefixes | insert / delete / replace | [Edit Distance](#edit-distance) |
+| **LIS** | `dp[i]` — best ending **at** `i` | scan all `j < i` with `a[j] < a[i]` | [LIS](#longest-increasing-subsequence) |
+| **Partition** | `dp[i][j]` — best split of `i..j` | try every cut `k` between them | [Matrix Chain](#matrix-chain-multiplication) |
+| **Stocks** | `dp[i][holding]` — state machine | buy / sell / hold | [Buy and Sell Stock](#buy-and-sell-stock) |
+| **Squares** | `dp[i][j]` — largest square **ending at** `(i,j)` | `1 + min` of three neighbours | [Maximal Square](#maximal-square) |
+
+Two of those states are worth contrasting, because mixing them up is the most common DP mistake:
+
+- **LIS** is `dp[i]` = best ending **exactly at** `i`. The answer is `max(dp)`, not `dp[n-1]`.
+- **1D** is `dp[i]` = best **up to** `i`. The answer *is* `dp[n-1]`.
+
+<Note>
+**Maximal rectangle** is not its own shape. Treat each row as the base of a histogram of
+consecutive 1s above it, and the problem becomes *largest rectangle in a histogram* — which in
+turn is *previous smaller element* on each side, solved with a monotonic stack. Three reductions,
+no DP table for the last two.
+</Note>

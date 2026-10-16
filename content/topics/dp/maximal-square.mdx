@@ -1,0 +1,68 @@
+---
+title: Maximal Square
+order: 15
+difficulty: medium
+time: "O(m · n)"
+space: "O(n)"
+---
+
+The DP-on-squares shape. In a binary matrix, find the area of the largest square containing only
+`1`s.
+
+<Spec
+  input="matrix[m][n] of '0' and '1'"
+  output="area of the largest all-ones square"
+  limits="1 ≤ m, n ≤ 300"
+/>
+
+<Example>
+
+```text
+matrix           dp (side of the largest square ENDING at each cell)
+1 0 1 0 0        1 0 1 0 0
+1 0 1 1 1   ->   1 0 1 1 1
+1 1 1 1 1        1 1 1 2 2
+1 0 0 1 0        1 0 0 1 0
+
+largest side 2  ->  area 4
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// state      dp[i][j] = SIDE of the largest all-ones square whose BOTTOM-RIGHT
+//                       corner is (i, j)
+// transition 1 + min(above, left, diagonal)
+// why min    all three must support the same side length; the smallest is the
+//            binding constraint, and any larger would leave a 0 inside
+int maximalSquare(vector<vector<char>>& matrix) {
+    int m = matrix.size(), n = matrix[0].size(), best = 0;
+    vector<int> dp(n + 1, 0);
+    int diagonal = 0;                            // dp[j-1] from the PREVIOUS row
+
+    for (int i = 0; i < m; ++i) {
+        diagonal = 0;
+        for (int j = 1; j <= n; ++j) {
+            int saved = dp[j];                   // this is the row above, before we overwrite
+            dp[j] = (matrix[i][j-1] == '1')
+                  ? 1 + min({dp[j], dp[j-1], diagonal})
+                  : 0;                           // a 0 breaks every square through it
+            diagonal = saved;
+            best = max(best, dp[j]);
+        }
+    }
+    return best * best;                          // the question asks for AREA
+}
+```
+
+<Note>
+**Maximal rectangle is not this.** `min` of three neighbours only works because every side of a
+square is equal. For rectangles, treat each row as the base of a histogram of consecutive `1`s
+above it and solve *largest rectangle in a histogram* per row — which reduces again to *previous
+smaller element* on each side, via a monotonic stack. `O(m · n)` overall, and no DP in the last
+two steps.
+</Note>
+
+</Code>

@@ -1,0 +1,73 @@
+---
+title: Fibonacci / Climbing Stairs
+order: 1
+difficulty: easy
+time: "O(n)"
+space: "O(1)"
+---
+
+The 1D template. You can climb 1 or 2 steps at a time — how many distinct ways to reach step `n`?
+
+Identical recurrence to Fibonacci: to stand on step `i` you arrived from `i-1` or `i-2`, so the
+ways add.
+
+<Spec
+  input="n"
+  output="number of distinct ways to reach step n"
+  limits="1 ≤ n ≤ 45 for int; use long long beyond that"
+/>
+
+<Example>
+
+```text
+n = 2  ->  2      (1+1, 2)
+n = 3  ->  3      (1+1+1, 1+2, 2+1)
+n = 5  ->  8
+
+dp = [1, 1, 2, 3, 5, 8]
+      ^n=0 ^n=1
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// state      dp[i] = number of ways to reach step i
+// transition dp[i] = dp[i-1] + dp[i-2]
+// base       dp[0] = dp[1] = 1
+int climbStairs(int n) {
+    if (n <= 1) return 1;
+    int prev2 = 1, prev1 = 1;              // only ever need the last TWO states,
+    for (int i = 2; i <= n; ++i) {         // so the whole array collapses to O(1)
+        int cur = prev1 + prev2;
+        prev2 = prev1;
+        prev1 = cur;
+    }
+    return prev1;
+}
+
+// The same shape with a cost attached — min cost climbing stairs
+int minCostClimbingStairs(vector<int>& cost) {
+    int prev2 = 0, prev1 = 0;
+    for (size_t i = 2; i <= cost.size(); ++i) {
+        int cur = min(prev1 + cost[i-1], prev2 + cost[i-2]);
+        prev2 = prev1;
+        prev1 = cur;
+    }
+    return prev1;
+}
+
+// House Robber — same 1D shape, but you SKIP a neighbour instead of adding it
+int rob(vector<int>& a) {
+    int prev2 = 0, prev1 = 0;
+    for (int v : a) {
+        int cur = max(prev1, prev2 + v);   // skip this house, or take it and the one before last
+        prev2 = prev1;
+        prev1 = cur;
+    }
+    return prev1;
+}
+```
+
+</Code>

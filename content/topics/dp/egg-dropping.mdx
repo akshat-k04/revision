@@ -1,0 +1,74 @@
+---
+title: Egg Dropping
+order: 13
+difficulty: hard
+time: "O(k · n) with the inverted state"
+space: "O(k)"
+---
+
+`k` identical eggs and a building of `n` floors. There is a floor `f` such that an egg breaks from
+any floor above `f` and survives at or below it. Find the **minimum number of drops** that
+guarantees determining `f` in the **worst case**.
+
+<Spec
+  input="k eggs, n floors"
+  output="worst-case minimum number of drops"
+  limits="1 ≤ k ≤ 100 · 1 ≤ n ≤ 10^4"
+/>
+
+<Example>
+
+```text
+k = 1, n = 10   ->  10    one egg: you must test floor 1, 2, 3, ... in order
+k = 2, n = 6    ->  3
+k = 2, n = 36   ->  8
+k = 3, n = 14   ->  4
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// The OBVIOUS state is O(k * n^2) and times out:
+//   dp[k][n] = 1 + min over floors f of max( dp[k-1][f-1],  egg broke
+//                                            dp[k][n-f] )   egg survived
+//
+// INVERT it instead — this is the whole trick:
+//   dp[k][d] = the MOST floors that k eggs and d drops can cover.
+// Drop one egg from some floor:
+//   it breaks   -> dp[k-1][d-1] floors below are still solvable
+//   it survives -> dp[k][d-1]   floors above are
+//   plus the floor you just tested
+int eggDrop(int k, int n) {
+    vector<int> dp(k + 1, 0);                    // dp[e] for the current drop count
+    int drops = 0;
+
+    while (dp[k] < n) {                          // until k eggs cover all n floors
+        ++drops;
+        for (int e = k; e >= 1; --e)             // BACKWARDS so dp[e-1] is still
+            dp[e] = dp[e] + dp[e-1] + 1;         // the PREVIOUS drop count
+    }
+    return drops;
+}
+
+// The direct O(k * n^2) version, for seeing the recurrence plainly
+int eggDropSlow(int k, int n) {
+    vector<vector<int>> dp(k + 1, vector<int>(n + 1, 0));
+
+    for (int j = 1; j <= n; ++j) dp[1][j] = j;   // one egg ⇒ linear scan
+    for (int i = 1; i <= k; ++i) dp[i][1] = 1;   // one floor ⇒ one drop
+
+    for (int i = 2; i <= k; ++i)
+        for (int j = 2; j <= n; ++j) {
+            dp[i][j] = INT_MAX;
+            for (int f = 1; f <= j; ++f)
+                dp[i][j] = min(dp[i][j],
+                               1 + max(dp[i-1][f-1],      // broke: below f
+                                       dp[i][j-f]));      // survived: above f
+        }
+    return dp[k][n];
+}
+```
+
+</Code>

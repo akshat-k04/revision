@@ -1,0 +1,68 @@
+---
+title: Subset Sum
+order: 5
+difficulty: medium
+time: "O(n · target)"
+space: "O(target)"
+---
+
+Is there a subset of the array that sums to exactly `target`?
+
+0/1 knapsack with the value thrown away — all that survives is *reachable or not*.
+
+<Spec
+  input="a[0..n-1] of non-negative integers, target"
+  output="true if some subset sums to target"
+  limits="1 ≤ n ≤ 200 · 1 ≤ target ≤ 10^4"
+/>
+
+<Example>
+
+```text
+a = [3, 34, 4, 12, 5, 2],  target = 9   ->  true    (4 + 5)
+a = [3, 34, 4, 12, 5, 2],  target = 30  ->  false
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// state      dp[j] = can we hit exactly j with the items seen so far
+// transition dp[j] |= dp[j - a[i]]
+// base       dp[0] = true   (the empty subset sums to 0)
+bool subsetSum(vector<int>& a, int target) {
+    vector<char> dp(target + 1, false);
+    dp[0] = true;
+
+    for (int v : a)
+        for (int j = target; j >= v; --j)        // BACKWARDS — each item once
+            if (dp[j - v]) dp[j] = true;
+
+    return dp[target];
+}
+
+// Count the subsets instead of just testing one
+int countSubsets(vector<int>& a, int target) {
+    vector<int> dp(target + 1, 0);
+    dp[0] = 1;
+    for (int v : a)
+        for (int j = target; j >= v; --j)
+            dp[j] += dp[j - v];
+    return dp[target];
+}
+```
+
+With `bitset` the whole thing collapses to one line per item, 64 capacities at a time:
+
+```cpp
+#include <bitset>
+bool subsetSumFast(vector<int>& a, int target) {
+    bitset<10001> dp;
+    dp[0] = 1;
+    for (int v : a) dp |= dp << v;               // shift left by v == add v to every
+    return dp[target];                           // reachable sum at once
+}
+```
+
+</Code>

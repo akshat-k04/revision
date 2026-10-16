@@ -1,0 +1,87 @@
+---
+title: Palindromic Subsequence and Substring
+order: 11
+difficulty: medium
+time: "O(n²)"
+space: "O(n²)"
+---
+
+Two different problems that get confused. **Subsequence** may skip characters; **substring** must
+be contiguous.
+
+<Spec
+  input="a string s"
+  output="length of the longest palindromic subsequence, and the longest palindromic substring"
+  limits="1 ≤ |s| ≤ 1000"
+/>
+
+<Example>
+
+```text
+s = "bbbab"
+   longest palindromic SUBSEQUENCE  ->  4    "bbbb"   (skips the 'a')
+   longest palindromic SUBSTRING    ->  3    "bbb"    (must be contiguous)
+
+s = "cbbd"
+   subsequence  ->  2   "bb"
+   substring    ->  2   "bb"
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// --- SUBSEQUENCE: interval DP over s[i..j] ---
+// state      dp[i][j] = longest palindromic subsequence inside s[i..j]
+// transition ends match -> 2 + dp[i+1][j-1]
+//            else       -> max(dp[i+1][j], dp[i][j-1])
+// base       dp[i][i] = 1
+int longestPalindromicSubsequence(const string& s) {
+    int n = s.size();
+    vector<vector<int>> dp(n, vector<int>(n, 0));
+
+    for (int i = n - 1; i >= 0; --i) {           // i DESCENDING, so dp[i+1][*] is ready
+        dp[i][i] = 1;
+        for (int j = i + 1; j < n; ++j)
+            dp[i][j] = (s[i] == s[j]) ? dp[i+1][j-1] + 2
+                                      : max(dp[i+1][j], dp[i][j-1]);
+    }
+    return dp[0][n-1];
+}
+
+// Shortcut: LPS(s) == LCS(s, reverse(s)). Same answer, reuses the LCS code.
+
+// --- SUBSTRING: expand around every centre, O(n^2) time and O(1) space ---
+// 2n-1 centres: n on a character (odd lengths) and n-1 between two (even).
+string longestPalindromicSubstring(const string& s) {
+    if (s.empty()) return "";
+    int start = 0, best = 1;
+
+    auto expand = [&](int l, int r) {
+        while (l >= 0 && r < (int)s.size() && s[l] == s[r]) { --l; ++r; }
+        if (r - l - 1 > best) { best = r - l - 1; start = l + 1; }
+    };
+
+    for (int i = 0; i < (int)s.size(); ++i) {
+        expand(i, i);                            // odd  centre: one character
+        expand(i, i + 1);                        // even centre: the gap after it
+    }
+    return s.substr(start, best);
+}
+
+// Count all palindromic substrings — same expansion, counting instead of measuring
+int countPalindromicSubstrings(const string& s) {
+    int n = s.size(), count = 0;
+    auto expand = [&](int l, int r) {
+        while (l >= 0 && r < n && s[l] == s[r]) { --l; ++r; ++count; }
+    };
+    for (int i = 0; i < n; ++i) { expand(i, i); expand(i, i + 1); }
+    return count;
+}
+```
+
+For the longest palindromic **substring** in `O(n)`, see
+[Manacher](/string-algorithms/#manacher).
+
+</Code>

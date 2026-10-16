@@ -1,0 +1,66 @@
+---
+title: Partition Equal Subset Sum
+order: 6
+difficulty: medium
+time: "O(n · S)"
+space: "O(S)"
+---
+
+Can the array be split into two subsets with **equal** sums?
+
+<Spec
+  input="a[0..n-1] of positive integers"
+  output="true if a split into two equal-sum halves exists"
+  limits="1 ≤ n ≤ 200 · sum ≤ 2 · 10^4"
+/>
+
+<Example>
+
+```text
+a = [1, 5, 11, 5]  ->  true     [1,5,5] and [11], both 11
+a = [1, 2, 3, 5]   ->  false    total 11 is odd, so it cannot split
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// The reduction is the whole problem: if both halves are equal, each is
+// total/2. So this is "is there a subset summing to total/2" — subset sum.
+bool canPartition(vector<int>& a) {
+    int total = 0;
+    for (int v : a) total += v;
+
+    if (total % 2) return false;                 // odd total ⇒ impossible, and this
+                                                 // also keeps total/2 exact
+    int target = total / 2;
+    vector<char> dp(target + 1, false);
+    dp[0] = true;
+
+    for (int v : a)
+        for (int j = target; j >= v; --j)
+            if (dp[j - v]) dp[j] = true;
+
+    return dp[target];
+}
+
+// Minimum difference between the two halves — same table, read differently:
+// find the reachable sum closest to total/2.
+int minSubsetDifference(vector<int>& a) {
+    int total = 0;
+    for (int v : a) total += v;
+
+    vector<char> dp(total / 2 + 1, false);
+    dp[0] = true;
+    for (int v : a)
+        for (int j = total / 2; j >= v; --j)
+            if (dp[j - v]) dp[j] = true;
+
+    for (int j = total / 2; j >= 0; --j)
+        if (dp[j]) return total - 2 * j;         // one half is j, the other total - j
+    return total;
+}
+```
+
+</Code>

@@ -1,0 +1,121 @@
+---
+title: Longest Common Subsequence
+order: 8
+difficulty: medium
+time: "O(n · m)"
+space: "O(min(n,m))"
+---
+
+Longest sequence appearing in both strings **in order but not necessarily contiguously**.
+
+<Spec
+  input="two strings a and b"
+  output="length of their longest common subsequence"
+  limits="1 ≤ |a|, |b| ≤ 1000"
+/>
+
+<Example>
+
+```text
+a = "abcde",  b = "ace"   ->  3    "ace"
+a = "abc",    b = "abc"   ->  3
+a = "abc",    b = "def"   ->  0
+
+dp table for "abcde" / "ace":
+        ""  a  c  e
+    ""   0  0  0  0
+    a    0  1  1  1
+    b    0  1  1  1
+    c    0  1  2  2
+    d    0  1  2  2
+    e    0  1  2  3
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// state      dp[i][j] = LCS of a[0..i-1] and b[0..j-1]
+// transition match    -> 1 + dp[i-1][j-1]          (consume both)
+//            no match -> max(dp[i-1][j], dp[i][j-1])  (drop one or the other)
+// base       dp[0][*] = dp[*][0] = 0
+int lcs(const string& a, const string& b) {
+    int n = a.size(), m = b.size();
+    vector<vector<int>> dp(n + 1, vector<int>(m + 1, 0));
+
+    for (int i = 1; i <= n; ++i)
+        for (int j = 1; j <= m; ++j)
+            dp[i][j] = (a[i-1] == b[j-1]) ? dp[i-1][j-1] + 1
+                                          : max(dp[i-1][j], dp[i][j-1]);
+    return dp[n][m];
+}
+
+// Reconstruct ONE LCS — walk back from (n, m) following the choices
+string lcsString(const string& a, const string& b) {
+    int n = a.size(), m = b.size();
+    vector<vector<int>> dp(n + 1, vector<int>(m + 1, 0));
+    for (int i = 1; i <= n; ++i)
+        for (int j = 1; j <= m; ++j)
+            dp[i][j] = (a[i-1] == b[j-1]) ? dp[i-1][j-1] + 1
+                                          : max(dp[i-1][j], dp[i][j-1]);
+
+    string out;
+    for (int i = n, j = m; i && j; )
+        if (a[i-1] == b[j-1]) { out += a[i-1]; --i; --j; }   // this char is in the LCS
+        else if (dp[i-1][j] >= dp[i][j-1]) --i;              // follow the bigger neighbour
+        else --j;
+
+    reverse(out.begin(), out.end());
+    return out;
+}
+
+// ALL distinct LCS strings. Same walk, but take BOTH branches on a tie,
+// and use a set because different paths can spell the same string.
+set<string> allLcs(const string& a, const string& b) {
+    int n = a.size(), m = b.size();
+    vector<vector<int>> dp(n + 1, vector<int>(m + 1, 0));
+    for (int i = 1; i <= n; ++i)
+        for (int j = 1; j <= m; ++j)
+            dp[i][j] = (a[i-1] == b[j-1]) ? dp[i-1][j-1] + 1
+                                          : max(dp[i-1][j], dp[i][j-1]);
+
+    // memoised so repeated (i, j) states are not re-expanded
+    map<pair<int,int>, set<string>> memo;
+
+    function<set<string>(int,int)> build = [&](int i, int j) -> set<string> {
+        if (i == 0 || j == 0) return {""};
+        auto key = make_pair(i, j);
+        if (memo.count(key)) return memo[key];
+
+        set<string> out;
+        if (a[i-1] == b[j-1]) {
+            for (const string& s : build(i-1, j-1)) out.insert(s + a[i-1]);
+        } else {
+            if (dp[i-1][j] >= dp[i][j-1]) for (auto& s : build(i-1, j)) out.insert(s);
+            if (dp[i][j-1] >= dp[i-1][j]) for (auto& s : build(i, j-1)) out.insert(s);
+            //  ^ >= on BOTH, so a tie explores both branches
+        }
+        return memo[key] = out;
+    };
+
+    return build(n, m);
+}
+```
+
+**Longest Common Substring** is a different recurrence — contiguous, so a mismatch resets to 0
+rather than inheriting:
+
+```cpp
+int longestCommonSubstring(const string& a, const string& b) {
+    int n = a.size(), m = b.size(), best = 0;
+    vector<vector<int>> dp(n + 1, vector<int>(m + 1, 0));
+    for (int i = 1; i <= n; ++i)
+        for (int j = 1; j <= m; ++j)
+            if (a[i-1] == b[j-1]) best = max(best, dp[i][j] = dp[i-1][j-1] + 1);
+            // no else — dp[i][j] stays 0, because the run is broken
+    return best;
+}
+```
+
+</Code>

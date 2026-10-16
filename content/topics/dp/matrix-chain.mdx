@@ -1,0 +1,86 @@
+---
+title: Matrix Chain Multiplication
+order: 12
+difficulty: hard
+time: "O(n³)"
+space: "O(n²)"
+---
+
+The partition-DP template. Given dimensions where matrix `i` is `dims[i-1] × dims[i]`, parenthesise
+the product to minimise the number of scalar multiplications. Multiplying `p×q` by `q×r` costs
+`p·q·r`.
+
+<Spec
+  input="dims[0..n], describing n matrices"
+  output="minimum scalar multiplications"
+  limits="2 ≤ dims.size() ≤ 100"
+/>
+
+<Example>
+
+```text
+dims = [10, 20, 30, 40]        A:10x20  B:20x30  C:30x40
+
+  (AB)C  =  10*20*30 + 10*30*40  =  6000 + 12000  =  18000
+  A(BC)  =  20*30*40 + 10*20*40  = 24000 +  8000  =  32000
+
+  ->  18000
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// state      dp[i][j] = cheapest way to multiply matrices i..j into one
+// transition try EVERY split k: dp[i][k] + dp[k+1][j] + cost of joining the two
+// base       dp[i][i] = 0   (a single matrix needs no multiplication)
+//
+// Fill by increasing chain LENGTH, so both halves are already computed.
+int matrixChain(vector<int>& dims) {
+    int n = dims.size() - 1;                     // number of matrices
+    if (n <= 1) return 0;
+    vector<vector<int>> dp(n + 1, vector<int>(n + 1, 0));
+
+    for (int len = 2; len <= n; ++len)           // chain length, SHORT to long
+        for (int i = 1; i + len - 1 <= n; ++i) {
+            int j = i + len - 1;
+            dp[i][j] = INT_MAX;
+
+            for (int k = i; k < j; ++k) {        // every place to put the outer bracket
+                int cost = dp[i][k] + dp[k+1][j]
+                         + dims[i-1] * dims[k] * dims[j];
+                //           ^ the two results are (dims[i-1] x dims[k]) and
+                //             (dims[k] x dims[j]), so joining them costs this
+                dp[i][j] = min(dp[i][j], cost);
+            }
+        }
+    return dp[1][n];
+}
+```
+
+**The partition-DP shape** — try every split and combine — also solves:
+
+```cpp
+// Palindrome Partitioning II: fewest cuts so every piece is a palindrome.
+// 1D here, because a cut only depends on the prefix before it.
+int minCut(const string& s) {
+    int n = s.size();
+    vector<vector<char>> pal(n, vector<char>(n, false));
+
+    for (int i = n - 1; i >= 0; --i)             // precompute every palindrome
+        for (int j = i; j < n; ++j)
+            pal[i][j] = (s[i] == s[j]) && (j - i < 2 || pal[i+1][j-1]);
+
+    vector<int> dp(n + 1, INT_MAX);
+    dp[0] = 0;                                   // empty prefix needs no cuts
+    for (int j = 1; j <= n; ++j)
+        for (int i = 0; i < j; ++i)
+            if (pal[i][j-1] && dp[i] != INT_MAX)
+                dp[j] = min(dp[j], dp[i] + 1);
+
+    return dp[n] - 1;                            // k pieces ⇒ k-1 cuts
+}
+```
+
+</Code>
