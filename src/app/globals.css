@@ -1,12 +1,10 @@
 @import "tailwindcss";
 @plugin "@tailwindcss/typography";
 
-/* Class-based dark mode, so the header toggle can override the OS setting. */
-@custom-variant dark (&:where(.dark, .dark *));
-
 /* ---------------------------------------------------------------
-   Palette. Light is the base definition; the two blocks below only
-   redefine tokens, never introduce new ones.
+   One fixed design, no light/dark toggle: a LIGHT shell (page,
+   header, sidebar) wrapping a DARK reading panel. These are the
+   shell tokens; .content-dark below overrides them inside <main>.
    --------------------------------------------------------------- */
 :root {
   --bg: #e1e5ec;          /* grey surround, so the white reading card is bounded */
@@ -43,21 +41,28 @@
   --shadow-card: 0 1px 2px rgb(16 18 29 / 0.04), 0 4px 16px rgb(16 18 29 / 0.04);
 }
 
-:root.dark {
-  --bg: #171b23;
-  --bg-raised: #1e222c;
-  --bg-sunken: #0a0c11;
-  --code-bg: #141a24;
-  --bg-nav: #1b212c;
-  --fg: #eceef4;
-  --fg-muted: #a4acbe;
-  --fg-faint: #767e91;
-  --border: #2b3140;
-  --border-strong: #3d4455;
 
-  --accent: #8b87ff;
+/* ---------------------------------------------------------------
+   Mixed theme: the shell (page, header, sidebar) stays light while
+   the reading panel is dark. Every component already paints with
+   these tokens, so redefining them on <main> flips the whole
+   subtree without touching a single component.
+   --------------------------------------------------------------- */
+.content-dark {
+  --bg: #1b222c;          /* the panel itself */
+  --bg-raised: #232d3a;   /* cards sitting on the panel */
+  --bg-sunken: #151b23;   /* subtle fills: inline code, kbd, table headers */
+  --code-bg: #10151c;     /* fenced code — darkest, reads as cut into the panel */
+
+  --fg: #e9edf4;
+  --fg-muted: #aab4c4;
+  --fg-faint: #7f8a9c;
+  --border: #2e3745;
+  --border-strong: #445062;
+
+  --accent: #8ab4f8;      /* indigo is too dark here; lift it */
   --accent-fg: #11131a;
-  --accent-soft: #1d1f3a;
+  --accent-soft: #223047;
 
   --insight: #f0b454;
   --insight-bg: #241c0e;
@@ -75,7 +80,7 @@
   --medium: #f0b454;
   --hard: #f78b82;
 
-  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 16px rgb(0 0 0 / 0.25);
+  color: var(--fg);
 }
 
 @theme inline {

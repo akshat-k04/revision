@@ -5,6 +5,11 @@ instantiations, then problems whose crux and code stay hidden until you ask.
 
 Next.js 16 · MDX · static export · C++.
 
+**Theme.** One fixed design, no light/dark toggle: a **light shell** (page, header, sidebar)
+wrapping a **dark reading panel**. The shell tokens live on `:root`; `.content-dark` on `<main>`
+redefines the same token names, so every component flips with it and none of them know about the
+theme. To change the panel, edit that one block in `globals.css`.
+
 ```bash
 pnpm install
 pnpm dev      # http://localhost:3000

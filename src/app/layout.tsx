@@ -4,7 +4,6 @@ import Link from "next/link";
 import { getTopicsByPart, getSearchIndex } from "@/lib/content";
 import { Sidebar, MobileNav } from "@/components/sidebar";
 import { CommandPalette } from "@/components/command-palette";
-import { ThemeToggle, THEME_INIT_SCRIPT } from "@/components/theme-toggle";
 import { OpenOnHash } from "@/components/open-on-hash";
 import "./globals.css";
 
@@ -34,10 +33,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   }));
 
   return (
-    <html lang="en" suppressHydrationWarning>
-      <head>
-        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
-      </head>
+    <html lang="en">
       <body className={`${inter.variable} ${jetbrains.variable} antialiased`}>
         <OpenOnHash />
         <header className="sticky top-0 z-50 border-b border-border-base bg-bg/85 backdrop-blur">
@@ -54,7 +50,6 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
 
             <div className="ml-auto flex items-center gap-2">
               <CommandPalette entries={getSearchIndex()} />
-              <ThemeToggle />
               <MobileNav parts={nav} />
             </div>
           </div>
