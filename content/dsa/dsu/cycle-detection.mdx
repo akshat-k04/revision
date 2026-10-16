@@ -9,7 +9,7 @@ space: "O(n)"
 <UseWhen>
 "Is this a tree?", "is there a redundant connection?". For **undirected** graphs only — DSU cannot
 detect directed cycles, because it has no notion of edge direction. For those use
-[DFS with a recursion stack](/graph/#cycle-directed).
+[DFS with a recursion stack](/dsa/graph/#cycle-directed).
 </UseWhen>
 
 Return whether an undirected graph contains a cycle.
@@ -23,7 +23,7 @@ Return whether an undirected graph contains a cycle.
 4. `unite` already answers this: it returns `false` exactly when the two were in the same family.
 
 So the whole algorithm is "if `unite` returns false, you found a cycle". No parent tracking, none
-of the `next != parent` care that the [DFS version](/graph/#cycle-undirected) needs — DSU never
+of the `next != parent` care that the [DFS version](/dsa/graph/#cycle-undirected) needs — DSU never
 walks back along an edge, so there is nothing to confuse.
 
 <Note>

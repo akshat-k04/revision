@@ -18,6 +18,12 @@ export interface NavPart {
   topics: NavTopic[];
 }
 
+export interface NavSubject {
+  slug: string;
+  title: string;
+  parts: NavPart[];
+}
+
 function AnchorGroup({
   label,
   items,
@@ -50,67 +56,97 @@ function AnchorGroup({
   );
 }
 
-function TopicLinks({ topics, onNavigate }: { topics: NavTopic[]; onNavigate?: () => void }) {
+function NavTree({ subjects, onNavigate }: { subjects: NavSubject[]; onNavigate?: () => void }) {
   const pathname = usePathname();
+  // /<subject>/<topic>/ — the sidebar scopes itself to whatever the URL names
+  const [, subjectSlug = "", topicSlug = ""] = pathname.split("/");
+  const current = subjects.find((s) => s.slug === subjectSlug) ?? subjects[0];
+  if (!current) return null;
 
-  return (
-    <div className="space-y-1">
-      {topics.map((topic) => {
-        const href = `/${topic.slug}/`;
-        const active = pathname === href;
-
-        return (
-          <div key={topic.slug}>
-            <Link
-              href={href}
-              onClick={onNavigate}
-              className={`block rounded-md px-2 py-1.5 text-[13px] font-medium transition-colors ${
-                active
-                  ? "bg-bg-raised text-accent shadow-sm"
-                  : "text-fg hover:bg-bg-raised/60"
-              }`}
-            >
-              {topic.title}
-            </Link>
-
-            {/* Templates and problems are both anchors on the topic page. */}
-            {active && (
-              <div className="mt-1 mb-2 ml-2 space-y-2">
-                <AnchorGroup label="Templates" items={topic.templates} onNavigate={onNavigate} />
-                <AnchorGroup label={topic.itemsLabel} items={topic.questions} onNavigate={onNavigate} />
-              </div>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function NavTree({ parts, onNavigate }: { parts: NavPart[]; onNavigate?: () => void }) {
   return (
     <nav className="space-y-6">
-      {parts.map((part) => (
-        <div key={part.id}>
+      {subjects.length > 1 && (
+        <div>
+          <p className="mb-1.5 px-2 font-mono text-[10px] font-semibold tracking-[0.1em] text-fg-faint uppercase">
+            Subject
+          </p>
+          <div className="flex flex-wrap gap-1">
+            {subjects.map((s) => (
+              <Link
+                key={s.slug}
+                href={`/${s.slug}/`}
+                onClick={onNavigate}
+                className={`rounded-md px-2 py-1 text-[13px] font-medium transition-colors ${
+                  s.slug === current.slug
+                    ? "bg-bg-raised text-accent shadow-sm"
+                    : "text-fg-muted hover:bg-bg-raised/60"
+                }`}
+              >
+                {s.title}
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {current.parts.map((part) => (
+        <div key={part.id || part.title}>
           <p className="mb-1.5 px-2 font-mono text-[10px] font-semibold tracking-[0.1em] text-fg-faint uppercase">
             {part.title}
           </p>
-          <TopicLinks topics={part.topics} onNavigate={onNavigate} />
+
+          <div className="space-y-1">
+            {part.topics.map((topic) => {
+              const href = `/${current.slug}/${topic.slug}/`;
+              const active = topic.slug === topicSlug;
+
+              return (
+                <div key={topic.slug}>
+                  <Link
+                    href={href}
+                    onClick={onNavigate}
+                    className={`block rounded-md px-2 py-1.5 text-[13px] font-medium transition-colors ${
+                      active
+                        ? "bg-bg-raised text-accent shadow-sm"
+                        : "text-fg hover:bg-bg-raised/60"
+                    }`}
+                  >
+                    {topic.title}
+                  </Link>
+
+                  {active && (
+                    <div className="mt-1 mb-2 ml-2 space-y-2">
+                      <AnchorGroup
+                        label="Templates"
+                        items={topic.templates}
+                        onNavigate={onNavigate}
+                      />
+                      <AnchorGroup
+                        label={topic.itemsLabel}
+                        items={topic.questions}
+                        onNavigate={onNavigate}
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       ))}
     </nav>
   );
 }
 
-export function Sidebar({ parts }: { parts: NavPart[] }) {
+export function Sidebar({ subjects }: { subjects: NavSubject[] }) {
   return (
     <aside className="content-dark sticky top-[4.5rem] hidden h-[calc(100vh-6rem)] w-60 shrink-0 overflow-y-auto rounded-xl border border-border-base bg-bg p-4 lg:my-6 lg:block">
-      <NavTree parts={parts} />
+      <NavTree subjects={subjects} />
     </aside>
   );
 }
 
-export function MobileNav({ parts }: { parts: NavPart[] }) {
+export function MobileNav({ subjects }: { subjects: NavSubject[] }) {
   const [open, setOpen] = useState(false);
 
   return (
@@ -129,7 +165,7 @@ export function MobileNav({ parts }: { parts: NavPart[] }) {
 
       {open && (
         <div className="content-dark fixed inset-x-0 top-14 bottom-0 z-40 overflow-y-auto border-t border-border-base bg-bg px-6 py-6">
-          <NavTree parts={parts} onNavigate={() => setOpen(false)} />
+          <NavTree subjects={subjects} onNavigate={() => setOpen(false)} />
         </div>
       )}
     </div>

@@ -14,7 +14,7 @@ oneLiner: "Four shapes. Which one depends on where the pointers start and what m
 | overwrite / remove / compact in place | [B — read and write](#pattern-b--read-and-write) | none |
 | walk **two** sequences at once | [C — two sequences](#pattern-c--two-sequences) | both sorted |
 | detect a cycle, or find a relative position | [D — fast and slow](#pattern-d--fast-and-slow) | a "next" function |
-| maintain a **contiguous window** | [sliding window](/sliding-window/) | the condition must be monotone |
+| maintain a **contiguous window** | [sliding window](/dsa/sliding-window/) | the condition must be monotone |
 
 <Note>
 **Opposite-ends almost always needs a sorted array**, and that precondition is the one usually left
@@ -377,7 +377,7 @@ int findDuplicate(vector<int>& nums) {
 
 Both move two indices forward, so the names blur. The distinction that matters:
 
-| | Two pointers | [Sliding window](/sliding-window/) |
+| | Two pointers | [Sliding window](/dsa/sliding-window/) |
 | --- | --- | --- |
 | what the pointers mean | two **positions** being compared | the two **ends of one range** |
 | what lives between them | nothing — the gap is not the answer | the answer: a contiguous subarray |

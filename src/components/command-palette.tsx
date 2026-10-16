@@ -8,7 +8,7 @@ import type { SearchEntry } from "@/lib/content";
 function score(entry: SearchEntry, query: string): number | null {
   if (!query) return 0;
   const q = query.toLowerCase();
-  const haystack = `${entry.topicTitle} ${entry.title}`.toLowerCase();
+  const haystack = `${entry.context} ${entry.title}`.toLowerCase();
 
   // Exact substring ranks above a scattered subsequence.
   const direct = haystack.indexOf(q);
@@ -143,16 +143,24 @@ export function CommandPalette({ entries }: { entries: SearchEntry[] }) {
                   >
                     <span
                       className={`font-mono text-[10px] tracking-wide uppercase ${
-                        entry.kind === "topic" ? "text-accent" : "text-fg-faint"
+                        entry.kind === "topic" || entry.kind === "subject"
+                          ? "text-accent"
+                          : "text-fg-faint"
                       }`}
                     >
-                      {entry.kind === "topic" ? "topic" : entry.kind === "template" ? "tpl" : "q"}
+                      {entry.kind === "subject"
+                        ? "subj"
+                        : entry.kind === "topic"
+                          ? "topic"
+                          : entry.kind === "template"
+                            ? "tpl"
+                            : "q"}
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-sm font-medium">{entry.title}</span>
-                      {entry.kind !== "topic" && (
+                      {entry.context && (
                         <span className="block truncate text-xs text-fg-faint">
-                          {entry.topicTitle}
+                          {entry.context}
                         </span>
                       )}
                     </span>

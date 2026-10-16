@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import Link from "next/link";
-import { getTopicsByPart, getSearchIndex } from "@/lib/content";
+import { getSubjects, getPartGroups, getSearchIndex } from "@/lib/content";
 import { Sidebar, MobileNav } from "@/components/sidebar";
 import { CommandPalette } from "@/components/command-palette";
 import { TintToggle, TINT_INIT_SCRIPT } from "@/components/tint-toggle";
@@ -16,20 +16,24 @@ const jetbrains = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: { default: "DSA Revision", template: "%s · DSA Revision" },
+  title: { default: "Revision", template: "%s · DSA Revision" },
   description: "Rules, templates and problems for revising data structures and algorithms.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
-  const nav = getTopicsByPart().map((part) => ({
-    id: part.id,
-    title: part.title,
-    topics: part.topics.map((t) => ({
-      slug: t.slug,
-      title: t.title,
-      itemsLabel: t.itemsLabel,
-      templates: t.templates.map((x) => ({ slug: x.slug, title: x.name })),
-      questions: t.questions.map((q) => ({ slug: q.slug, title: q.title })),
+  const nav = getSubjects().map((subject) => ({
+    slug: subject.slug,
+    title: subject.title,
+    parts: getPartGroups(subject).map((part) => ({
+      id: part.id,
+      title: part.title,
+      topics: part.topics.map((t) => ({
+        slug: t.slug,
+        title: t.title,
+        itemsLabel: t.itemsLabel,
+        templates: t.templates.map((x) => ({ slug: x.slug, title: x.name })),
+        questions: t.questions.map((q) => ({ slug: q.slug, title: q.title })),
+      })),
     })),
   }));
 
@@ -49,19 +53,19 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               >
                 ƒ
               </span>
-              <span className="hidden sm:inline">DSA Revision</span>
+              <span className="hidden sm:inline">Revision</span>
             </Link>
 
             <div className="ml-auto flex items-center gap-2">
               <CommandPalette entries={getSearchIndex()} />
               <TintToggle />
-              <MobileNav parts={nav} />
+              <MobileNav subjects={nav} />
             </div>
           </div>
         </header>
 
         <div className="mx-auto flex max-w-[104rem] gap-0 px-4 sm:px-6">
-          <Sidebar parts={nav} />
+          <Sidebar subjects={nav} />
           {children}
         </div>
       </body>

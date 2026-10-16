@@ -1,25 +1,35 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getTopics, getTopic, getTopicNeighbours, splitBody } from "@/lib/content";
+import { getSubjects, getTopic, getTopicNeighbours, splitBody } from "@/lib/content";
 import { Mdx } from "@/lib/mdx";
 import { QuestionCard } from "@/components/question-card";
 
 export function generateStaticParams() {
-  return getTopics().map((t) => ({ topic: t.slug }));
+  return getSubjects().flatMap((s) =>
+    s.topics.map((t) => ({ subject: s.slug, topic: t.slug })),
+  );
 }
 
-export async function generateMetadata({ params }: { params: Promise<{ topic: string }> }) {
-  const { topic: slug } = await params;
-  const topic = getTopic(slug);
+export async function generateMetadata({
+  params,
+}: {
+  params: Promise<{ subject: string; topic: string }>;
+}) {
+  const { subject, topic: slug } = await params;
+  const topic = getTopic(subject, slug);
   return { title: topic?.title ?? "Topic", description: topic?.oneLiner };
 }
 
-export default async function TopicPage({ params }: { params: Promise<{ topic: string }> }) {
-  const { topic: slug } = await params;
-  const topic = getTopic(slug);
+export default async function TopicPage({
+  params,
+}: {
+  params: Promise<{ subject: string; topic: string }>;
+}) {
+  const { subject, topic: slug } = await params;
+  const topic = getTopic(subject, slug);
   if (!topic) notFound();
 
-  const { prev, next } = getTopicNeighbours(slug);
+  const { prev, next } = getTopicNeighbours(subject, slug);
   const segments = splitBody(topic.body);
 
   return (
@@ -105,7 +115,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
       <nav className="mt-12 grid max-w-none gap-3 sm:grid-cols-2">
         {prev ? (
           <Link
-            href={`/${prev.slug}/`}
+            href={`/${subject}/${prev.slug}/`}
             className="rounded-lg border border-border-base p-3 transition-colors hover:border-border-strong"
           >
             <span className="font-mono text-[11px] text-fg-faint">← Previous topic</span>
@@ -116,7 +126,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
         )}
         {next && (
           <Link
-            href={`/${next.slug}/`}
+            href={`/${subject}/${next.slug}/`}
             className="rounded-lg border border-border-base p-3 text-right transition-colors hover:border-border-strong sm:col-start-2"
           >
             <span className="font-mono text-[11px] text-fg-faint">Next topic →</span>

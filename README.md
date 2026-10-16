@@ -31,18 +31,40 @@ pnpm build    # static site in ./out
 
 ## Content model
 
-Everything lives in `content/topics/<topic>/`. Add an `.mdx` file and it shows up in the sidebar,
-the palette, the page and the complexity recap. No code changes.
+Three levels: **subject → topic → card**.
 
-Topics are grouped into **parts** by what makes the material hard — set `part:` in the topic
-frontmatter:
+```
+content/
+  dsa/
+    _subject.mdx            # title, oneLiner, and this subject's parts
+    range-query/
+      _topic.mdx            # rules + templates
+      prefix-sum.mdx        # one card
+  kafka/
+    _subject.mdx
+    partitions/
+      _topic.mdx
+```
 
-| `part` | Means | Example topics |
-| --- | --- | --- |
-| `machinery` | You know the structure — can you write one? | Range Query, Graph, Trie, DSU |
-| `state` | You know it's DP — can you define the state? | Recursion, DP |
-| `patterns` | The structure is trivial; seeing the move is not. | Greedy, Binary Search, Sliding Window |
-| `reference` | Know-of, not know-how. | Balanced BSTs |
+Routes follow the folders: `/dsa/range-query/#prefix-sum`. Add a directory with a `_subject.mdx`
+and it appears on its own, in the sidebar's subject switcher and in ⌘K — no code changes.
+
+**Parts belong to the subject, not the app.** DSA splits by what makes the material hard; a
+database subject would split differently, or not at all. Declare them in `_subject.mdx`:
+
+```yaml
+parts:
+  - id: machinery
+    title: Machinery
+    blurb: You know which structure it is — can you write one?
+```
+
+A subject that declares none gets one unnamed group, so a flat subject needs no parts. A topic
+names its part with `part: machinery`; topics naming a part the subject does not declare land in
+an "Other" group rather than disappearing.
+
+When only one subject exists, `/` renders it directly instead of showing a chooser. It does **not**
+`redirect()` — under `output: export` that emits an error page.
 
 ```
 content/topics/greedy/

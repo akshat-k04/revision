@@ -25,7 +25,7 @@ Forget growing a tree. Sort the edges and take the cheap ones that don't hurt.
 5. Stop after `V - 1` edges. Fewer than that when the list runs out means the graph is
    disconnected.
 
-Step 2 is the whole implementation problem, and [DSU](/balanced-bst/) — union-find — answers it in
+Step 2 is the whole implementation problem, and [DSU](/dsa/balanced-bst/) — union-find — answers it in
 near-constant time. `unite(u, v)` returns false when they already share a root, which doubles as
 the cycle test. That's why Kruskal's and DSU are always taught together.
 

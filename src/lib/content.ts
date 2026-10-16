@@ -2,61 +2,68 @@ import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
 
-const CONTENT_ROOT = path.join(process.cwd(), "content", "topics");
+const CONTENT_ROOT = path.join(process.cwd(), "content");
+const SUBJECT_FILE = "_subject.mdx";
 const TOPIC_FILE = "_topic.mdx";
 
 export type Difficulty = "easy" | "medium" | "hard";
 
-export type PartId = "machinery" | "state" | "patterns" | "reference";
+/**
+ * A subject is a whole body of material — DSA, Kafka, Cassandra. Each owns its
+ * own parts, because the way DSA splits (machinery / state / patterns) means
+ * nothing to a database.
+ */
+export interface Part {
+  id: string;
+  title: string;
+  blurb: string;
+}
 
-/** The three kinds of hard, plus a know-of shelf. Order drives the sidebar. */
-export const PARTS: { id: PartId; title: string; blurb: string }[] = [
-  {
-    id: "machinery",
-    title: "Machinery",
-    blurb: "You know which structure it is — can you write one?",
-  },
-  {
-    id: "state",
-    title: "State",
-    blurb: "You know it's DP — can you define the state?",
-  },
-  {
-    id: "patterns",
-    title: "Patterns",
-    blurb: "The structure is trivial. Seeing the move is not.",
-  },
-  {
-    id: "reference",
-    title: "Reference",
-    blurb: "Know-of, not know-how. Enough to talk about it.",
-  },
-];
+export interface SubjectMeta {
+  slug: string;
+  title: string;
+  oneLiner: string;
+  /** Heading for a subject's topic list — "Topics" by default. */
+  itemsLabel: string;
+  parts: Part[];
+  order: number;
+}
+
+export interface Subject extends SubjectMeta {
+  topics: Topic[];
+}
 
 /** One problem to attempt from memory. Crux and code live in the body, hidden. */
 export interface Question {
   slug: string;
   topicSlug: string;
+  subjectSlug: string;
   title: string;
   difficulty: Difficulty;
   time: string;
   space: string;
   order: number;
-  /** Statement, <Spec>, <Example>, then the collapsed <Crux> and <Code>. */
   body: string;
 }
 
 export interface TopicMeta {
   slug: string;
+  subjectSlug: string;
   title: string;
   oneLiner: string;
-  part: PartId;
-  /** Heading for the cards section — "Problems" by default, "Algorithms" for graph. */
+  /** Which of the subject's parts this belongs to. */
+  part: string;
+  /** Heading for the cards section — "Problems" by default. */
   itemsLabel: string;
   order: number;
 }
 
-/** A named template block on a topic page, exposed so the nav can link to it. */
+export interface Topic extends TopicMeta {
+  body: string;
+  templates: TemplateRef[];
+  questions: Question[];
+}
+
 export interface TemplateRef {
   slug: string;
   name: string;
@@ -75,33 +82,24 @@ function extractTemplates(body: string): TemplateRef[] {
   const out: TemplateRef[] = [];
   const re = /<Template\s+name="([^"]+)"/g;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(body)) !== null) {
-    out.push({ name: m[1], slug: templateSlug(m[1]) });
-  }
+  while ((m = re.exec(body)) !== null) out.push({ name: m[1], slug: templateSlug(m[1]) });
   return out;
-}
-
-export interface Topic extends TopicMeta {
-  /** Rules + template. Kept short by design. */
-  body: string;
-  templates: TemplateRef[];
-  questions: Question[];
 }
 
 function read(filePath: string) {
   return matter(fs.readFileSync(filePath, "utf8"));
 }
 
-function topicDirs(): string[] {
-  if (!fs.existsSync(CONTENT_ROOT)) return [];
+function dirsIn(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
   return fs
-    .readdirSync(CONTENT_ROOT, { withFileTypes: true })
+    .readdirSync(dir, { withFileTypes: true })
     .filter((e) => e.isDirectory())
     .map((e) => e.name);
 }
 
-function loadQuestions(topicSlug: string): Question[] {
-  const dir = path.join(CONTENT_ROOT, topicSlug);
+function loadQuestions(subjectSlug: string, topicSlug: string): Question[] {
+  const dir = path.join(CONTENT_ROOT, subjectSlug, topicSlug);
   return fs
     .readdirSync(dir)
     .filter((f) => f.endsWith(".mdx") && f !== TOPIC_FILE)
@@ -110,6 +108,7 @@ function loadQuestions(topicSlug: string): Question[] {
       return {
         slug: file.replace(/\.mdx$/, ""),
         topicSlug,
+        subjectSlug,
         title: String(data.title ?? file),
         difficulty: (data.difficulty as Difficulty) ?? "medium",
         time: String(data.time ?? "—"),
@@ -121,43 +120,85 @@ function loadQuestions(topicSlug: string): Question[] {
     .sort((a, b) => a.order - b.order);
 }
 
-export function getTopics(): Topic[] {
-  return topicDirs()
+function loadTopics(subjectSlug: string): Topic[] {
+  return dirsIn(path.join(CONTENT_ROOT, subjectSlug))
     .map((slug) => {
-      const { data, content } = read(path.join(CONTENT_ROOT, slug, TOPIC_FILE));
+      const { data, content } = read(path.join(CONTENT_ROOT, subjectSlug, slug, TOPIC_FILE));
       return {
         slug,
+        subjectSlug,
         title: String(data.title ?? slug),
         oneLiner: String(data.oneLiner ?? ""),
-        part: (data.part as PartId) ?? "patterns",
+        part: String(data.part ?? ""),
         itemsLabel: String(data.itemsLabel ?? "Problems"),
         order: Number(data.order ?? 999),
         body: content,
         templates: extractTemplates(content),
-        questions: loadQuestions(slug),
+        questions: loadQuestions(subjectSlug, slug),
       };
     })
     .sort((a, b) => a.order - b.order);
 }
 
-/** Topics bucketed by part, in PARTS order, empty parts dropped. */
-export function getTopicsByPart() {
-  const topics = getTopics();
-  return PARTS.map((part) => ({
-    ...part,
-    topics: topics.filter((t) => t.part === part.id),
-  })).filter((g) => g.topics.length > 0);
+export function getSubjects(): Subject[] {
+  return dirsIn(CONTENT_ROOT)
+    .filter((slug) => fs.existsSync(path.join(CONTENT_ROOT, slug, SUBJECT_FILE)))
+    .map((slug) => {
+      const { data } = read(path.join(CONTENT_ROOT, slug, SUBJECT_FILE));
+      return {
+        slug,
+        title: String(data.title ?? slug),
+        oneLiner: String(data.oneLiner ?? ""),
+        itemsLabel: String(data.itemsLabel ?? "Topics"),
+        parts: (data.parts as Part[]) ?? [],
+        order: Number(data.order ?? 999),
+        topics: loadTopics(slug),
+      };
+    })
+    .sort((a, b) => a.order - b.order);
+}
+
+export function getSubject(slug: string): Subject | undefined {
+  return getSubjects().find((s) => s.slug === slug);
+}
+
+export function getTopic(subjectSlug: string, topicSlug: string): Topic | undefined {
+  return getSubject(subjectSlug)?.topics.find((t) => t.slug === topicSlug);
 }
 
 /**
- * A topic body mixes prose with <Template> blocks. Each wants different
- * treatment on the page — prose sections and templates are dark blocks,
- * bare section headings stay light — so split the source into pieces.
+ * A subject's topics bucketed by its own parts, in declared order. Topics with
+ * no part (or a subject that declares none) fall into one unnamed group, so a
+ * flat subject like Kafka needs no parts at all.
  */
+export function getPartGroups(subject: Subject) {
+  if (subject.parts.length === 0)
+    return [{ id: "", title: subject.itemsLabel, blurb: "", topics: subject.topics }];
+
+  const groups = subject.parts.map((part) => ({
+    ...part,
+    topics: subject.topics.filter((t) => t.part === part.id),
+  }));
+  const orphans = subject.topics.filter((t) => !subject.parts.some((p) => p.id === t.part));
+  if (orphans.length) groups.push({ id: "", title: "Other", blurb: "", topics: orphans });
+
+  return groups.filter((g) => g.topics.length > 0);
+}
+
+export function getTopicNeighbours(subjectSlug: string, topicSlug: string) {
+  const topics = getSubject(subjectSlug)?.topics ?? [];
+  const i = topics.findIndex((t) => t.slug === topicSlug);
+  return { prev: topics[i - 1], next: topics[i + 1] };
+}
+
+/* ------------------------------------------------------------------ *
+ * Body segmentation — prose sections and templates become separate blocks
+ * ------------------------------------------------------------------ */
+
 export type BodySegment =
-  | { kind: "heading"; source: string }   // a lone "## X" — render light, no block
-  | { kind: "prose"; source: string }     // a section with real content — dark block
-  | { kind: "template"; source: string }; // <Template> — brings its own dark block
+  | { kind: "heading"; source: string }
+  | { kind: "prose"; source: string }
+  | { kind: "template"; source: string };
 
 /** Split on `## ` headings, ignoring any that sit inside a fenced code block. */
 function splitSections(markdown: string): string[] {
@@ -168,7 +209,6 @@ function splitSections(markdown: string): string[] {
 
   for (const line of lines) {
     if (/^\s*```/.test(line)) inFence = !inFence;
-
     if (!inFence && /^##\s+/.test(line) && current.some((l) => l.trim())) {
       out.push(current.join("\n"));
       current = [];
@@ -186,8 +226,6 @@ export function splitBody(body: string): BodySegment[] {
     for (const section of splitSections(chunk)) {
       const trimmed = section.trim();
       if (!trimmed) continue;
-      // A section that is nothing but its heading introduces the blocks below
-      // it, so it reads better as a plain light label than as a dark slab.
       const withoutHeadings = trimmed.replace(/^#{2,6}\s+.*$/gm, "").trim();
       out.push({ kind: withoutHeadings ? "prose" : "heading", source: trimmed });
     }
@@ -206,49 +244,42 @@ export function splitBody(body: string): BodySegment[] {
   return out;
 }
 
-export function getTopic(slug: string): Topic | undefined {
-  return getTopics().find((t) => t.slug === slug);
-}
+/* ------------------------------------------------------------------ *
+ * Search index — spans every subject
+ * ------------------------------------------------------------------ */
 
-/** Flat index for the Cmd+K palette — topics and questions in one list. */
 export interface SearchEntry {
-  kind: "topic" | "template" | "question";
+  kind: "subject" | "topic" | "template" | "question";
   title: string;
-  topicTitle: string;
+  context: string;
   href: string;
 }
 
 export function getSearchIndex(): SearchEntry[] {
   const out: SearchEntry[] = [];
-  for (const topic of getTopics()) {
-    out.push({
-      kind: "topic",
-      title: topic.title,
-      topicTitle: topic.title,
-      href: `/${topic.slug}/`,
-    });
-    for (const tpl of topic.templates) {
+  const subjects = getSubjects();
+  const many = subjects.length > 1;
+
+  for (const subject of subjects) {
+    if (many)
       out.push({
-        kind: "template",
-        title: tpl.name,
-        topicTitle: topic.title,
-        href: `/${topic.slug}/#${tpl.slug}`,
+        kind: "subject",
+        title: subject.title,
+        context: "",
+        href: `/${subject.slug}/`,
       });
-    }
-    for (const q of topic.questions) {
-      out.push({
-        kind: "question",
-        title: q.title,
-        topicTitle: topic.title,
-        href: `/${topic.slug}/#${q.slug}`,
-      });
+
+    for (const topic of subject.topics) {
+      const base = `/${subject.slug}/${topic.slug}/`;
+      const context = many ? subject.title : "";
+      out.push({ kind: "topic", title: topic.title, context, href: base });
+
+      for (const tpl of topic.templates)
+        out.push({ kind: "template", title: tpl.name, context: topic.title, href: `${base}#${tpl.slug}` });
+
+      for (const q of topic.questions)
+        out.push({ kind: "question", title: q.title, context: topic.title, href: `${base}#${q.slug}` });
     }
   }
   return out;
-}
-
-export function getTopicNeighbours(slug: string) {
-  const topics = getTopics();
-  const i = topics.findIndex((t) => t.slug === slug);
-  return { prev: topics[i - 1], next: topics[i + 1] };
 }
