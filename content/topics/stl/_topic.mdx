@@ -1,0 +1,231 @@
+---
+title: STL
+slug: stl
+part: patterns
+order: 4
+oneLiner: "Custom comparators, custom hashes, and the containers' sharp edges."
+---
+
+## Templates
+
+<Template name="Custom sort" note="a free function, or a lambda" open>
+
+```cpp
+// The comparator answers ONE question: "must a come strictly before b?"
+//   return true  -> a before b
+//   return false -> leave them, or swap
+bool comparator_function(int a, int b) {
+    return a > b;                      // a before b when a is LARGER ⇒ descending
+}
+
+int main() {
+    vector<int> a = {1, 2, 3, 4, 5};   // ← the ; is easy to drop here
+    sort(a.begin(), a.end(), comparator_function);     // 5 4 3 2 1
+
+    // A lambda is the same thing without the name
+    sort(a.begin(), a.end(), [](int x, int y) { return x > y; });
+
+    // No comparator at all, for descending:
+    sort(a.rbegin(), a.rend());
+}
+```
+
+<Note>
+It must be a **strict** ordering: `cmp(a, a)` has to be `false`. Write `>` or `<`, never `>=` or
+`<=` — with `<=`, `std::sort` can run past the end of the array.
+</Note>
+
+</Template>
+
+<Template name="Custom set and map" note="a class overloading operator()">
+
+```cpp
+// sort() takes a comparator VALUE. set/map take a comparator TYPE, so you need
+// a class — the type is part of the container's type.
+class systum {
+public:
+    // MUST be const. The container stores the comparator and calls it through
+    // a const reference; without const you get
+    //   "no matching function for call to object of type 'const systum'"
+    bool operator()(int a, int b) const {
+        return a > b;                  // a before b when larger ⇒ descending set
+    }
+};
+
+int main() {
+    set<int, systum> st = {1, 5, 3};   // iterates 5 3 1
+    map<int, string, systum> mp;       // same idea for a map's keys
+
+    // Multi-key, e.g. sort pairs by second then first
+    auto bySecond = [](const pair<int,int>& x, const pair<int,int>& y) {
+        if (x.second != y.second) return x.second < y.second;
+        return x.first < y.first;
+    };
+    set<pair<int,int>, decltype(bySecond)> s2(bySecond);   // lambda ⇒ pass the OBJECT too
+}
+```
+
+A named class needs no object passed — the type alone is enough, because it is
+default-constructible. A lambda type is not, so `s2` takes the lambda in its constructor.
+
+</Template>
+
+<Template name="Custom hash for unordered_map" note="pair keys, and why xor is not enough">
+
+```cpp
+// std::hash has no specialisation for pair, so unordered_map<pair<...>,...>
+// does not compile without one. Supply it as the THIRD template argument.
+struct hash_pair {
+    template <class T1, class T2>      // templated so one class covers
+    size_t operator()(const pair<T1, T2>& p) const {   // pair<int,int>, pair<string,int>, ...
+        size_t h1 = hash<T1>{}(p.first);
+        size_t h2 = hash<T2>{}(p.second);
+
+        // h1 ^ h2 is NOT good enough — see the note below.
+        // Mix instead: the golden-ratio constant spreads the bits, and the
+        // shifts fold high bits into low ones.
+        //   h2 << 6  ==  h2 * 64      (left shift by 6 = multiply by 2^6)
+        //   h2 >> 2  ==  h2 / 4       (right shift by 2 = divide by 2^2)
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+int main() {
+    unordered_map<pair<int,int>, int, hash_pair> mp;   // ← hash_pair, NOT the
+    mp[{1, 2}] = 3;                                    //   comparator class
+
+    unordered_set<pair<string,int>, hash_pair> st;     // the template pays off here
+}
+```
+
+<Note>
+**`return h1 ^ h2` is a real bug, not a style point.** XOR is symmetric and self-cancelling, so
+`(1,2)` and `(2,1)` land in the same bucket, and **every** `(x,x)` hashes to 0 — 100 of the 10 000
+pairs in `[0,100)²` collide on bucket 0 alone. On adversarial input an `unordered_map` with that
+hash degrades to a linked list and `O(1)` becomes `O(n)`.
+
+Note also that the **equality** comparator is separate from the hash. `pair` already has
+`operator==`, so the default works; a custom struct key needs one.
+</Note>
+
+</Template>
+
+<Template name="Ordered vs unordered — and lower_bound">
+
+```cpp
+// set / map          red-black tree   ordered     O(log n)   lower_bound, ++ walks in order
+// unordered_set/map  hash table       NO order    O(1) avg   no lower_bound, ++ walks buckets
+
+// ---- the trap ----
+set<int> indx = {1, 5, 9};
+
+// 1. std::lower_bound on a set COMPILES but is O(n), not O(log n):
+//    the generic algorithm needs random-access iterators to bisect, and a
+//    set only has bidirectional ones, so it walks.
+auto slow = lower_bound(indx.begin(), indx.end(), 5);     // works, but linear
+
+// 2. Subtracting iterators does not compile at all — no random access:
+// int i = lower_bound(indx.begin(), indx.end(), 5) - indx.begin();   // ERROR
+
+// 3. Use the MEMBER function. It walks the tree, so it really is O(log n):
+auto it = indx.lower_bound(5);        // first element >= 5
+auto up = indx.upper_bound(5);        // first element >  5
+
+// 4. Need a position rather than an iterator? distance() is O(n) on a set.
+//    If you need an index, a set is the wrong container — use a sorted vector.
+int i = distance(indx.begin(), it);   // O(n). On a vector this is O(1).
+
+// ---- and on unordered containers ----
+unordered_set<int> us = {1, 5, 9};
+// lower_bound(us.begin(), us.end(), 5)   // MEANINGLESS: the range is not sorted
+// ++it                                   // walks BUCKET order, not value order
+```
+
+**Can you binary-search an `unordered_map` and then `it++`?** No, on both counts.
+`std::lower_bound` assumes a sorted range and an unordered container has no order at all — it
+would return whatever its unsorted layout happens to produce. And `++` on its iterator steps
+through buckets, which bears no relation to key order. If the problem needs "next larger key", or
+needs to erase a *range*, you need `std::set` / `std::map`.
+
+That is exactly the shape of
+[LC 3244 — Shortest Distance After Road Addition Queries II](https://leetcode.com/problems/shortest-distance-after-road-addition-queries-ii/):
+it wants to erase every key strictly inside an interval, which is `erase(it_low, it_high)` on an
+ordered set and simply not expressible on an unordered one.
+
+</Template>
+
+<Template name="How a hash map works">
+
+```text
+unordered_map keeps an array of BUCKETS. For a key k:
+
+    index = hash(k) % bucket_count
+    bucket[index] is a singly-linked list of entries whose hash landed there
+
+  find(k)   hash, go to that bucket, walk its list comparing with ==
+            O(1) when the lists are short, O(n) when everything collides
+
+  LOAD FACTOR = size / bucket_count.  When it exceeds max_load_factor
+  (1.0 by default) the table REHASHES: allocate roughly twice the buckets
+  and re-insert everything, because index depends on bucket_count.
+
+  Rehash is O(n), but it happens rarely enough that inserts are O(1) amortised.
+```
+
+```cpp
+// Two things that follow from the above:
+
+// 1. reserve() up front skips the intermediate rehashes entirely
+unordered_map<int,int> mp;
+mp.reserve(n);                       // sizes the bucket array once
+
+// 2. A rehash INVALIDATES iterators (every entry moves to a new bucket),
+//    but NOT references or pointers to the values — those nodes are
+//    separately allocated and stay put.
+auto& v = mp[42];                    // still valid after a rehash
+auto  it = mp.begin();               // NOT valid after a rehash
+
+// std::set and std::map invalidate neither: a red-black tree only relinks
+// nodes, so an iterator to an element you did not erase stays usable.
+```
+
+`set` and `map` are red-black trees — see [Balanced BSTs](/balanced-bst/) for the invariants and
+why the standard library picked red-black over AVL.
+
+</Template>
+
+<Template name="Sharp edges worth remembering">
+
+```cpp
+// map::operator[] INSERTS a default-constructed value if the key is absent.
+if (mp[k] == 0) { }                  // just created mp[k] = 0 as a side effect
+if (mp.count(k)) { }                 // read-only
+if (auto it = mp.find(k); it != mp.end()) { }   // read-only, and keeps the iterator
+
+// Erasing while iterating: erase() returns the NEXT iterator. Using ++it
+// after erase is a use-after-free.
+for (auto it = mp.begin(); it != mp.end(); )
+    if (bad(it->first)) it = mp.erase(it);
+    else                ++it;
+
+// multiset::erase(value) removes EVERY copy. For one copy, erase an iterator.
+ms.erase(ms.find(v));                // one
+ms.erase(v);                         // all of them
+
+// vector: push_back may reallocate, invalidating every iterator, pointer and
+// reference into it. reserve() first when you hold references across inserts.
+
+// priority_queue inverts the comparator: greater<> gives a MIN-heap.
+priority_queue<int, vector<int>, greater<int>> minHeap;
+
+// unordered_map is O(1) AVERAGE, O(n) worst case. Codeforces hacks exploit
+// this against the default hash; a set at O(log n) guaranteed is often safer.
+```
+
+</Template>
+
+## Prerequisites
+
+`namespace` and `template` are language features rather than containers — covered under OOP. The
+one thing to carry here: a **templated** `operator()` lets a single comparator or hash class serve
+`pair<int,int>`, `pair<string,int>` and anything else, instead of one class per key type.
