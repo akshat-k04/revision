@@ -24,6 +24,7 @@ export function SubjectBody({ subject }: { subject: Subject }) {
   const groups = getPartGroups(subject);
   const problems = subject.topics.reduce((n, t) => n + t.questions.length, 0);
   const templates = subject.topics.reduce((n, t) => n + t.templates.length, 0);
+  const empty = subject.topics.length === 0;
 
   return (
     <main className="min-w-0 flex-1 px-1 py-9 lg:ml-6">
@@ -31,22 +32,34 @@ export function SubjectBody({ subject }: { subject: Subject }) {
         <h1 className="text-2xl font-semibold tracking-tight">{subject.title}</h1>
         <p className="mt-2 max-w-xl text-sm text-fg-muted">{subject.oneLiner}</p>
 
-        <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-border-base pt-4 font-mono text-xs text-fg-faint">
-          <span>
-            <span className="text-fg">{subject.topics.length}</span> topics
-          </span>
-          <span>
-            <span className="text-fg">{templates}</span> templates
-          </span>
-          <span>
-            <span className="text-fg">{problems}</span> problems
-          </span>
-          <span className="ml-auto">
-            <kbd className="rounded border border-border-base bg-bg-sunken px-1">⌘K</kbd> to jump
-            anywhere
-          </span>
-        </div>
+        {!empty && (
+          <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-border-base pt-4 font-mono text-xs text-fg-faint">
+            <span>
+              <span className="text-fg">{subject.topics.length}</span> topics
+            </span>
+            <span>
+              <span className="text-fg">{templates}</span> templates
+            </span>
+            <span>
+              <span className="text-fg">{problems}</span> problems
+            </span>
+            <span className="ml-auto">
+              <kbd className="rounded border border-border-base bg-bg-sunken px-1">⌘K</kbd> to jump
+              anywhere
+            </span>
+          </div>
+        )}
       </header>
+
+      {empty && (
+        <div className="content-dark mt-4 rounded-xl border border-dashed border-border-strong bg-bg px-5 py-8 text-center">
+          <p className="text-sm text-fg-muted">Nothing here yet.</p>
+          <p className="mt-2 font-mono text-xs text-fg-faint">
+            Add a folder under <span className="text-fg-muted">content/{subject.slug}/</span> with
+            a <span className="text-fg-muted">_topic.mdx</span> and it appears here.
+          </p>
+        </div>
+      )}
 
       <div className="mt-8 space-y-10">
         {groups.map((group) => (

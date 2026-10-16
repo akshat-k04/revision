@@ -173,7 +173,9 @@ export function getTopic(subjectSlug: string, topicSlug: string): Topic | undefi
  */
 export function getPartGroups(subject: Subject) {
   if (subject.parts.length === 0)
-    return [{ id: "", title: subject.itemsLabel, blurb: "", topics: subject.topics }];
+    return subject.topics.length
+      ? [{ id: "", title: subject.itemsLabel, blurb: "", topics: subject.topics }]
+      : [];
 
   const groups = subject.parts.map((part) => ({
     ...part,

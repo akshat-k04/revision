@@ -47,6 +47,11 @@ export default function HomePage() {
                 <p className="mt-1.5 text-sm text-fg-muted">{subject.oneLiner}</p>
 
                 <div className="mt-4 flex flex-1 flex-wrap content-start gap-1.5">
+                  {ordered.length === 0 && (
+                    <span className="rounded border border-dashed border-border-base px-1.5 py-0.5 font-mono text-[11px] text-fg-faint">
+                      not started yet
+                    </span>
+                  )}
                   {shown.map((t) => (
                     <span
                       key={t.slug}
@@ -62,11 +67,13 @@ export default function HomePage() {
                   )}
                 </div>
 
-                <p className="mt-4 border-t border-border-base pt-3 font-mono text-[11px] text-fg-faint">
-                  {subject.topics.length} topics
-                  {templates > 0 && ` · ${templates} templates`}
-                  {problems > 0 && ` · ${problems} problems`}
-                </p>
+                {ordered.length > 0 && (
+                  <p className="mt-4 border-t border-border-base pt-3 font-mono text-[11px] text-fg-faint">
+                    {subject.topics.length} topics
+                    {templates > 0 && ` · ${templates} templates`}
+                    {problems > 0 && ` · ${problems} problems`}
+                  </p>
+                )}
               </Link>
             </li>
           );
