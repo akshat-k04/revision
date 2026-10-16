@@ -1,0 +1,166 @@
+---
+title: Bit Manipulation
+slug: bit-manipulation
+part: patterns
+order: 6
+oneLiner: "A dozen identities. Knowing them is the whole topic."
+---
+
+## The operators
+
+| | | Meaning in arithmetic |
+| --- | --- | --- |
+| `a & b` | AND | 1 where **both** are 1 |
+| `a \| b` | OR | 1 where **either** is 1 |
+| `a ^ b` | XOR | 1 where they **differ** |
+| `~a` | NOT | flip every bit; on signed ints `~a == -a - 1` |
+| `a << k` | left shift | `a × 2^k` |
+| `a >> k` | right shift | `a ÷ 2^k`, rounding toward −∞ |
+
+## Templates
+
+<Template name="Single-bit operations" note="test · set · clear · toggle" open>
+
+```cpp
+// bit positions are 0-indexed from the RIGHT:  n = 1011, bit 0 = 1, bit 2 = 0
+bool test  (int n, int i) { return (n >> i) & 1; }   // n / 2^i, then keep the last bit
+int  set   (int n, int i) { return n |  (1 << i); }  // 1 << i == 2^i
+int  clear (int n, int i) { return n & ~(1 << i); }  // ~(2^i) is all ones except bit i
+int  toggle(int n, int i) { return n ^  (1 << i); }  // XOR with 1 flips
+
+int  lowestBit (int n)    { return n & -n; }         // keeps ONLY the lowest set bit
+int  clearLowest(int n)   { return n & (n - 1); }    // removes the lowest set bit
+```
+
+Why `n & -n` works: `-n` is `~n + 1`, so every trailing zero flips to 1, the `+1` carries through
+them all, and the lowest set bit survives while everything above it is inverted.
+
+Why `n & (n - 1)` works: `n - 1` flips the lowest set bit to 0 and every zero below it to 1, so the
+AND wipes exactly that bit.
+
+</Template>
+
+<Template name="The identities" note="the ones worth memorising">
+
+```cpp
+n & (n - 1)             // clear the lowest set bit
+n & -n                  // isolate the lowest set bit
+n | (n + 1)             // set the lowest ZERO bit
+n & (n + 1)             // clear all trailing ones
+
+(n & (n - 1)) == 0      // n is a power of two  — ALSO true for n == 0, so guard it
+n > 0 && (n & (n-1))==0 // n is a power of two, correctly
+
+__builtin_popcount(n)   // number of set bits        (popcountll for long long)
+__builtin_ctz(n)        // count trailing zeros      — UNDEFINED for n == 0
+__builtin_clz(n)        // count leading zeros       — UNDEFINED for n == 0
+31 - __builtin_clz(n)   // index of the highest set bit = floor(log2 n)
+
+n << 1                  // n * 2          n >> 1   // n / 2, toward -inf
+n & 1                   // n is odd
+```
+
+```cpp
+// C++20 has portable versions in <bit>: popcount, countr_zero, countl_zero,
+// has_single_bit, bit_width. The __builtin_ ones are GCC/Clang only.
+
+// Count set bits without the intrinsic — loops once per SET bit, not per bit
+int countBits(int n) {
+    int c = 0;
+    while (n) { n &= n - 1; ++c; }
+    return c;
+}
+```
+
+</Template>
+
+<Template name="XOR" note="the three properties, and what they solve">
+
+```cpp
+x ^ x == 0          // self-cancelling      <- this is the one that does the work
+x ^ 0 == x          // identity
+a ^ b ^ a == b      // commutative and associative, so order never matters
+```
+
+```cpp
+// Every value appears twice except one. Pairs cancel; the loner survives.
+int singleNumber(vector<int>& a) {
+    int x = 0;
+    for (int v : a) x ^= v;
+    return x;
+}
+
+// One number missing from 1..n. XOR the full range against what you have.
+int missingNumber(vector<int>& a, int n) {
+    int x = 0;
+    for (int i = 1; i <= n; ++i) x ^= i;
+    for (int v : a) x ^= v;
+    return x;
+}
+
+// TWO numbers appear once, the rest twice.
+vector<int> twoSingles(vector<int>& a) {
+    int xr = 0;
+    for (int v : a) xr ^= v;         // xr == p ^ q, and p != q so xr != 0
+
+    int bit = xr & -xr;              // any bit where p and q DIFFER
+    int p = 0, q = 0;
+    for (int v : a)                  // split into two groups by that bit; each
+        (v & bit) ? p ^= v : q ^= v; // group has one loner and pairs
+    return {p, q};
+}
+```
+
+</Template>
+
+<Template name="Subsets and masks" note="iterate subsets, submasks, set bits">
+
+```cpp
+// every subset of n elements: 2^n masks
+for (int mask = 0; mask < (1 << n); ++mask) {        // 1 << n == 2^n
+    for (int i = 0; i < n; ++i)
+        if (mask >> i & 1)                           // is element i in this subset?
+            /* use a[i] */;
+}
+
+// every SUBMASK of mask, including mask itself, excluding 0
+for (int s = mask; s; s = (s - 1) & mask) { }
+// (s-1) borrows through the gaps, & mask snaps back onto mask's bits.
+// Total work over all masks is 3^n, not 4^n.
+
+// only the SET bits of mask — one iteration per set bit
+for (int m = mask; m; m &= m - 1) {
+    int i = __builtin_ctz(m);                        // index of the lowest set bit
+    /* use a[i] */;
+}
+```
+
+</Template>
+
+<Template name="Traps" note="all four are real">
+
+```cpp
+// 1. PRECEDENCE. & and | bind LOOSER than == and !=.
+if (x & 1 == 0) { }         // parses as  x & (1 == 0)  ==  x & 0  ==  0. Always false.
+if ((x & 1) == 0) { }       // what you meant
+
+// 2. 1 << 31 on a 32-bit int is UNDEFINED — it overflows the sign bit.
+long long big = 1LL << 40;  // use 1LL for anything past bit 30
+unsigned u   = 1u  << 31;   // or unsigned, where overflow is defined
+
+// 3. Shifting by >= the type's width is UNDEFINED, not zero.
+// x << 32  on a 32-bit int is UB, whatever your machine happens to print.
+
+// 4. n & -n overflows for INT_MIN, since -INT_MIN is not representable.
+// Use unsigned, or long long, when the input can be INT_MIN.
+```
+
+```cpp
+// Right shift on a NEGATIVE value is arithmetic in practice (sign-extending),
+// but only became guaranteed in C++20. For logical shifts, cast to unsigned:
+int  a = -8;
+int  arith = a >> 1;                  // -4
+int  logic = (int)((unsigned)a >> 1); // 2147483644
+```
+
+</Template>
