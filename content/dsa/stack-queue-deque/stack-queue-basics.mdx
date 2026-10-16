@@ -1,0 +1,84 @@
+---
+title: Stack and Queue from Scratch
+order: 1
+difficulty: easy
+time: "O(1) per op"
+space: "O(n)"
+---
+
+Implement both on a fixed array, with `O(1)` push/pop and enqueue/dequeue.
+
+<Example>
+
+```text
+stack  push 1,2,3  ->  pop gives 3, 2, 1      LIFO, one end
+queue  push 1,2,3  ->  pop gives 1, 2, 3      FIFO, opposite ends
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// --- STACK: one index, both operations at the same end ---
+struct Stack {
+    vector<int> a;
+    int topIdx = -1;
+
+    Stack(int capacity) : a(capacity) {}
+
+    bool push(int x) {
+        if (topIdx + 1 == (int)a.size()) return false;    // full
+        a[++topIdx] = x;
+        return true;
+    }
+    bool pop(int& out) {
+        if (topIdx < 0) return false;                     // empty
+        out = a[topIdx--];
+        return true;
+    }
+    bool empty() const { return topIdx < 0; }
+    int  top()   const { return a[topIdx]; }
+};
+
+// --- QUEUE: two indices, opposite ends ---
+// A plain front/back pair LEAKS: popping advances front and that slot is never
+// reused, so the queue "fills up" with capacity to spare. Hence a CIRCULAR
+// buffer — see the next card.
+struct Queue {
+    vector<int> a;
+    int front = 0, size = 0;
+
+    Queue(int capacity) : a(capacity) {}
+
+    bool push(int x) {
+        if (size == (int)a.size()) return false;
+        a[(front + size) % a.size()] = x;                 // wrap to reuse freed slots
+        ++size;
+        return true;
+    }
+    bool pop(int& out) {
+        if (!size) return false;
+        out = a[front];
+        front = (front + 1) % a.size();
+        --size;
+        return true;
+    }
+    bool empty() const { return size == 0; }
+};
+```
+
+The STL versions, and what they are built on:
+
+```cpp
+stack<int> st;              // adaptor over deque by default
+st.push(1); st.top(); st.pop();          // pop() returns VOID — read top() first
+
+queue<int> q;               // also a deque underneath
+q.push(1); q.front(); q.pop();
+
+deque<int> dq;              // the real container: O(1) at both ends
+dq.push_front(1); dq.push_back(2); dq.pop_front(); dq.pop_back();
+```
+
+</Code>

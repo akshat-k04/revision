@@ -1,0 +1,70 @@
+---
+title: Stock Span
+order: 6
+difficulty: medium
+time: "O(n) amortised"
+space: "O(n)"
+---
+
+For each day, how many consecutive days up to and including today had a price **less than or equal
+to** today's.
+
+That run ends at the **previous strictly greater** price — so this is previous-greater, read as a
+distance.
+
+<Spec
+  input="prices, streamed one at a time"
+  output="the span for each day"
+  limits="1 ≤ n ≤ 10^4"
+/>
+
+<Example>
+
+```text
+prices = [100, 80, 60, 70, 60, 75, 85]
+spans  = [  1,  1,  1,  2,  1,  4,  6]
+
+day 5 (75): 75, 60, 70, 60 are all <= 75, then 80 stops it  ->  4
+day 6 (85): everything back to the 100 qualifies            ->  6
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// Online — each price arrives one at a time, which rules out a backwards scan.
+class StockSpanner {
+    stack<pair<int,int>> st;                          // {price, span already absorbed}
+
+public:
+    int next(int price) {
+        int span = 1;
+        // Everything <= today is part of today's span, AND so is everything
+        // they had already absorbed. Collapsing them is what keeps it O(n)
+        // overall — each price is pushed once and popped once.
+        while (!st.empty() && st.top().first <= price) {
+            span += st.top().second;
+            st.pop();
+        }
+        st.push({price, span});
+        return span;
+    }
+};
+
+// Offline, if the whole array is available: previous strictly greater index
+vector<int> stockSpan(vector<int>& price) {
+    int n = price.size();
+    vector<int> res(n);
+    stack<int> st;                                    // indices, prices DECREASING
+
+    for (int i = 0; i < n; ++i) {
+        while (!st.empty() && price[st.top()] <= price[i]) st.pop();
+        res[i] = st.empty() ? i + 1 : i - st.top();   // distance back to the blocker
+        st.push(i);
+    }
+    return res;
+}
+```
+
+</Code>

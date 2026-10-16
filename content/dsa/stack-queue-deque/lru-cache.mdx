@@ -1,0 +1,87 @@
+---
+title: LRU Cache
+order: 12
+difficulty: medium
+time: "O(1) per op"
+space: "O(capacity)"
+---
+
+A cache of fixed capacity with `get` and `put` both in `O(1)`. When it is full, evict the **least
+recently used** entry. Both `get` and `put` count as a use.
+
+<Spec
+  input="capacity, then get(key) / put(key, value) calls"
+  output="get returns the value or -1"
+  limits="1 ≤ capacity ≤ 3000 · up to 2·10^5 calls"
+/>
+
+<Example>
+
+```text
+capacity 2
+put(1,1) put(2,2)      cache: {1,2}
+get(1)   -> 1          1 is now the most recent, so 2 is the LRU
+put(3,3)               evicts 2
+get(2)   -> -1
+put(4,4)               evicts 1
+get(1)   -> -1    get(3) -> 3    get(4) -> 4
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// Neither container alone is enough:
+//   a hash map gives O(1) lookup but no ordering
+//   a list gives O(1) reordering but O(n) lookup
+// So: a doubly linked list in RECENCY order, plus a map from key to its node.
+// The map turns the list's O(n) find into O(1), and the list's doubly linked
+// -ness is what lets a node be unlinked in O(1) once found.
+class LRUCache {
+    int capacity;
+    list<pair<int,int>> order;                        // front = most recent
+    unordered_map<int, list<pair<int,int>>::iterator> pos;
+
+public:
+    LRUCache(int capacity) : capacity(capacity) {}
+
+    int get(int key) {
+        auto it = pos.find(key);
+        if (it == pos.end()) return -1;
+
+        order.splice(order.begin(), order, it->second);
+        // ↑ splice MOVES the node to the front without reallocating, so the
+        //   stored iterator stays valid. erase + push_front would invalidate it.
+        return it->second->second;
+    }
+
+    void put(int key, int value) {
+        auto it = pos.find(key);
+        if (it != pos.end()) {                        // already present: update + promote
+            it->second->second = value;
+            order.splice(order.begin(), order, it->second);
+            return;
+        }
+
+        if ((int)order.size() == capacity) {          // evict from the BACK
+            pos.erase(order.back().first);
+            order.pop_back();
+        }
+
+        order.push_front({key, value});
+        pos[key] = order.begin();
+    }
+};
+```
+
+<Note>
+`splice` is the point. It relinks the node in place, so every iterator kept in the map stays
+valid — `erase` followed by `push_front` would create a *new* node and silently leave dangling
+iterators for every other key.
+
+**LFU** is a different problem: least *frequently* used needs a count per key plus a bucket per
+count, not a single ordered list.
+</Note>
+
+</Code>

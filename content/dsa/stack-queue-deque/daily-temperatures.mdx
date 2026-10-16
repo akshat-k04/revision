@@ -1,0 +1,50 @@
+---
+title: Daily Temperatures
+order: 5
+difficulty: medium
+time: "O(n)"
+space: "O(n)"
+---
+
+For each day, how many days until a **warmer** temperature. `0` if it never gets warmer.
+
+Next-greater again — the only change is that the answer is a **distance**, not a value, which is
+why the stack must hold indices.
+
+<Spec
+  input="temperatures[0..n-1]"
+  output="days to wait for each position, 0 if none"
+  limits="1 ≤ n ≤ 10^5"
+/>
+
+<Example>
+
+```text
+T = [73, 74, 75, 71, 69, 72, 76, 73]
+ -> [ 1,  1,  4,  2,  1,  1,  0,  0]
+
+index 2 (75) waits until index 6 (76):  6 - 2 = 4
+```
+
+</Example>
+
+<Code>
+
+```cpp
+vector<int> dailyTemperatures(vector<int>& t) {
+    int n = t.size();
+    vector<int> res(n, 0);                            // 0 = never gets warmer
+    stack<int> st;                                    // indices, temps DECREASING
+
+    for (int i = 0; i < n; ++i) {
+        while (!st.empty() && t[st.top()] < t[i]) {
+            res[st.top()] = i - st.top();             // ← the DISTANCE, hence indices
+            st.pop();
+        }
+        st.push(i);
+    }
+    return res;
+}
+```
+
+</Code>

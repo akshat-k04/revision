@@ -1,0 +1,83 @@
+---
+title: Sum of Subarray Minimums
+order: 9
+difficulty: medium
+time: "O(n)"
+space: "O(n)"
+---
+
+Sum `min(subarray)` over **every** contiguous subarray. Answer modulo `10^9 + 7`.
+
+<Spec
+  input="arr[0..n-1]"
+  output="the sum of minimums over all subarrays, mod 1e9+7"
+  limits="1 ≤ n ≤ 3 · 10^4 — n^2 subarrays, so they cannot be enumerated"
+/>
+
+<Example>
+
+```text
+arr = [3, 1, 2, 4]
+
+subarrays and their minimums:
+  [3]=3 [1]=1 [2]=2 [4]=4
+  [3,1]=1 [1,2]=1 [2,4]=2
+  [3,1,2]=1 [1,2,4]=1
+  [3,1,2,4]=1
+
+->  17
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// Flip the question. Instead of "what is the min of each subarray", ask
+// "for how many subarrays is THIS element the minimum" — then each element
+// contributes value * count.
+//
+// arr[i] is the minimum exactly on subarrays that start after the previous
+// smaller element and end before the next smaller one:
+//
+//     left  = i - prevSmaller(i)        choices of start
+//     right = nextSmaller(i) - i        choices of end
+//     count = left * right
+int sumSubarrayMins(vector<int>& arr) {
+    const long long MOD = 1000000007;
+    int n = arr.size();
+    vector<int> prevS(n), nextS(n);
+    stack<int> st;
+
+    // previous STRICTLY smaller
+    for (int i = 0; i < n; ++i) {
+        while (!st.empty() && arr[st.top()] >= arr[i]) st.pop();
+        prevS[i] = st.empty() ? -1 : st.top();
+        st.push(i);
+    }
+    while (!st.empty()) st.pop();
+
+    // next smaller OR EQUAL
+    for (int i = n - 1; i >= 0; --i) {
+        while (!st.empty() && arr[st.top()] > arr[i]) st.pop();
+        nextS[i] = st.empty() ? n : st.top();
+        st.push(i);
+    }
+
+    long long total = 0;
+    for (int i = 0; i < n; ++i) {
+        long long left  = i - prevS[i];
+        long long right = nextS[i] - i;
+        total = (total + arr[i] * left % MOD * right) % MOD;
+    }
+    return total;
+}
+```
+
+<Note>
+**The strictness must be asymmetric.** One side uses `>=` and the other `>`. With equal elements,
+making both strict counts a subarray zero times and making both non-strict counts it twice — only
+breaking the tie on exactly one side counts each subarray once.
+</Note>
+
+</Code>

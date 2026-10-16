@@ -1,0 +1,184 @@
+---
+title: Stack, Queue & Deque
+slug: stack-queue-deque
+part: patterns
+order: 7
+oneLiner: "Which end you need decides the container. Monotonic is the pattern worth recognising."
+---
+
+## How to identify
+
+| The problem | Container |
+| --- | --- |
+| matching, nesting, undo, "most recent unresolved thing" | **stack** — LIFO |
+| process in arrival order, level by level | **queue** — FIFO |
+| need to add or remove at **both** ends | **deque** |
+| nearest greater / smaller element | **monotonic stack** |
+| max or min of **every window of size k** | **monotonic deque** |
+
+The one-line test for the first three: **which end do you need?** One end for both operations is a
+stack; opposite ends is a queue; both ends is a deque.
+
+## Monotonic stack
+
+### When
+
+The giveaway is any of these phrasings, in any direction:
+
+- "**next** greater / smaller element"
+- "**previous** greater / smaller element"
+- "how far until something bigger" — Daily Temperatures, Stock Span
+- "how far does this element **extend** before something smaller stops it" — Largest Rectangle,
+  Sum of Subarray Minimums
+
+That last one is the non-obvious family. Any problem asking *for how wide a span is this element
+the minimum (or maximum)* is really asking for the **nearest smaller element on each side**, and
+those two scans are the whole solution.
+
+### Why it is O(n)
+
+The inner `while` looks like it makes this quadratic. It does not: every index is **pushed once and
+popped once**, so the total work across the whole loop is `2n` regardless of how many iterations
+any single `while` runs.
+
+### How to identify which variant
+
+Two independent choices, and they give the four cases:
+
+| Want | Stack holds | Answer is read |
+| --- | --- | --- |
+| **next** greater | decreasing | when the element is **popped** — the popper is its answer |
+| **next** smaller | increasing | when the element is **popped** |
+| **previous** greater | decreasing | from the **top after popping**, before pushing |
+| **previous** smaller | increasing | from the **top after popping**, before pushing |
+
+**Next** answers the element being popped. **Previous** answers the element being pushed. That is
+the whole difference, and mixing them up is the usual bug.
+
+<Template name="Monotonic stack" note="all four variants, same five lines" open>
+
+```cpp
+// --- NEXT greater to the right ---
+// stack holds INDICES; the values below the top are DECREASING.
+// Whoever pops you is the first thing bigger than you to the right.
+vector<int> nextGreater(vector<int>& a) {
+    int n = a.size();
+    vector<int> res(n, -1);                      // -1 = nothing bigger exists
+    stack<int> st;
+
+    for (int i = 0; i < n; ++i) {
+        while (!st.empty() && a[st.top()] < a[i]) {
+            res[st.top()] = a[i];                // ← answer for the POPPED index
+            st.pop();
+        }
+        st.push(i);
+    }
+    return res;                                  // whatever is left has no answer
+}
+
+// --- PREVIOUS smaller to the left ---
+// Same loop, but the answer is whatever survives on the stack.
+vector<int> prevSmaller(vector<int>& a) {
+    int n = a.size();
+    vector<int> res(n, -1);
+    stack<int> st;                               // values INCREASING
+
+    for (int i = 0; i < n; ++i) {
+        while (!st.empty() && a[st.top()] >= a[i]) st.pop();
+        res[i] = st.empty() ? -1 : st.top();     // ← answer for the index being PUSHED
+        st.push(i);
+    }
+    return res;
+}
+
+// To flip direction, flip the comparison:
+//   next greater   a[st.top()] <  a[i]
+//   next smaller   a[st.top()] >  a[i]
+//   prev greater   a[st.top()] <= a[i]   then read st.top()
+//   prev smaller   a[st.top()] >= a[i]   then read st.top()
+//
+// Store INDICES, not values. Half these problems want a distance, and you
+// cannot recover an index from a value.
+```
+
+<Note>
+**Strict versus non-strict matters with duplicates.** Using `<` for next-greater means equal
+elements do not pop each other, so a run of equals all point past the run. Using `<=` means they
+do. Pick deliberately: for counting spans (Sum of Subarray Minimums) you must use strict on one
+side and non-strict on the other, or equal elements get counted twice.
+</Note>
+
+</Template>
+
+## Monotonic deque
+
+### Why a deque instead of a stack
+
+A monotonic **stack** answers "nearest greater/smaller". A monotonic **deque** does that *and*
+drops elements that have fallen out of a sliding window — which a stack cannot, because the
+expired element is at the wrong end.
+
+| Requirement | Structure |
+| --- | --- |
+| next greater element | monotonic stack |
+| previous smaller element | monotonic stack |
+| maximum in each sliding window | monotonic deque |
+| minimum in each sliding window | monotonic deque |
+| efficient operations at both ends | deque |
+| shortest subarray meeting a prefix-sum condition | monotonic deque |
+
+### How to identify
+
+Two things must both be true:
+
+1. You need an **extreme** (max or min), not a sum or a count.
+2. The range is a **window that only moves forward** — so old elements expire from the front.
+
+If only (1) holds the window is static, and a [sparse table](/dsa/range-query/#sparse-table) gives
+`O(1)` queries. If the range is arbitrary rather than a moving window, you want a
+[segment tree](/dsa/range-query/#segment-tree).
+
+<Template name="Monotonic deque" note="max or min of every window">
+
+```cpp
+// Window maximum. The deque holds INDICES whose values DECREASE from front to
+// back, so the front is always the window's maximum.
+//
+// Two pops, in this order, every step:
+//   front — the index has fallen out of the window
+//   back  — the value is dominated: smaller than the newcomer AND older,
+//           so it can never be the maximum of any future window
+vector<int> maxSlidingWindow(vector<int>& a, int k) {
+    deque<int> dq;
+    vector<int> out;
+
+    for (int i = 0; i < (int)a.size(); ++i) {
+        while (!dq.empty() && dq.front() <= i - k) dq.pop_front();   // expired
+        while (!dq.empty() && a[dq.back()] <= a[i]) dq.pop_back();   // dominated
+        dq.push_back(i);
+
+        if (i >= k - 1) out.push_back(a[dq.front()]);
+    }
+    return out;
+}
+
+// Window MINIMUM: flip one comparison.
+//   a[dq.back()] >= a[i]        and the front is the minimum
+```
+
+`O(n)` for the same reason as the stack — each index enters and leaves once.
+
+</Template>
+
+## Problem to pattern
+
+| Problem | Pattern |
+| --- | --- |
+| [Next Greater Element I / II](#next-greater-element) | next greater |
+| [Daily Temperatures](#daily-temperatures) | next greater, answer is a **distance** |
+| [Stock Span](#stock-span) | previous greater |
+| [Largest Rectangle in Histogram](#largest-rectangle-in-histogram) | nearest smaller on **both** sides |
+| [Maximal Rectangle](#maximal-rectangle) | histogram per row + monotonic stack |
+| [Sum of Subarray Minimums](#sum-of-subarray-minimums) | previous / next smaller as **boundaries** |
+| [Trapping Rain Water](#trapping-rain-water) | two pointers, or monotonic stack |
+| [Sliding Window Maximum](#sliding-window-maximum) | monotonic deque |

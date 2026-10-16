@@ -1,0 +1,73 @@
+---
+title: Josephus Problem
+order: 14
+difficulty: medium
+time: "O(n) recurrence · O(n·k) queue"
+space: "O(1) · O(n)"
+---
+
+`n` people stand in a circle. Starting from the first, every `k`-th person is removed, and the
+circle closes up. Who survives?
+
+<Spec
+  input="n people, step k"
+  output="the 1-based position of the survivor"
+  limits="1 ≤ n ≤ 10^5"
+/>
+
+<Example>
+
+```text
+n = 7, k = 3     circle 1..7
+
+remove 3, 6, 2, 7, 5, 1    ->  survivor 4
+
+n = 5, k = 2     remove 2, 4, 1, 5  ->  survivor 3
+n = 1, k = any                      ->  survivor 1
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// --- QUEUE: literally simulate it ---
+// Rotate k-1 people from front to back, then drop the k-th. Clear, but O(n*k).
+int josephusQueue(int n, int k) {
+    queue<int> q;
+    for (int i = 1; i <= n; ++i) q.push(i);
+
+    while (q.size() > 1) {
+        for (int i = 0; i < k - 1; ++i) {             // survivors go to the back
+            q.push(q.front());
+            q.pop();
+        }
+        q.pop();                                      // the k-th is out
+    }
+    return q.front();
+}
+
+// --- RECURRENCE: O(n), and the one actually worth remembering ---
+// After the first removal, n-1 people remain in a circle that now STARTS at
+// position k. So the survivor of n is the survivor of n-1, shifted by k:
+//
+//     J(1) = 0
+//     J(n) = (J(n-1) + k) % n          0-indexed
+//
+// Add 1 at the end for a 1-based answer.
+int josephus(int n, int k) {
+    int result = 0;                                   // J(1) = 0
+    for (int i = 2; i <= n; ++i)
+        result = (result + k) % i;
+    return result + 1;
+}
+
+// k == 2 has a closed form: write n as 2^m + l, the survivor is 2*l + 1.
+int josephusTwo(int n) {
+    int highest = 1;
+    while (highest * 2 <= n) highest *= 2;            // largest power of two <= n
+    return 2 * (n - highest) + 1;
+}
+```
+
+</Code>

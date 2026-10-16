@@ -1,0 +1,68 @@
+---
+title: Largest Rectangle in Histogram
+order: 7
+difficulty: hard
+time: "O(n)"
+space: "O(n)"
+---
+
+Bars of width 1 and heights `h[i]`. Find the largest rectangle that fits entirely inside the
+histogram.
+
+<Spec
+  input="heights[0..n-1], non-negative"
+  output="area of the largest rectangle"
+  limits="1 ≤ n ≤ 10^5 · heights up to 10^4 — use long long for the area"
+/>
+
+<Example>
+
+```text
+h = [2, 1, 5, 6, 2, 3]
+
+         #
+       # #
+       # #     #
+   #   # #   # #
+   # # # # # # #
+   2 1 5 6 2 3
+
+->  10     bars 2 and 3 (heights 5 and 6), width 2, limited to height 5
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// For each bar, the biggest rectangle USING IT AS THE HEIGHT extends left and
+// right until a SHORTER bar stops it. So the answer is
+//     h[i] * (nextSmaller[i] - prevSmaller[i] - 1)
+// maximised over i — two monotonic-stack scans, or one as below.
+//
+// The single pass works because when bar i pops bar `top`, we learn BOTH of
+// top's boundaries at once: i is its next smaller, and whatever is beneath it
+// on the stack is its previous smaller.
+long long largestRectangleArea(vector<int> h) {
+    h.push_back(0);                                   // sentinel: forces everything to pop
+    int n = h.size();
+    stack<int> st;                                    // indices, heights INCREASING
+    long long best = 0;
+
+    for (int i = 0; i < n; ++i) {
+        while (!st.empty() && h[st.top()] >= h[i]) {
+            int height = h[st.top()]; st.pop();
+            int left = st.empty() ? -1 : st.top();    // previous smaller
+            long long width = i - left - 1;           // between the two boundaries
+            best = max(best, height * width);
+        }
+        st.push(i);
+    }
+    return best;
+}
+```
+
+The `0` sentinel is what removes the "drain the stack afterwards" block — every real bar is
+guaranteed to be popped by it.
+
+</Code>

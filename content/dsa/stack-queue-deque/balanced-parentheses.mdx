@@ -1,0 +1,71 @@
+---
+title: Balanced Parentheses
+order: 3
+difficulty: easy
+time: "O(n)"
+space: "O(n)"
+---
+
+Given a string of `()[]{}`, decide whether every bracket is closed by the right type, in the right
+order.
+
+<Spec
+  input="a string of bracket characters"
+  output="true if balanced"
+  limits="1 ≤ n ≤ 10^4"
+/>
+
+<Example>
+
+```text
+"()[]{}"    ->  true
+"([{}])"    ->  true
+"(]"        ->  false    wrong type
+"([)]"      ->  false    right types, wrong ORDER — this is why a counter fails
+"("         ->  false    never closed
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// A counter per bracket type is NOT enough: "([)]" has balanced counts and is
+// still wrong. Nesting is a LIFO property, so it needs a stack.
+bool isValid(const string& s) {
+    stack<char> st;
+
+    for (char c : s) {
+        if (c == '(' || c == '[' || c == '{') {
+            st.push(c);
+        } else {
+            if (st.empty()) return false;             // closer with nothing open
+            char open = st.top(); st.pop();
+            if ((c == ')' && open != '(') ||
+                (c == ']' && open != '[') ||
+                (c == '}' && open != '{')) return false;
+        }
+    }
+    return st.empty();                                // leftovers = never closed
+}
+
+// Longest Valid Parentheses — same stack, but hold INDICES and keep a base
+// marker so you can measure the span of each valid run.
+int longestValidParentheses(const string& s) {
+    stack<int> st;
+    st.push(-1);                                      // base: index before the first valid run
+    int best = 0;
+
+    for (int i = 0; i < (int)s.size(); ++i) {
+        if (s[i] == '(') st.push(i);
+        else {
+            st.pop();
+            if (st.empty()) st.push(i);               // unmatched ')': it is the new base
+            else best = max(best, i - st.top());
+        }
+    }
+    return best;
+}
+```
+
+</Code>

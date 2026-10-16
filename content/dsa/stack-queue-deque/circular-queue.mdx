@@ -1,0 +1,64 @@
+---
+title: Circular Queue
+order: 2
+difficulty: medium
+time: "O(1) per op"
+space: "O(k)"
+---
+
+A queue of fixed capacity `k` that reuses the slots freed by `dequeue`, so it never reports full
+while space remains.
+
+<Spec
+  input="capacity k, then enQueue / deQueue / Front / Rear / isEmpty / isFull calls"
+  output="each operation's result"
+  limits="1 ≤ k ≤ 1000"
+/>
+
+<Example>
+
+```text
+k = 3
+enQueue(1) enQueue(2) enQueue(3)   ->  full
+enQueue(4)                         ->  false
+Rear()  -> 3     deQueue() -> true     Front() -> 2
+enQueue(4) -> true   (slot 0 was freed and is reused)
+Rear()  -> 4
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// Keeping a SIZE is what makes full and empty distinguishable. With only
+// front and rear indices, front == rear means both, and you must either
+// waste a slot or keep a flag.
+class MyCircularQueue {
+    vector<int> a;
+    int front = 0, size = 0;
+
+public:
+    MyCircularQueue(int k) : a(k) {}
+
+    bool enQueue(int value) {
+        if (isFull()) return false;
+        a[(front + size) % a.size()] = value;         // the wrap IS the reuse
+        ++size;
+        return true;
+    }
+    bool deQueue() {
+        if (isEmpty()) return false;
+        front = (front + 1) % a.size();               // the old slot is now free
+        --size;
+        return true;
+    }
+
+    int  Front()  { return isEmpty() ? -1 : a[front]; }
+    int  Rear()   { return isEmpty() ? -1 : a[(front + size - 1) % a.size()]; }
+    bool isEmpty(){ return size == 0; }
+    bool isFull() { return size == (int)a.size(); }
+};
+```
+
+</Code>

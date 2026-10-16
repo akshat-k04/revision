@@ -1,0 +1,63 @@
+---
+title: Maximal Rectangle
+order: 8
+difficulty: hard
+time: "O(m · n)"
+space: "O(n)"
+---
+
+Largest rectangle of `1`s in a binary matrix.
+
+<Spec
+  input="matrix[m][n] of '0' and '1'"
+  output="area of the largest all-ones rectangle"
+  limits="1 ≤ m, n ≤ 200"
+/>
+
+<Example>
+
+```text
+1 0 1 0 0
+1 0 1 1 1
+1 1 1 1 1
+1 0 0 1 0
+
+->  6     rows 1-2, columns 2-4:  2 x 3
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// The reduction is the whole problem. Treat each row as the BASE of a
+// histogram whose bar heights are the runs of consecutive 1s above:
+//
+//   row 0:  1 0 1 0 0   ->  heights 1 0 1 0 0
+//   row 1:  1 0 1 1 1   ->  heights 2 0 2 1 1
+//   row 2:  1 1 1 1 1   ->  heights 3 1 3 2 2   <- largest rectangle here is 6
+//   row 3:  1 0 0 1 0   ->  heights 4 0 0 3 0
+//
+// Then run Largest Rectangle in Histogram on each row. A 0 resets its column
+// to 0, because the rectangle cannot cross it.
+long long maximalRectangle(vector<vector<char>>& matrix) {
+    if (matrix.empty()) return 0;
+    int n = matrix[0].size();
+    vector<int> heights(n, 0);
+    long long best = 0;
+
+    for (auto& row : matrix) {
+        for (int j = 0; j < n; ++j)
+            heights[j] = (row[j] == '1') ? heights[j] + 1 : 0;    // extend, or reset
+
+        best = max(best, largestRectangleArea(heights));
+    }
+    return best;
+}
+```
+
+Contrast with [Maximal Square](/dsa/dp/#maximal-square), which is a three-neighbour DP. That works
+only because every side of a square is equal; a rectangle has two free dimensions, so it needs this
+reduction instead.
+
+</Code>
