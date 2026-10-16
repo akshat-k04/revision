@@ -8,11 +8,13 @@ type Theme = "light" | "dark";
 export const THEME_INIT_SCRIPT = `
 (function () {
   try {
+    // Light by DEFAULT — the OS preference is deliberately ignored. Dark is
+    // opt-in via the toggle, which is what localStorage records.
     var stored = localStorage.getItem("theme");
-    var dark = stored ? stored === "dark"
-      : window.matchMedia("(prefers-color-scheme: dark)").matches;
-    document.documentElement.classList.add(dark ? "dark" : "light");
-  } catch (e) {}
+    document.documentElement.classList.add(stored === "dark" ? "dark" : "light");
+  } catch (e) {
+    document.documentElement.classList.add("light");
+  }
 })();
 `;
 

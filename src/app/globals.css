@@ -9,14 +9,14 @@
    redefine tokens, never introduce new ones.
    --------------------------------------------------------------- */
 :root {
-  --bg: #f4f6fa;
+  --bg: #fafbfc;
   --bg-raised: #ffffff;
-  --bg-sunken: #e9ecf3;
-  --fg: #16181d;
-  --fg-muted: #5b6273;
-  --fg-faint: #8b92a4;
-  --border: #e3e5ec;
-  --border-strong: #cdd1dc;
+  --bg-sunken: #f1f3f6;
+  --fg: #15181d;
+  --fg-muted: #474e5c;
+  --fg-faint: #686f7e;
+  --border: #e5e8ed;
+  --border-strong: #ccd1d9;
 
   --accent: #4f46e5;
   --accent-fg: #ffffff;
@@ -39,41 +39,6 @@
   --hard: #b42318;
 
   --shadow-card: 0 1px 2px rgb(16 18 29 / 0.04), 0 4px 16px rgb(16 18 29 / 0.04);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not(.light) {
-    --bg: #171b23;
-    --bg-raised: #1e222c;
-    --bg-sunken: #0a0c11;
-    --fg: #eceef4;
-    --fg-muted: #a4acbe;
-    --fg-faint: #767e91;
-    --border: #2b3140;
-    --border-strong: #3d4455;
-
-    --accent: #8b87ff;
-    --accent-fg: #11131a;
-    --accent-soft: #1d1f3a;
-
-    --insight: #f0b454;
-    --insight-bg: #241c0e;
-    --insight-border: #5c4520;
-
-    --pitfall: #f78b82;
-    --pitfall-bg: #26120f;
-    --pitfall-border: #5e2a24;
-
-    --proof: #5ed6a4;
-    --proof-bg: #0c1f18;
-    --proof-border: #1f5240;
-
-    --easy: #5ed6a4;
-    --medium: #f0b454;
-    --hard: #f78b82;
-
-    --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 16px rgb(0 0 0 / 0.25);
-  }
 }
 
 :root.dark {
@@ -167,13 +132,6 @@ code[data-theme] span {
   background-color: var(--shiki-dark-bg);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not(.light) code[data-theme],
-  :root:not(.light) code[data-theme] span {
-    color: var(--shiki-dark);
-    background-color: var(--shiki-dark-bg);
-  }
-}
 
 figure[data-rehype-pretty-code-figure] {
   border: 1px solid var(--border-strong);
