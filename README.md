@@ -9,6 +9,8 @@ Next.js 16 · MDX · static export · C++.
 content** is dark, with the light page showing through between them:
 
 - light — page background, headings, prose, section labels, callouts
+  (the shell tint toggles between blue and yellow via the header button; the
+  yellow is luminance-matched to the blue, so no contrast ratio changes)
 - dark — the sidebar, each `<Template>`, each problem card, the complexity recap
 
 The rule is *boxed content is dark, connective text is light*. A topic body mixes prose with

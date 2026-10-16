@@ -41,6 +41,14 @@
   --shadow-card: 0 1px 2px rgb(16 18 29 / 0.04), 0 4px 16px rgb(16 18 29 / 0.04);
 }
 
+/* Warm alternative for the shell. Matched to the blue's luminance (0.785 vs
+   0.781), so every contrast ratio measured against --bg carries over. */
+:root.tint-yellow {
+  --bg: #ece5d2;
+  --border: #e0dbcc;
+  --border-strong: #c9c3b1;
+}
+
 
 /* ---------------------------------------------------------------
    Mixed theme: the shell (page, header, sidebar) stays light while

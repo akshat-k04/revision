@@ -24,7 +24,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
 
   return (
     <main className="min-w-0 flex-1 px-1 py-9 lg:ml-6">
-      <header className="content-dark max-w-3xl rounded-xl border border-border-base bg-bg px-5 py-4">
+      <header className="content-dark max-w-none rounded-xl border border-border-base bg-bg px-5 py-4">
         <h1 className="text-2xl font-semibold tracking-tight">{topic.title}</h1>
         <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>
       </header>
@@ -32,7 +32,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
       {/* Prose sections and templates each get their own dark block; the
           headings that introduce them stay light. */}
       {segments.length > 0 && (
-        <div className="mt-8 max-w-3xl">
+        <div className="mt-8 max-w-none">
           {segments.map((seg, i) => {
             if (seg.kind === "template")
               return <Mdx key={i} source={seg.source} />;
@@ -57,7 +57,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
       )}
 
       {topic.questions.length > 0 && (
-        <section className="mt-12 max-w-3xl">
+        <section className="mt-12 max-w-none">
           <h2 className="mb-1 text-lg font-semibold tracking-tight">{topic.itemsLabel}</h2>
           <p className="mb-5 text-sm text-fg-muted">
             Work out the approach before opening anything.
@@ -73,7 +73,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
 
       {/* Complexity recap — the one place it's fine to see them all at once. */}
       {topic.questions.length > 0 && (
-        <section className="mt-12 max-w-3xl">
+        <section className="mt-12 max-w-none">
           <h2 className="mb-4 text-lg font-semibold tracking-tight">Complexity recap</h2>
           <div className="content-dark overflow-x-auto rounded-xl border border-border-base bg-bg">
             <table className="w-full text-sm">
@@ -102,7 +102,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
         </section>
       )}
 
-      <nav className="mt-12 grid max-w-3xl gap-3 sm:grid-cols-2">
+      <nav className="mt-12 grid max-w-none gap-3 sm:grid-cols-2">
         {prev ? (
           <Link
             href={`/${prev.slug}/`}

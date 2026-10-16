@@ -4,6 +4,7 @@ import Link from "next/link";
 import { getTopicsByPart, getSearchIndex } from "@/lib/content";
 import { Sidebar, MobileNav } from "@/components/sidebar";
 import { CommandPalette } from "@/components/command-palette";
+import { TintToggle, TINT_INIT_SCRIPT } from "@/components/tint-toggle";
 import { OpenOnHash } from "@/components/open-on-hash";
 import "./globals.css";
 
@@ -33,11 +34,14 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   }));
 
   return (
-    <html lang="en">
+    <html lang="en" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: TINT_INIT_SCRIPT }} />
+      </head>
       <body className={`${inter.variable} ${jetbrains.variable} antialiased`}>
         <OpenOnHash />
         <header className="sticky top-0 z-50 border-b border-border-base bg-bg/85 backdrop-blur">
-          <div className="mx-auto flex h-14 max-w-[80rem] items-center gap-3 px-6">
+          <div className="mx-auto flex h-14 max-w-[104rem] items-center gap-3 px-6">
             <Link href="/" className="flex items-center gap-2.5 font-semibold tracking-tight">
               <span
                 aria-hidden
@@ -50,12 +54,13 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
 
             <div className="ml-auto flex items-center gap-2">
               <CommandPalette entries={getSearchIndex()} />
+              <TintToggle />
               <MobileNav parts={nav} />
             </div>
           </div>
         </header>
 
-        <div className="mx-auto flex max-w-[80rem] px-6">
+        <div className="mx-auto flex max-w-[104rem] gap-0 px-4 sm:px-6">
           <Sidebar parts={nav} />
           {children}
         </div>
