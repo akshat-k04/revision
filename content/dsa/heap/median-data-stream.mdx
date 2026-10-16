@@ -1,0 +1,72 @@
+---
+title: Median from a Data Stream
+order: 3
+difficulty: hard
+time: "O(log n) add · O(1) find"
+space: "O(n)"
+---
+
+Numbers arrive one at a time. After each, report the median of everything seen so far.
+
+<Spec
+  input="a stream of addNum(x) and findMedian() calls"
+  output="the running median; the mean of the middle two when the count is even"
+  limits="up to 5·10^4 calls"
+/>
+
+<Example>
+
+```text
+addNum(1)                 ->  [1]
+addNum(2)                 ->  [1,2]
+findMedian()  -> 1.5
+addNum(3)                 ->  [1,2,3]
+findMedian()  -> 2.0
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// Keeping the stream sorted costs O(n) per insert. But the median only ever
+// needs the MIDDLE, so split the data in half and keep each half's facing
+// edge on top:
+//
+//     low  = MAX-heap of the smaller half   -> its top is the largest small value
+//     high = MIN-heap of the larger half    -> its top is the smallest large value
+//
+//     ... 1 2 3 | 4 5 6 ...
+//             ^   ^
+//          low.top  high.top        the median is right between them
+class MedianFinder {
+    priority_queue<int> low;                                   // max-heap
+    priority_queue<int, vector<int>, greater<int>> high;        // min-heap
+
+public:
+    void addNum(int num) {
+        low.push(num);                 // 1. always into low…
+        high.push(low.top());          // 2. …then move its largest across, so every
+        low.pop();                     //    element of low is <= every element of high
+
+        if (high.size() > low.size()) { // 3. rebalance: low may be equal or one larger
+            low.push(high.top());
+            high.pop();
+        }
+    }
+
+    double findMedian() {
+        if (low.size() > high.size()) return low.top();                 // odd count
+        return (low.top() + high.top()) / 2.0;                          // even count
+    }
+};
+```
+
+Steps 1 and 2 together are what keep the two halves *correctly* split — pushing straight into
+whichever heap is smaller would balance the sizes while putting values on the wrong side.
+
+Both heaps hold a **half**, not a window, so nothing expires by position. That is the distinction
+from a [monotonic deque](/dsa/stack-queue-deque/#monotonic-deque): here elements leave only when
+moved across, never because they aged out.
+
+</Code>

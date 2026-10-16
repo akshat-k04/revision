@@ -1,0 +1,207 @@
+---
+title: Heap
+slug: heap
+part: patterns
+order: 8
+oneLiner: "The best element of a changing set, in O(log n). Nothing else is ordered."
+---
+
+## What a priority queue is
+
+A **priority queue** is the interface: push anything, and `top()` always hands back the
+highest-priority element. A **heap** is the usual implementation of it. The two words get used
+interchangeably, and in C++ `std::priority_queue` is a heap.
+
+The thing to be clear about: **a heap is not sorted.** It only guarantees that every parent beats
+its children, which makes the root the overall best and says nothing about the rest. Iterating the
+underlying array gives you no useful order.
+
+```text
+a max-heap over [1,3,5,9]        the array behind it
+        9                        [9, 5, 3, 1]
+      /   \                       0  1  2  3
+     5     3                      children of i are 2i+1 and 2i+2
+    /                             parent of i is (i-1)/2
+   1
+```
+
+That index arithmetic is why a heap needs no pointers — the tree is implied by the positions.
+
+| Operation | Cost | Why |
+| --- | --- | --- |
+| `top` | `O(1)` | it is just index 0 |
+| `push` | `O(log n)` | sift the new leaf up its root path |
+| `pop` | `O(log n)` | move the last leaf to the root, sift it down |
+| build from `n` items | `O(n)` | not `O(n log n)` — see the template |
+| find anything else | `O(n)` | there is no order to search |
+
+## When to use a heap
+
+The signal is: **you repeatedly need the best element of a set that keeps changing.**
+
+- "the **k** largest / smallest / closest / most frequent"
+- "merge `k` sorted sequences"
+- scheduling — always take the earliest deadline, cheapest job, nearest event next
+- a **running** median or running extreme over a stream
+- the frontier in [Dijkstra](/dsa/graph/#dijkstra) and [Prim](/dsa/graph/#mst-prims)
+
+The test that separates it from sorting: **do you need the whole order, or only the extreme?**
+Sorting gives you everything once, in `O(n log n)`, and is useless if items keep arriving. A heap
+gives you only the extreme, but keeps giving it as the set changes.
+
+For **top k** specifically, the heap is the smaller one: keep a **min**-heap of size `k` for the
+`k` largest. The root is then the weakest of your current winners, so anything smaller is
+discarded in `O(1)`. That is `O(n log k)`, not `O(n log n)`.
+
+## Heap, or stack / queue / deque?
+
+| What decides which element comes out | Structure |
+| --- | --- |
+| most recently added — nesting, undo | [stack](/dsa/stack-queue-deque/) |
+| earliest added — arrival order, BFS | [queue](/dsa/stack-queue-deque/) |
+| an **extreme of a sliding window** | [monotonic deque](/dsa/stack-queue-deque/#monotonic-deque) |
+| the **nearest** greater or smaller neighbour | [monotonic stack](/dsa/stack-queue-deque/#monotonic-stack) |
+| an **extreme of an arbitrary changing set** | **heap** |
+| nothing changes, and you want the whole order | just sort |
+
+The line between the last two containers is the one worth holding on to:
+
+- A **deque** handles a *window*. Elements leave because their **position** expired, which is why
+  the front can be dropped cheaply.
+- A **heap** handles a *set*. Elements leave only when you **pop** them. There is no notion of
+  position, so a heap cannot drop an expired element cheaply — the usual workaround is to leave
+  stale entries in and skip them when they surface.
+
+## Templates
+
+<Template name="priority_queue syntax" note="the comparator, and which way round it goes" open>
+
+```cpp
+// priority_queue<datatype, container_to_store_in, comparator_class>
+
+// --- the built-ins cover almost everything ---
+priority_queue<int> maxHeap;                                  // default: less<int>
+priority_queue<int, vector<int>, greater<int>> minHeap;
+```
+
+<Note>
+**The naming is inverted, and it trips everyone.** `less<int>` is the default and gives a
+**max**-heap; `greater<int>` gives a **min**-heap. The comparator answers "does `a` come *lower* in
+the heap than `b`", so the element that loses every comparison ends up on top.
+
+Verified rather than asserted:
+
+```text
+less<int>    pops: 9 5 3 1     top is the LARGEST   (max-heap)
+greater<int> pops: 1 3 5 9     top is the SMALLEST  (min-heap)
+```
+
+Most notes write this the other way round — "greater makes it decreasing" — which is backwards.
+</Note>
+
+```cpp
+// --- a custom comparator, when the built-ins do not fit ---
+class systum {
+public:
+    // const is not strictly required by priority_queue (unlike set, where it
+    // is), but write it anyway — it costs nothing and keeps the habit.
+    bool operator()(int a, int b) const {
+        return a < b;                      // same as less<int> ⇒ max-heap
+    }
+};
+priority_queue<int, vector<int>, systum> pq;
+
+// --- the shapes you actually need ---
+
+// by the second field of a pair, smallest first
+auto bySecond = [](const pair<int,int>& x, const pair<int,int>& y) {
+    return x.second > y.second;            // > ⇒ MIN-heap on .second
+};
+priority_queue<pair<int,int>, vector<pair<int,int>>, decltype(bySecond)> pq2(bySecond);
+
+// pairs with no comparator at all: they compare lexicographically, so this is
+// a max-heap on .first, ties broken by .second
+priority_queue<pair<int,int>> pq3;
+```
+
+</Template>
+
+<Template name="Heap from scratch" note="sift up, sift down, and the O(n) build">
+
+```cpp
+// A max-heap. For a MIN-heap, flip both comparisons and rename —
+// the structure is identical, which is why only one is worth memorising.
+class PQ {
+    vector<int> heap;
+
+    // The element at `index` may be too small. Swap it down past the larger
+    // of its children until both children lose.
+    void heapifyDown(int index) {
+        int n = heap.size();
+        while (true) {
+            int left = index * 2 + 1, right = index * 2 + 2, largest = index;
+
+            if (left  < n && heap[left]  > heap[largest]) largest = left;
+            if (right < n && heap[right] > heap[largest]) largest = right;
+            if (largest == index) return;                 // both children lose: done
+
+            swap(heap[largest], heap[index]);
+            index = largest;
+        }
+    }
+
+    // The element at `index` may be too large. Swap it up past its parent.
+    void heapifyUp(int index) {
+        while (index > 0) {                               // ← the guard. Without it this
+            int parent = (index - 1) / 2;                 //   relies on C++ truncating
+            if (heap[parent] >= heap[index]) return;      //   -1/2 to 0, which is correct
+            swap(heap[parent], heap[index]);              //   but only by accident
+            index = parent;
+        }
+    }
+
+public:
+    PQ() = default;
+
+    // O(n), NOT O(n log n). Start at the last parent and sift down. Most nodes
+    // are near the bottom and barely move: n/2 nodes sift 0 levels, n/4 sift 1,
+    // n/8 sift 2 — and that sum converges to 2n.
+    PQ(vector<int> values) : heap(move(values)) {
+        for (int i = (int)heap.size() / 2 - 1; i >= 0; --i)
+            heapifyDown(i);
+    }
+
+    void insert(int x) {
+        heap.push_back(x);                                // append as a leaf…
+        heapifyUp(heap.size() - 1);                       // …then float it up
+    }
+
+    int get_max() const {
+        return heap.at(0);                                // .at() throws on empty;
+    }                                                     // heap[0] would be UB
+
+    int extract_max() {
+        if (heap.empty()) throw out_of_range("empty heap");
+
+        int num = heap[0];
+        heap[0] = heap.back();                            // last leaf to the root…
+        heap.pop_back();
+        if (!heap.empty()) heapifyDown(0);                // …then sink it
+        return num;
+    }
+
+    int  size()  const { return heap.size(); }
+    bool empty() const { return heap.empty(); }
+};
+```
+
+```cpp
+// The STL gives you the same thing on a plain vector, in place:
+vector<int> v{3, 1, 9, 5};
+make_heap(v.begin(), v.end());                 // O(n)
+push_heap(v.begin(), v.end());                 // after push_back
+pop_heap(v.begin(), v.end()); v.pop_back();    // moves the max to the END first
+sort_heap(v.begin(), v.end());                 // heapsort: O(n log n), in place
+```
+
+</Template>

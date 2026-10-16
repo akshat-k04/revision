@@ -1,0 +1,79 @@
+---
+title: Kth Largest / Smallest
+order: 1
+difficulty: medium
+time: "O(n log k)"
+space: "O(k)"
+---
+
+The `k`-th largest element in an unsorted array — by **value**, so duplicates count. `k`-th
+smallest is the same problem with the comparison flipped.
+
+<Spec
+  input="nums[0..n-1], k"
+  output="the k-th largest value"
+  limits="1 ≤ k ≤ n ≤ 10^5"
+/>
+
+<Example>
+
+```text
+nums = [3,2,1,5,6,4],      k = 2  ->  5
+nums = [3,2,3,1,2,4,5,5,6],k = 4  ->  4      sorted: 1 2 2 3 3 4 5 5 6
+                                             4th largest is 4
+```
+
+</Example>
+
+<Code>
+
+```cpp
+// --- MIN-heap of size k. The counter-intuitive one, and the right one. ---
+// Hold the k largest seen so far. The root is the WEAKEST of them, so anything
+// smaller is rejected in O(1) and anything larger evicts it.
+// O(n log k) — better than sorting whenever k is small.
+int findKthLargest(vector<int>& nums, int k) {
+    priority_queue<int, vector<int>, greater<int>> pq;     // greater ⇒ MIN-heap
+
+    for (int v : nums) {
+        pq.push(v);
+        if ((int)pq.size() > k) pq.pop();                  // drop the smallest
+    }
+    return pq.top();                                       // k survivors; the root is the k-th
+}
+
+// k-th SMALLEST: a MAX-heap of size k, root is the k-th smallest.
+int findKthSmallest(vector<int>& nums, int k) {
+    priority_queue<int> pq;                                // default ⇒ MAX-heap
+    for (int v : nums) {
+        pq.push(v);
+        if ((int)pq.size() > k) pq.pop();                  // drop the largest
+    }
+    return pq.top();
+}
+
+// --- QUICKSELECT: O(n) average, O(1) extra, but O(n^2) worst case ---
+// Partition like quicksort, then recurse into ONLY the side holding the answer.
+int quickSelect(vector<int>& a, int k) {                   // k-th largest
+    int target = a.size() - k;                             // its index once sorted ascending
+    int lo = 0, hi = a.size() - 1;
+
+    while (true) {
+        int p = lo + rand() % (hi - lo + 1);                // random pivot, or it is O(n^2)
+        swap(a[p], a[hi]);                                  // on sorted input
+        int pivot = a[hi], i = lo;
+        for (int j = lo; j < hi; ++j)
+            if (a[j] < pivot) swap(a[i++], a[j]);
+        swap(a[i], a[hi]);
+
+        if (i == target) return a[i];
+        if (i < target) lo = i + 1;                         // answer is to the right
+        else            hi = i - 1;                         // …or the left. Never both.
+    }
+}
+```
+
+**Which one.** Heap for a stream, or when `k` is much smaller than `n`, or when the input must not
+be reordered. Quickselect when the whole array is in hand and you want `O(n)`.
+
+</Code>
