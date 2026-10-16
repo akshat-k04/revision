@@ -1,0 +1,169 @@
+---
+title: String Algorithms
+slug: string-algorithms
+part: machinery
+order: 6
+oneLiner: "Pattern matching and palindromes in linear time."
+---
+
+## Templates
+
+<Template name="KMP" note="O(n + m) pattern search" open>
+
+Finds every occurrence of a pattern in a text **without ever re-reading a character of the text**.
+The whole trick is `lps[i]`: the longest proper prefix of the pattern that is also a suffix of
+`pat[0..i]` — on a mismatch it tells you how far back to jump instead of restarting.
+
+```cpp
+// lps[i] = length of the longest proper prefix of pat[0..i] that is also its suffix
+vector<int> buildLps(const string& pat) {
+    int m = pat.size();
+    vector<int> lps(m, 0);
+    int len = 0;                                  // length currently matched
+
+    for (int i = 1; i < m; ) {
+        if (pat[i] == pat[len]) lps[i++] = ++len;
+        else if (len) len = lps[len - 1];         // fall back, do NOT restart at 0
+        else lps[i++] = 0;
+    }
+    return lps;
+}
+
+vector<int> kmpSearch(const string& text, const string& pat) {
+    int n = text.size(), m = pat.size();
+    vector<int> out;
+    if (m == 0 || m > n) return out;
+
+    vector<int> lps = buildLps(pat);
+
+    for (int i = 0, j = 0; i < n; ) {
+        if (text[i] == pat[j]) {
+            ++i; ++j;
+            if (j == m) {                         // full match ending at i-1
+                out.push_back(i - m);
+                j = lps[j - 1];                   // keep going; allows overlaps
+            }
+        }
+        else if (j) j = lps[j - 1];               // reuse what still matches
+        else ++i;                                 // nothing matched, advance the text
+    }
+    return out;                                   // i never moves backwards ⇒ O(n)
+}
+```
+
+</Template>
+
+<Template name="Z-function" note="O(n) — prefix match length at every position">
+
+`z[i]` = length of the longest substring starting at `i` that is also a **prefix** of `s`. Simpler
+to remember than KMP and does the same job: search by running it on `pattern + separator + text`
+and looking for `z[i] == pattern.size()`.
+
+```cpp
+// z[0] is set to n by convention (the whole string is its own prefix)
+vector<int> zFunction(const string& s) {
+    int n = s.size();
+    vector<int> z(n, 0);
+    if (n == 0) return z;
+    z[0] = n;
+
+    // [l, r) is the rightmost prefix-match window found so far
+    for (int i = 1, l = 0, r = 0; i < n; ++i) {
+        if (i < r)
+            z[i] = min(r - i, z[i - l]);          // reuse the mirrored answer
+        while (i + z[i] < n && s[z[i]] == s[i + z[i]])
+            ++z[i];                               // extend past what we reused
+        if (i + z[i] > r) { l = i; r = i + z[i]; }
+    }
+    return z;
+}
+
+// Pattern search: the separator must not occur in either string.
+vector<int> zSearch(const string& text, const string& pat) {
+    vector<int> out;
+    if (pat.empty() || pat.size() > text.size()) return out;
+
+    string joined = pat + '\x01' + text;
+    vector<int> z = zFunction(joined);
+
+    for (size_t i = pat.size() + 1; i < joined.size(); ++i)
+        if (z[i] >= (int)pat.size())
+            out.push_back(i - pat.size() - 1);
+    return out;
+}
+```
+
+</Template>
+
+<Template name="Rabin–Karp" note="rolling hash — O(n + m) expected">
+
+Compares a **hash** of each window instead of the characters, updating it in `O(1)` as the window
+slides. Worth it when you need many substring comparisons, not just one search — any two
+substrings compare in `O(1)` once hashed.
+
+```cpp
+vector<int> rabinKarp(const string& text, const string& pat) {
+    const long long BASE = 131, MOD = 1000000007LL;
+    int n = text.size(), m = pat.size();
+    vector<int> out;
+    if (m == 0 || m > n) return out;
+
+    long long patHash = 0, winHash = 0, power = 1;   // power = BASE^(m-1)
+    for (int i = 0; i < m; ++i) {
+        patHash = (patHash * BASE + pat[i]) % MOD;
+        winHash = (winHash * BASE + text[i]) % MOD;
+        if (i) power = power * BASE % MOD;
+    }
+
+    for (int i = 0; ; ++i) {
+        // ALWAYS verify: equal hashes can still be different strings
+        if (patHash == winHash && text.compare(i, m, pat) == 0)
+            out.push_back(i);
+
+        if (i + m >= n) break;
+
+        winHash = ((winHash - (long long)text[i] * power % MOD + MOD) % MOD * BASE
+                   + text[i + m]) % MOD;
+        // ↑ drop the leading char, shift left one place, append the new char
+    }
+    return out;
+}
+```
+
+</Template>
+
+<Template name="Manacher" note="longest palindromic substring in O(n)">
+
+Finds the longest palindrome in linear time. The `#` interleaving is what lets one pass handle
+**even and odd** lengths together — every palindrome in the transformed string has odd length.
+
+```cpp
+string longestPalindrome(const string& s) {
+    if (s.empty()) return "";
+
+    // "abc" -> "^#a#b#c#$"   sentinels ^ and $ remove every bounds check
+    string t = "^";
+    for (char c : s) { t += '#'; t += c; }
+    t += "#$";
+
+    int n = t.size();
+    vector<int> p(n, 0);                          // p[i] = palindrome radius at i
+    int center = 0, right = 0;
+
+    for (int i = 1; i < n - 1; ++i) {
+        if (i < right)
+            p[i] = min(right - i, p[2 * center - i]);   // mirror of i about `center`
+        while (t[i + p[i] + 1] == t[i - p[i] - 1])
+            ++p[i];                                      // expand
+        if (i + p[i] > right) { center = i; right = i + p[i]; }
+    }
+
+    int best = 0, bestCenter = 0;
+    for (int i = 1; i < n - 1; ++i)
+        if (p[i] > best) { best = p[i]; bestCenter = i; }
+
+    return s.substr((bestCenter - best) / 2, best);   // map back to the original indices
+}
+```
+
+</Template>

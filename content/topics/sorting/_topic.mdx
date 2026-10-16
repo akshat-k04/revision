@@ -1,0 +1,159 @@
+---
+title: Sorting
+slug: sorting
+part: machinery
+order: 7
+oneLiner: "The three you write by hand, and the comparator rules you actually use."
+---
+
+## Templates
+
+<Template name="Merge sort" note="O(n log n) guaranteed · stable · O(n) extra" open>
+
+The only `O(n log n)` sort that is both **stable** and **worst-case** guaranteed. Reach for it when
+ties must keep their input order, or when the data is a linked list (where it needs no extra
+space).
+
+```cpp
+// half-open [l, r). buf is allocated once by the caller, not per call.
+void mergeSort(vector<int>& a, int l, int r, vector<int>& buf) {
+    if (r - l <= 1) return;
+    int mid = (l + r) / 2;
+
+    mergeSort(a, l, mid, buf);
+    mergeSort(a, mid, r, buf);
+
+    int i = l, j = mid, k = l;
+    while (i < mid && j < r)
+        buf[k++] = (a[j] < a[i]) ? a[j++] : a[i++];
+        // ↑ take the LEFT half when equal — that is what makes it stable
+
+    while (i < mid) buf[k++] = a[i++];
+    while (j < r)   buf[k++] = a[j++];
+
+    for (int x = l; x < r; ++x) a[x] = buf[x];
+}
+
+void mergeSort(vector<int>& a) {
+    vector<int> buf(a.size());
+    mergeSort(a, 0, a.size(), buf);
+}
+```
+
+</Template>
+
+<Template name="Quick sort" note="O(n log n) average · in-place · NOT stable">
+
+Faster in practice than merge sort because it sorts in place with good cache behaviour, but it is
+`O(n²)` on an adversarial input — so the pivot must be random.
+
+```cpp
+void quickSort(vector<int>& a, int l, int r) {    // inclusive [l, r]
+    while (l < r) {
+        int p = l + rand() % (r - l + 1);         // random pivot: without this, an
+        swap(a[p], a[r]);                         // already-sorted input is O(n^2)
+
+        int pivot = a[r], i = l;
+        for (int j = l; j < r; ++j)
+            if (a[j] < pivot) swap(a[i++], a[j]);
+        swap(a[i], a[r]);                         // i is the pivot's final home
+
+        // recurse into the SMALLER side and loop on the larger ⇒ O(log n) stack
+        if (i - l < r - i) { quickSort(a, l, i - 1); l = i + 1; }
+        else               { quickSort(a, i + 1, r); r = i - 1; }
+    }
+}
+```
+
+</Template>
+
+<Template name="Counting sort" note="O(n + k) · stable · beats O(n log n) when k is small">
+
+Not a comparison sort, so the `n log n` lower bound doesn't apply. Use it when the values are
+integers in a **small known range** `[0, k]` — it counts occurrences instead of comparing.
+
+```cpp
+// values must be in [0, maxVal]
+void countingSort(vector<int>& a, int maxVal) {
+    vector<int> count(maxVal + 1, 0);
+    for (int x : a) ++count[x];
+
+    for (int i = 1; i <= maxVal; ++i)
+        count[i] += count[i - 1];                 // prefix sums = end position of each value
+
+    vector<int> out(a.size());
+    for (int i = (int)a.size() - 1; i >= 0; --i)  // BACKWARDS ⇒ stable
+        out[--count[a[i]]] = a[i];
+
+    a = out;
+}
+```
+
+Radix sort is just this run once per digit, which is why it has to be stable.
+
+</Template>
+
+<Template name="Stability" note="which sorts preserve the order of equal elements">
+
+A sort is **stable** if elements that compare equal keep their input order. It matters whenever you
+sort by one key after already sorting by another.
+
+```text
+sort by name, then STABLY by score:   ties stay in name order
+sort by name, then UNSTABLY by score: ties are in no particular order
+
+stable   : merge sort · counting / radix · std::stable_sort
+NOT      : quick sort · heap sort · std::sort
+```
+
+```cpp
+std::sort(v.begin(), v.end(), cmp);          // introsort: O(n log n) worst, NOT stable
+std::stable_sort(v.begin(), v.end(), cmp);   // O(n log n), stable, uses extra memory
+
+// Don't pay for stable_sort — break the tie explicitly in the comparator:
+sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+    if (a.score != b.score) return a.score > b.score;
+    return a.index < b.index;                // deterministic without stability
+});
+```
+
+</Template>
+
+<Template name="Custom comparators" note="the rules that actually bite">
+
+A comparator answers one question: *"must `a` come strictly before `b`?"* Everything that goes
+wrong comes from breaking that contract.
+
+```cpp
+// RULE: it must be a STRICT weak ordering — cmp(a, a) must be FALSE.
+// Use <, never <=. With <=, std::sort can walk off the end of the array.
+sort(v.begin(), v.end(), [](const T& a, const T& b) { return a.x < b.x; });
+
+// Multi-key: compare the first key, fall through to the next only on a tie.
+sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+    if (a.score != b.score) return a.score > b.score;   // score DESC
+    if (a.age   != b.age)   return a.age   < b.age;     // then age ASC
+    return a.name < b.name;                             // then name ASC
+});
+
+// Pairs and tuples already compare lexicographically — reorder the fields and
+// you often need no comparator at all.
+sort(v.begin(), v.end());                    // pair: by .first, then .second
+sort(v.rbegin(), v.rend());                  // descending, no comparator
+
+// priority_queue INVERTS it: the comparator says who goes LOWER in the heap.
+priority_queue<int> maxHeap;                                       // default: largest on top
+priority_queue<int, vector<int>, greater<int>> minHeap;            // greater ⇒ MIN-heap
+
+// set / map take the comparator as a TYPE, not a constructor argument.
+set<int, greater<int>> descending;
+auto cmp = [](const T& a, const T& b) { return a.x < b.x; };
+set<T, decltype(cmp)> s(cmp);
+
+// Sorting indices instead of the data — keeps the original positions.
+vector<int> idx(v.size());
+iota(idx.begin(), idx.end(), 0);
+sort(idx.begin(), idx.end(), [&](int i, int j) { return v[i] < v[j]; });
+```
+
+</Template>
