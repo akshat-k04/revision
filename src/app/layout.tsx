@@ -45,7 +45,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body className={`${inter.variable} ${jetbrains.variable} antialiased`}>
         <OpenOnHash />
         <header className="sticky top-0 z-50 border-b border-border-base bg-bg/85 backdrop-blur">
-          <div className="mx-auto flex h-14 max-w-[104rem] items-center gap-3 px-6">
+          <div className="mx-auto flex h-14 max-w-[104rem] items-center gap-3 px-4 sm:px-6">
             <Link href="/" className="flex items-center gap-2.5 font-semibold tracking-tight">
               <span
                 aria-hidden

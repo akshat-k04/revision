@@ -10,7 +10,7 @@ export function QuestionCard({ question, index }: { question: Question; index: n
   return (
     <article
       id={question.slug}
-      className="content-dark scroll-mt-20 rounded-xl border border-border-base bg-bg p-5"
+      className="content-dark scroll-mt-20 rounded-xl border border-border-base bg-bg p-4 sm:p-5"
     >
       <header className="flex items-baseline gap-3">
         <span className="font-mono text-xs text-fg-faint">
@@ -24,7 +24,7 @@ export function QuestionCard({ question, index }: { question: Question; index: n
         <DifficultyTag level={question.difficulty} />
       </header>
 
-      <div className="prose-question mt-3 pl-8 text-[15px]">
+      <div className="prose-question mt-3 text-[15px] sm:pl-8">
         <Mdx source={question.body} />
       </div>
     </article>

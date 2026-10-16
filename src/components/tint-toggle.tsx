@@ -38,7 +38,7 @@ export function TintToggle() {
       onClick={toggle}
       aria-label={`Background tint: ${tint ?? "blue"}. Click to switch.`}
       title="Switch background tint"
-      className="flex size-8 items-center justify-center rounded-md border border-border-base transition-colors hover:border-border-strong"
+      className="flex size-9 items-center justify-center rounded-md border border-border-base transition-colors hover:border-border-strong"
     >
       {/* Rendered only once mounted, so SSR and client markup agree. */}
       <span

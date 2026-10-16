@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 
 export interface NavTopic {
   slug: string;
@@ -191,27 +192,85 @@ export function MobileNav({ subjects }: { subjects: NavSubject[] }) {
   const [open, setOpen] = useState(false);
   const inside = useInsideSubject();
 
+  // Stop the page scrolling behind the open panel.
+  useEffect(() => {
+    if (!open) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [open]);
+
+  // Close on Escape, and whenever the viewport grows to where the real
+  // sidebar takes over — otherwise the panel is left open and invisible.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const onWide = () => mq.matches && setOpen(false);
+    window.addEventListener("keydown", onKey);
+    mq.addEventListener("change", onWide);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      mq.removeEventListener("change", onWide);
+    };
+  }, [open]);
+
   if (!inside) return null;
+
+  const panel = (
+    <div className="fixed inset-0 z-[60] lg:hidden">
+      <button
+        type="button"
+        aria-label="Close navigation"
+        onClick={() => setOpen(false)}
+        className="absolute inset-0 bg-black/50"
+      />
+      <div className="content-dark absolute top-0 bottom-0 left-0 flex w-[min(20rem,85vw)] flex-col border-r border-border-base bg-bg">
+        <div className="flex h-14 shrink-0 items-center justify-between border-b border-border-base px-4">
+          <span className="font-mono text-xs font-bold tracking-[0.12em] text-fg uppercase">
+            Navigate
+          </span>
+          <button
+            type="button"
+            onClick={() => setOpen(false)}
+            aria-label="Close navigation"
+            className="flex size-9 items-center justify-center rounded-md border border-border-base text-fg-muted"
+          >
+            <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <path d="M6 6l12 12M18 6 6 18" />
+            </svg>
+          </button>
+        </div>
+        <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-5">
+          <NavTree subjects={subjects} onNavigate={() => setOpen(false)} />
+        </div>
+      </div>
+    </div>
+  );
 
   return (
     <div className="lg:hidden">
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => setOpen(true)}
         aria-expanded={open}
         aria-label="Toggle navigation"
-        className="flex size-8 items-center justify-center rounded-md border border-border-base text-fg-muted"
+        className="flex size-9 items-center justify-center rounded-md border border-border-base text-fg-muted"
       >
         <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.8">
-          {open ? <path d="M6 6l12 12M18 6 6 18" /> : <path d="M4 7h16M4 12h16M4 17h16" />}
+          <path d="M4 7h16M4 12h16M4 17h16" />
         </svg>
       </button>
 
-      {open && (
-        <div className="content-dark fixed inset-x-0 top-14 bottom-0 z-40 overflow-y-auto border-t border-border-base bg-bg px-6 py-6">
-          <NavTree subjects={subjects} onNavigate={() => setOpen(false)} />
-        </div>
-      )}
+      {/* Portalled to <body>: the header has backdrop-blur, and a
+          backdrop-filter establishes a containing block for fixed
+          descendants — so a panel rendered inside it is positioned against
+          the 56px header rather than the viewport. */}
+      {/* `open` starts false and only flips on a click, so document.body is
+          never touched during the server render — no mounted flag needed. */}
+      {open && createPortal(panel, document.body)}
     </div>
   );
 }

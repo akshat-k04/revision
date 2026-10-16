@@ -99,7 +99,7 @@ export function CommandPalette({ entries }: { entries: SearchEntry[] }) {
       <button
         type="button"
         onClick={openPalette}
-        className="flex items-center gap-2 rounded-md border border-border-base px-2.5 py-1.5 text-[13px] text-fg-faint transition-colors hover:border-border-strong hover:text-fg-muted"
+        className="flex h-9 items-center gap-2 rounded-md border border-border-base px-2.5 text-[13px] text-fg-faint transition-colors hover:border-border-strong hover:text-fg-muted"
       >
         <svg viewBox="0 0 24 24" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="2">
           <circle cx="11" cy="11" r="7" />
@@ -113,7 +113,7 @@ export function CommandPalette({ entries }: { entries: SearchEntry[] }) {
 
       {open && (
         <div
-          className="fixed inset-0 z-[100] flex items-start justify-center bg-black/40 px-4 pt-[12vh] backdrop-blur-sm"
+          className="fixed inset-0 z-[100] flex items-start justify-center bg-black/40 px-3 pt-[8vh] backdrop-blur-sm sm:px-4 sm:pt-[12vh]"
           onClick={() => setOpen(false)}
           role="presentation"
         >
@@ -134,7 +134,7 @@ export function CommandPalette({ entries }: { entries: SearchEntry[] }) {
               className="w-full border-b border-border-base bg-transparent px-4 py-3.5 text-[15px] outline-none placeholder:text-fg-faint"
             />
 
-            <ul ref={listRef} className="max-h-80 overflow-y-auto p-1.5">
+            <ul ref={listRef} className="max-h-[60vh] overflow-y-auto overscroll-contain p-1.5">
               {results.length === 0 && (
                 <li className="px-3 py-6 text-center text-sm text-fg-faint">No match</li>
               )}
