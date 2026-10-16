@@ -23,7 +23,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
 
   return (
     <main className="min-w-0 flex-1 px-1 py-9 lg:ml-6">
-      <header className="max-w-3xl">
+      <header className="content-dark max-w-3xl rounded-xl border border-border-base bg-bg px-5 py-4">
         <h1 className="text-2xl font-semibold tracking-tight">{topic.title}</h1>
         <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>
       </header>

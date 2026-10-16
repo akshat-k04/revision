@@ -10,15 +10,17 @@ export default function HomePage() {
 
   return (
     <main className="min-w-0 flex-1 px-1 py-9 lg:ml-6">
-      <h1 className="text-2xl font-semibold tracking-tight">Pick a topic</h1>
-      <p className="mt-2 max-w-xl text-sm text-fg-muted">
-        Rules and a template at the top, then problems to attempt from memory — the crux and the
-        code stay hidden until you ask for them.
-      </p>
-      <p className="mt-3 font-mono text-xs text-fg-faint">
-        Press <kbd className="rounded border border-border-base bg-bg-sunken px-1">⌘K</kbd> to jump
-        anywhere · {total} problems
-      </p>
+      <header className="content-dark max-w-3xl rounded-xl border border-border-base bg-bg px-5 py-4">
+        <h1 className="text-2xl font-semibold tracking-tight">Pick a topic</h1>
+        <p className="mt-2 max-w-xl text-sm text-fg-muted">
+          Rules and a template at the top, then problems to attempt from memory — the crux and the
+          code stay hidden until you ask for them.
+        </p>
+        <p className="mt-3 font-mono text-xs text-fg-faint">
+          Press <kbd className="rounded border border-border-base bg-bg-sunken px-1">⌘K</kbd> to
+          jump anywhere · {total} problems
+        </p>
+      </header>
 
       <div className="mt-10 space-y-10">
         {parts.map((part) => (
