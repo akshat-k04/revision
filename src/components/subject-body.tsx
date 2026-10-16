@@ -1,5 +1,19 @@
 import Link from "next/link";
-import { getPartGroups, type Subject } from "@/lib/content";
+import { getPartGroups, type Subject, type Topic } from "@/lib/content";
+
+/** "6 templates · 3 problems", dropping whichever side is zero. */
+function countLabel(topic: Topic): string {
+  const parts: string[] = [];
+  if (topic.templates.length)
+    parts.push(`${topic.templates.length} template${topic.templates.length === 1 ? "" : "s"}`);
+  if (topic.questions.length)
+    parts.push(
+      `${topic.questions.length} ${topic.itemsLabel.toLowerCase().replace(/s$/, "")}${
+        topic.questions.length === 1 ? "" : "s"
+      }`,
+    );
+  return parts.join(" · ");
+}
 
 /**
  * A subject's topic list. Rendered at /<subject>/, and also at / when there is
@@ -8,17 +22,30 @@ import { getPartGroups, type Subject } from "@/lib/content";
  */
 export function SubjectBody({ subject }: { subject: Subject }) {
   const groups = getPartGroups(subject);
-  const total = subject.topics.reduce((n, t) => n + t.questions.length, 0);
+  const problems = subject.topics.reduce((n, t) => n + t.questions.length, 0);
+  const templates = subject.topics.reduce((n, t) => n + t.templates.length, 0);
 
   return (
     <main className="min-w-0 flex-1 px-1 py-9 lg:ml-6">
-      <header className="content-dark rounded-xl border border-border-base bg-bg px-5 py-4">
+      <header className="content-dark rounded-xl border border-border-base bg-bg px-5 py-5">
         <h1 className="text-2xl font-semibold tracking-tight">{subject.title}</h1>
-        <p className="mt-2 text-sm text-fg-muted">{subject.oneLiner}</p>
-        <p className="mt-3 font-mono text-xs text-fg-faint">
-          Press <kbd className="rounded border border-border-base bg-bg-sunken px-1">⌘K</kbd> to
-          jump anywhere · {subject.topics.length} topics · {total} problems
-        </p>
+        <p className="mt-2 max-w-xl text-sm text-fg-muted">{subject.oneLiner}</p>
+
+        <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-border-base pt-4 font-mono text-xs text-fg-faint">
+          <span>
+            <span className="text-fg">{subject.topics.length}</span> topics
+          </span>
+          <span>
+            <span className="text-fg">{templates}</span> templates
+          </span>
+          <span>
+            <span className="text-fg">{problems}</span> problems
+          </span>
+          <span className="ml-auto">
+            <kbd className="rounded border border-border-base bg-bg-sunken px-1">⌘K</kbd> to jump
+            anywhere
+          </span>
+        </div>
       </header>
 
       <div className="mt-8 space-y-10">
@@ -34,17 +61,15 @@ export function SubjectBody({ subject }: { subject: Subject }) {
                 <li key={topic.slug}>
                   <Link
                     href={`/${subject.slug}/${topic.slug}/`}
-                    className="content-dark group block h-full rounded-xl border border-border-base bg-bg p-4 transition-colors hover:border-border-strong"
+                    className="content-dark group flex h-full flex-col rounded-xl border border-border-base bg-bg p-4 transition-colors hover:border-border-strong"
                   >
-                    <div className="flex items-baseline justify-between gap-3">
-                      <h3 className="font-semibold tracking-tight group-hover:text-accent">
-                        {topic.title}
-                      </h3>
-                      <span className="font-mono text-[11px] text-fg-faint">
-                        {topic.questions.length || topic.templates.length}
-                      </span>
-                    </div>
-                    <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>
+                    <h3 className="font-semibold tracking-tight group-hover:text-accent">
+                      {topic.title}
+                    </h3>
+                    <p className="mt-1.5 flex-1 text-sm text-fg-muted">{topic.oneLiner}</p>
+                    <p className="mt-3 font-mono text-[11px] text-fg-faint">
+                      {countLabel(topic)}
+                    </p>
                   </Link>
                 </li>
               ))}
