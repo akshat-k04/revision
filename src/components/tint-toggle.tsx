@@ -18,6 +18,10 @@ export function TintToggle() {
   const [tint, setTint] = useState<Tint | null>(null);
 
   useEffect(() => {
+    // Genuinely reading from an external system: the class is written by the
+    // pre-hydration script in <head>, so it cannot be known during render
+    // without causing a server/client mismatch.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setTint(document.documentElement.classList.contains("tint-yellow") ? "yellow" : "blue");
   }, []);
 

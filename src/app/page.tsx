@@ -13,7 +13,7 @@ export default function HomePage() {
   if (subjects.length === 1) return <SubjectBody subject={subjects[0]} />;
 
   return (
-    <main className="min-w-0 flex-1 px-1 py-9 lg:ml-6">
+    <main className="mx-auto w-full max-w-5xl min-w-0 flex-1 px-1 py-9">
       <header className="content-dark rounded-xl border border-border-base bg-bg px-5 py-5">
         <h1 className="text-2xl font-semibold tracking-tight">Revision</h1>
         <p className="mt-2 max-w-xl text-sm text-fg-muted">

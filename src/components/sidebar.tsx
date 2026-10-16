@@ -167,7 +167,20 @@ function NavTree({ subjects, onNavigate }: { subjects: NavSubject[]; onNavigate?
   );
 }
 
+/**
+ * An index page — / or /<subject>/ — already lists every topic as cards, so a
+ * sidebar beside it repeats the same list twice. Only show it once you are
+ * inside a topic, where it is navigation rather than a duplicate.
+ */
+function useInsideTopic() {
+  const [, , topicSlug = ""] = usePathname().split("/");
+  return topicSlug !== "";
+}
+
 export function Sidebar({ subjects }: { subjects: NavSubject[] }) {
+  const inside = useInsideTopic();
+  if (!inside) return null;
+
   return (
     <aside className="content-dark sticky top-[4.5rem] hidden h-[calc(100vh-6rem)] w-60 shrink-0 overflow-y-auto rounded-xl border border-border-base bg-bg p-4 lg:my-6 lg:block">
       <NavTree subjects={subjects} />
@@ -177,6 +190,9 @@ export function Sidebar({ subjects }: { subjects: NavSubject[] }) {
 
 export function MobileNav({ subjects }: { subjects: NavSubject[] }) {
   const [open, setOpen] = useState(false);
+  const inside = useInsideTopic();
+
+  if (!inside) return null;
 
   return (
     <div className="lg:hidden">

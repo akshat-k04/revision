@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { SearchEntry } from "@/lib/content";
 
@@ -44,12 +44,21 @@ export function CommandPalette({ entries }: { entries: SearchEntry[] }) {
       .map((r) => r.entry);
   }, [entries, query]);
 
+  const openPalette = useCallback(() => {
+    setQuery("");                       // reset here rather than in an effect,
+    setActive(0);                       // which would cost a second render
+    setOpen(true);
+  }, []);
+
   // Global open/close shortcut.
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setOpen((v) => !v);
+        setOpen((v) => {
+          if (!v) { setQuery(""); setActive(0); }
+          return !v;
+        });
       }
       if (e.key === "Escape") setOpen(false);
     }
@@ -57,15 +66,10 @@ export function CommandPalette({ entries }: { entries: SearchEntry[] }) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Focusing is a DOM side effect, which is what an effect is actually for.
   useEffect(() => {
-    if (open) {
-      setQuery("");
-      setActive(0);
-      inputRef.current?.focus();
-    }
+    if (open) inputRef.current?.focus();
   }, [open]);
-
-  useEffect(() => setActive(0), [query]);
 
   // Keep the highlighted row in view when arrowing past the fold.
   useEffect(() => {
@@ -94,7 +98,7 @@ export function CommandPalette({ entries }: { entries: SearchEntry[] }) {
     <>
       <button
         type="button"
-        onClick={() => setOpen(true)}
+        onClick={openPalette}
         className="flex items-center gap-2 rounded-md border border-border-base px-2.5 py-1.5 text-[13px] text-fg-faint transition-colors hover:border-border-strong hover:text-fg-muted"
       >
         <svg viewBox="0 0 24 24" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="2">
@@ -120,7 +124,10 @@ export function CommandPalette({ entries }: { entries: SearchEntry[] }) {
             <input
               ref={inputRef}
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setActive(0);           // a new query invalidates the highlight
+              }}
               onKeyDown={onInputKey}
               placeholder="Jump to a topic or problem…"
               aria-label="Search topics and problems"
