@@ -1,0 +1,77 @@
+---
+title: Expression Add Operators
+order: 4
+difficulty: hard
+time: "O(4^n)"
+space: "O(n)"
+---
+
+Given a string of digits and a target, insert `+`, `-` and `*` between the digits — in every
+possible way — and return each expression that evaluates to the target. Operands may be
+multi-digit but must not have leading zeros.
+
+<Spec
+  input="num (digits only, length ≤ 10), target"
+  output="every valid expression, in any order"
+  limits="|target| ≤ 2^31 - 1, but intermediate values need 64-bit"
+/>
+
+<Example>
+
+```text
+num = "123",  target = 6    ->  ["1+2+3", "1*2*3"]
+num = "232",  target = 8    ->  ["2+3*2", "2*3+2"]      note * binds tighter
+num = "105",  target = 5    ->  ["1*0+5", "10-5"]
+num = "00",   target = 0    ->  ["0+0", "0-0", "0*0"]   but NOT "00"
+num = "3456237490", t = 9191 ->  []
+```
+
+</Example>
+
+<Code>
+
+```cpp
+vector<string> addOperators(string num, int target) {
+    vector<string> out;
+    int n = num.size();
+
+    // The whole difficulty is `*` binding tighter than + and -.
+    // Carry `prev` = the signed value of the LAST operand. To multiply, undo
+    // that operand's contribution and re-apply it multiplied:
+    //      value - prev + prev * cur
+    // For "2+3*2": at the '*' we have value=5, prev=3, cur=2
+    //      5 - 3 + 3*2 = 8      which is 2 + (3*2), not (2+3)*2
+    function<void(int,string,long long,long long)> go =
+        [&](int pos, string expr, long long value, long long prev) {
+
+        if (pos == n) {
+            if (value == target) out.push_back(expr);
+            return;
+        }
+
+        for (int len = 1; pos + len <= n; ++len) {
+            string part = num.substr(pos, len);
+            if (len > 1 && part[0] == '0') break;      // no leading zeros — and once the
+                                                       // first digit is '0', every longer
+                                                       // operand here is invalid too
+            long long cur = stoll(part);
+
+            if (pos == 0) {
+                go(len, part, cur, cur);               // first operand takes no operator
+            } else {
+                go(pos + len, expr + "+" + part, value + cur,  cur);
+                go(pos + len, expr + "-" + part, value - cur, -cur);
+                go(pos + len, expr + "*" + part, value - prev + prev * cur, prev * cur);
+                //                                                          ↑ the new "last
+                //                                                            operand" is the
+                //                                                            whole product
+            }
+        }
+    };
+
+    go(0, "", 0, 0);
+    return out;
+}
+```
+
+</Code>

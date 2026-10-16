@@ -1,0 +1,90 @@
+---
+title: N-Queens
+order: 1
+difficulty: hard
+time: "O(n!)"
+space: "O(n)"
+---
+
+Place `n` queens on an `n × n` board so that no two attack each other — no shared row, column, or
+diagonal. Return every distinct board.
+
+<Spec
+  input="n"
+  output="all boards, each as n strings of '.' and 'Q'"
+  limits="1 ≤ n ≤ 9"
+/>
+
+<Example>
+
+```text
+n = 4   ->   2 solutions
+
+    . Q . .        . . Q .
+    . . . Q        Q . . .
+    Q . . .        . . . Q
+    . . Q .        . Q . .
+
+n = 1 -> 1    n = 2 -> 0    n = 3 -> 0    n = 8 -> 92
+```
+
+</Example>
+
+<Code>
+
+```cpp
+vector<vector<string>> solveNQueens(int n) {
+    vector<vector<string>> out;
+    vector<int> queenCol(n, -1);                  // queenCol[r] = column of the queen in row r
+
+    // One flag per column and per diagonal turns the safety test from O(n) into O(1).
+    //   row - col  is constant along a  "\"  diagonal   (+ n-1 to make it non-negative)
+    //   row + col  is constant along a  "/"  diagonal
+    vector<bool> colUsed(n, false), diag(2 * n - 1, false), antiDiag(2 * n - 1, false);
+
+    function<void(int)> place = [&](int row) {
+        if (row == n) {                           // every row filled ⇒ a complete board
+            vector<string> board(n, string(n, '.'));
+            for (int r = 0; r < n; ++r) board[r][queenCol[r]] = 'Q';
+            out.push_back(board);
+            return;
+        }
+
+        for (int col = 0; col < n; ++col) {
+            int d = row - col + n - 1, a = row + col;
+            if (colUsed[col] || diag[d] || antiDiag[a]) continue;   // prune
+
+            queenCol[row] = col;                                    // choose
+            colUsed[col] = diag[d] = antiDiag[a] = true;
+
+            place(row + 1);                                         // recurse
+
+            colUsed[col] = diag[d] = antiDiag[a] = false;           // undo
+        }
+    };
+
+    place(0);
+    return out;
+}
+
+// Only need the COUNT? Drop the board and use bitmasks — the standard fast version.
+int totalNQueens(int n) {
+    int count = 0, full = (1 << n) - 1;
+    //  1 << k        == 2^k          the set holding only column k
+    //  mask & -mask  == lowest set bit — the next free column to try
+    function<void(int,int,int)> go = [&](int cols, int d, int a) {
+        if (cols == full) { ++count; return; }
+        int free = ~(cols | d | a) & full;        // columns that are safe in this row
+        while (free) {
+            int bit = free & -free;               // take one free column
+            free -= bit;
+            go(cols | bit, (d | bit) << 1 & full, (a | bit) >> 1);
+            //              ↑ diagonals shift by one as you move down a row
+        }
+    };
+    go(0, 0, 0);
+    return count;
+}
+```
+
+</Code>

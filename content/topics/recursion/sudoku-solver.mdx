@@ -1,0 +1,80 @@
+---
+title: Sudoku Solver
+order: 2
+difficulty: hard
+time: "O(9^k)"
+space: "O(1)"
+---
+
+Fill a partially completed 9 × 9 Sudoku so every row, every column and every 3 × 3 box contains
+the digits 1–9 exactly once. Empty cells are `'.'`. The input is guaranteed to have one solution;
+modify the board in place.
+
+<Spec
+  input="board[9][9] of '1'..'9' and '.'"
+  output="the board filled in, modified in place"
+  limits="k = number of empty cells; the 9^k bound is never approached because the constraints prune almost everything"
+/>
+
+<Example>
+
+```text
+GIVEN                          SOLVED
+5 3 . | . 7 . | . . .          5 3 4 | 6 7 8 | 9 1 2
+6 . . | 1 9 5 | . . .          6 7 2 | 1 9 5 | 3 4 8
+. 9 8 | . . . | . 6 .          1 9 8 | 3 4 2 | 5 6 7
+------+-------+------          ------+-------+------
+8 . . | . 6 . | . . 3          8 5 9 | 7 6 1 | 4 2 3
+4 . . | 8 . 3 | . . 1    ->    4 2 6 | 8 5 3 | 7 9 1
+7 . . | . 2 . | . . 6          7 1 3 | 9 2 4 | 8 5 6
+------+-------+------          ------+-------+------
+. 6 . | . . . | 2 8 .          9 6 1 | 5 3 7 | 2 8 4
+. . . | 4 1 9 | . . 5          2 8 7 | 4 1 9 | 6 3 5
+. . . | . 8 . | . 7 9          3 4 5 | 2 8 6 | 1 7 9
+```
+
+</Example>
+
+<Code>
+
+```cpp
+bool solveSudoku(vector<vector<char>>& g) {
+    // Which digits are already taken in each row, column and 3x3 box.
+    // Without these you rescan 27 cells per candidate; with them it is O(1).
+    bool row[9][9] = {}, col[9][9] = {}, box[9][9] = {};
+
+    auto boxOf = [](int r, int c) { return (r / 3) * 3 + c / 3; };
+
+    for (int r = 0; r < 9; ++r)
+        for (int c = 0; c < 9; ++c)
+            if (g[r][c] != '.') {
+                int d = g[r][c] - '1';
+                row[r][d] = col[c][d] = box[boxOf(r, c)][d] = true;
+            }
+
+    function<bool(int)> go = [&](int pos) -> bool {
+        if (pos == 81) return true;               // every cell filled
+
+        int r = pos / 9, c = pos % 9;
+        if (g[r][c] != '.') return go(pos + 1);   // given, skip it
+
+        int b = boxOf(r, c);
+        for (int d = 0; d < 9; ++d) {
+            if (row[r][d] || col[c][d] || box[b][d]) continue;   // prune
+
+            g[r][c] = '1' + d;                                   // choose
+            row[r][d] = col[c][d] = box[b][d] = true;
+
+            if (go(pos + 1)) return true;                        // recurse — and if the rest
+                                                                 // works, stop immediately
+            g[r][c] = '.';                                       // undo
+            row[r][d] = col[c][d] = box[b][d] = false;
+        }
+        return false;        // no digit fits here ⇒ an earlier choice was wrong, make it undo
+    };
+
+    return go(0);
+}
+```
+
+</Code>
