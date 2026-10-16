@@ -60,10 +60,14 @@ function NavTree({ subjects, onNavigate }: { subjects: NavSubject[]; onNavigate?
   const pathname = usePathname();
   // /<subject>/<topic>/ — the sidebar scopes itself to whatever the URL names
   const [, subjectSlug = "", topicSlug = ""] = pathname.split("/");
-  const current = subjects.find((s) => s.slug === subjectSlug);
+  // With a single subject, / renders that subject's page, so the sidebar
+  // should show its topics even though the URL names no subject.
+  const current =
+    subjects.find((s) => s.slug === subjectSlug) ??
+    (subjects.length === 1 ? subjects[0] : undefined);
 
-  // On the chooser page there is no subject yet — listing one subject's whole
-  // topic tree there would be misleading, so show just the subjects.
+  // Only the real chooser page gets a bare subject list — showing one
+  // subject's whole topic tree there would be misleading.
   if (!current)
     return (
       <nav>
