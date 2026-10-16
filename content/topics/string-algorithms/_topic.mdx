@@ -10,9 +10,46 @@ oneLiner: "Pattern matching and palindromes in linear time."
 
 <Template name="KMP" note="O(n + m) pattern search" open>
 
-Finds every occurrence of a pattern in a text **without ever re-reading a character of the text**.
-The whole trick is `lps[i]`: the longest proper prefix of the pattern that is also a suffix of
-`pat[0..i]` — on a mismatch it tells you how far back to jump instead of restarting.
+**Problem.** Given a text and a pattern, report every index where the pattern occurs.
+
+The naive way is `O(n · m)`: on a mismatch you slide the pattern one place right and re-compare
+from its first character, re-reading text you already looked at. KMP never does that — the text
+pointer only ever moves forward.
+
+It works because of `lps[i]`: for the prefix `pat[0..i]`, the length of the longest **proper
+prefix** that is also a **suffix** of it. On a mismatch, that is exactly how much of the pattern is
+already matched, so you jump the pattern pointer there instead of back to 0.
+
+<Example label="lps for pat = ababaca">
+
+```text
+index   0  1  2  3  4  5  6
+pat     a  b  a  b  a  c  a
+lps     0  0  1  2  3  0  1
+
+lps[4] = 3  ->  "ababa" starts with "aba" and ends with "aba"
+lps[3] = 2  ->  "abab"  starts with "ab"  and ends with "ab"
+lps[5] = 0  ->  "ababac" shares no prefix with its own suffix
+```
+
+</Example>
+
+<Example label="what that buys you on a mismatch">
+
+```text
+text   a b a b a b a c a
+pat    a b a b a c a
+                 ^ mismatch: text[5]='b'  vs  pat[5]='c'
+
+naive  slide the pattern 1 right, recompare from pat[0]      (re-reads text[1..5])
+KMP    lps[4] = 3, so pat[0..2]="aba" ALREADY matches text[2..4].
+       Set j = 3, leave i alone, carry on comparing text[5] with pat[3].
+
+text   a b a b a b a c a
+pat          a b a b a c a      <- jumped 2 places in one step, text pointer never moved back
+```
+
+</Example>
 
 ```cpp
 // lps[i] = length of the longest proper prefix of pat[0..i] that is also its suffix
@@ -55,9 +92,41 @@ vector<int> kmpSearch(const string& text, const string& pat) {
 
 <Template name="Z-function" note="O(n) — prefix match length at every position">
 
-`z[i]` = length of the longest substring starting at `i` that is also a **prefix** of `s`. Simpler
-to remember than KMP and does the same job: search by running it on `pattern + separator + text`
-and looking for `z[i] == pattern.size()`.
+**Problem.** For every position `i`, how many characters starting at `i` match the beginning of the
+string?
+
+That single array answers a lot: pattern search, counting distinct substrings, finding periods.
+It is easier to reconstruct than KMP's `lps` and does the same job.
+
+<Example label="z for s = aabaabaaa">
+
+```text
+index   0  1  2  3  4  5  6  7  8
+s       a  a  b  a  a  b  a  a  a
+z       9  1  0  5  1  0  2  2  1
+
+z[3] = 5  ->  s[3..7] = "aabaa"  equals  s[0..4] = "aabaa"
+z[1] = 1  ->  only the single "a" matches
+z[2] = 0  ->  'b' is not 'a', nothing matches here
+```
+
+</Example>
+
+<Example label="searching with it">
+
+```text
+pat = "aba",  text = "abaxaba"
+
+joined  =  a b a \x01 a b a x a b a
+index      0 1 2  3   4 5 6 7 8 9 10
+z          - 0 1  0   3 0 1 0 3 0 1
+                       ^           ^
+                   z = 3 = len(pat)  ->  matches at text index 4-3-1 = 0 and 4
+
+answer: 0 and 4
+```
+
+</Example>
 
 ```cpp
 // z[0] is set to n by convention (the whole string is its own prefix)
@@ -97,9 +166,42 @@ vector<int> zSearch(const string& text, const string& pat) {
 
 <Template name="Rabin–Karp" note="rolling hash — O(n + m) expected">
 
-Compares a **hash** of each window instead of the characters, updating it in `O(1)` as the window
-slides. Worth it when you need many substring comparisons, not just one search — any two
-substrings compare in `O(1)` once hashed.
+**Problem.** Same search, but comparing a **number** per window instead of its characters.
+
+Turn each window into a hash that updates in `O(1)` as the window slides. Its real value is not
+single-pattern search — KMP already does that — but the fact that once a string is hashed, **any
+two of its substrings compare in `O(1)`**, which single-pattern algorithms cannot do.
+
+<Example label="rolling the hash, BASE = 131">
+
+```text
+text = "abcd",  window length 3
+
+hash("abc") = (('a' * 131) + 'b') * 131 + 'c'
+
+slide to "bcd" in three steps, no re-reading:
+   1. drop the leading 'a'   ->  hash - 'a' * 131^2
+   2. shift everything left  ->  * 131
+   3. append the new 'd'     ->  + 'd'
+
+so   hash("bcd") = (hash("abc") - 'a' * 131^2) * 131 + 'd'
+```
+
+</Example>
+
+<Example label="why the verify step is not optional">
+
+```text
+Two different strings can hash to the same value (a collision).
+Hashes are mod 1e9+7, so with enough windows one will eventually collide.
+
+  patHash == winHash   is only a HINT
+  text.compare(i, m, pat) == 0   is the proof
+
+Skip the compare and you report matches that are not there.
+```
+
+</Example>
 
 ```cpp
 vector<int> rabinKarp(const string& text, const string& pat) {
@@ -134,8 +236,40 @@ vector<int> rabinKarp(const string& text, const string& pat) {
 
 <Template name="Manacher" note="longest palindromic substring in O(n)">
 
-Finds the longest palindrome in linear time. The `#` interleaving is what lets one pass handle
-**even and odd** lengths together — every palindrome in the transformed string has odd length.
+**Problem.** Find the longest substring that reads the same forwards and backwards.
+
+Expanding around every centre is `O(n²)`, and it needs two cases — odd-length palindromes centre on
+a character, even-length ones centre between two. Manacher removes both problems: interleaving `#`
+makes **every** palindrome odd-length, and a mirror trick reuses earlier work so each position is
+expanded past only once.
+
+<Example label="why the # interleaving">
+
+```text
+s = "abba"            the palindrome "abba" has NO centre character
+
+t = "^#a#b#b#a#$"     now it does — the '#' between the two b's
+         0123456789
+
+every palindrome in t has odd length, so one case handles both
+```
+
+</Example>
+
+<Example label="radii, and mapping back">
+
+```text
+s = "babad"
+t = ^ # b # a # b # a # d #  $
+i   0 1 2 3 4 5 6 7 8 9 10 11 12
+p   0 0 1 0 3 0 3 0 1 0  1  0  0
+                ^
+          p[4] = 3  ->  radius 3 in t  ->  a palindrome of length 3 in s
+
+start in s = (i - p[i]) / 2 = (4 - 3) / 2 = 0     ->  s.substr(0, 3) = "bab"
+```
+
+</Example>
 
 ```cpp
 string longestPalindrome(const string& s) {
