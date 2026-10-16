@@ -1,0 +1,66 @@
+---
+title: Intersection of Two Lists
+order: 5
+difficulty: easy
+time: "O(n + m)"
+space: "O(1)"
+---
+
+Two lists merge at some node and share the tail from there — a Y shape. Return the node where they
+join, or null. Intersection is by **identity**, not by value.
+
+<Example>
+
+```text
+a: 4 -> 1 ⌄
+           8 -> 4 -> 5       ->  node 8
+b: 5 -> 6 -> 1 ⌃
+
+no shared tail                ->  null
+```
+
+</Example>
+
+<Hint>
+
+**forward − backward = (len_large − len_small).** Measure both lengths, advance the longer list by
+the difference so the two are equidistant from the end, then walk together — they must arrive at
+the junction at the same time.
+
+There is a shorter version with no lengths at all: walk both, and when a pointer falls off the end
+send it to the **other** list's head. Each then covers `lenA + lenB` before meeting, so they align.
+If there is no intersection both hit null together.
+
+</Hint>
+
+<Code>
+
+```cpp
+// --- the length version ---
+int length(ListNode* h) { int n = 0; while (h) { ++n; h = h->next; } return n; }
+
+ListNode* getIntersectionNode(ListNode* a, ListNode* b) {
+    int la = length(a), lb = length(b);
+
+    while (la > lb) { a = a->next; --la; }    // drop the longer list's head start
+    while (lb > la) { b = b->next; --lb; }
+
+    while (a != b) { a = a->next; b = b->next; }   // compare POINTERS, not values
+    return a;                                      // both null ⇒ no intersection
+}
+
+// --- the switching version: same answer, no length pass ---
+ListNode* getIntersectionSwitch(ListNode* a, ListNode* b) {
+    if (!a || !b) return nullptr;
+    ListNode *p = a, *q = b;
+
+    while (p != q) {
+        p = p ? p->next : b;           // off the end ⇒ restart on the OTHER list
+        q = q ? q->next : a;
+    }
+    // each walked lenA + lenB, so they are in step; p is the junction or null
+    return p;
+}
+```
+
+</Code>

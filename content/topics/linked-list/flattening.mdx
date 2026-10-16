@@ -1,0 +1,89 @@
+---
+title: Flattening a Linked List
+order: 10
+difficulty: hard
+time: "O(n · m)"
+space: "O(1)"
+---
+
+Each node has a `next` (right) and a `bottom` (down). Every **bottom** list is already sorted.
+Flatten the whole thing into one sorted list, linked only by `bottom`.
+
+<Example>
+
+```text
+5 --> 10 --> 19 --> 28
+|      |      |      |
+7      20     22     35
+|             |      |
+8             50     40
+|                    |
+30                   45
+
+->  5 -> 7 -> 8 -> 10 -> 19 -> 20 -> 22 -> 28 -> 30 -> 35 -> 40 -> 45 -> 50
+    (all linked by bottom; every next is null)
+```
+
+</Example>
+
+<Hint>
+
+Every column is already sorted, so this is **repeated merging** — the same merge as
+[merge two sorted lists](#merge-two-sorted-lists), following `bottom` instead of `next`.
+
+Merge the first column with the second, that result with the third, and so on. Each merge is
+against a list that is already flat, so nothing is ever re-sorted.
+
+The recursive form — flatten the right, then merge the head into it — is the one usually shown, but
+it costs `O(n)` stack. The loop below is the same idea left to right, in `O(1)`.
+
+Clear every `next` pointer at the end; the result is a `bottom`-linked list only.
+
+</Hint>
+
+<Code>
+
+```cpp
+struct Node {
+    int val;
+    Node* next = nullptr;              // right
+    Node* bottom = nullptr;            // down
+    Node(int v) : val(v) {}
+};
+
+// Merge two sorted BOTTOM-linked lists. Identical to merging by next,
+// with every ->next replaced by ->bottom.
+Node* mergeBottom(Node* a, Node* b) {
+    Node dummy(0);
+    Node* tail = &dummy;
+
+    while (a && b) {
+        if (a->val <= b->val) { tail->bottom = a; a = a->bottom; }
+        else                  { tail->bottom = b; b = b->bottom; }
+        tail = tail->bottom;
+    }
+    tail->bottom = a ? a : b;
+    return dummy.bottom;
+}
+
+Node* flatten(Node* head) {
+    if (!head) return nullptr;
+
+    Node* result = head;
+    Node* col = head->next;            // grab the next column BEFORE detaching
+    result->next = nullptr;
+
+    while (col) {
+        Node* nextCol = col->next;     // same: save it before the merge tangles things
+        col->next = nullptr;
+        result = mergeBottom(result, col);
+        col = nextCol;
+    }
+
+    for (Node* p = result; p; p = p->bottom)   // one pass to guarantee a pure
+        p->next = nullptr;                      // bottom-linked list
+    return result;
+}
+```
+
+</Code>

@@ -1,0 +1,63 @@
+---
+title: Palindrome Linked List
+order: 7
+difficulty: medium
+time: "O(n)"
+space: "O(1)"
+---
+
+Does the list read the same forwards and backwards? `O(1)` space, so copying the values into an
+array is out.
+
+<Example>
+
+```text
+1 -> 2 -> 2 -> 1   ->  true
+1 -> 2 -> 3        ->  false
+```
+
+</Example>
+
+<Hint>
+
+Slow and fast — but here finding the middle is only step one of four:
+
+1. find the **end of the first half** with slow/fast
+2. **reverse** the second half in place
+3. walk the two halves together comparing values
+4. reverse the second half back, so the caller's list survives
+
+Step 4 is what separates a correct answer from one that quietly destroys its input.
+
+</Hint>
+
+<Code>
+
+```cpp
+bool isPalindrome(ListNode* head) {
+    if (!head || !head->next) return true;
+
+    // 1. end of the FIRST half — note the ->next->next guard, which is what
+    //    makes slow stop before the midpoint rather than on it
+    ListNode *slow = head, *fast = head;
+    while (fast->next && fast->next->next) {
+        slow = slow->next;
+        fast = fast->next->next;
+    }
+
+    // 2. reverse everything after slow
+    ListNode* second = reverseList(slow->next);
+
+    // 3. compare; the second half is never longer, so it controls the loop
+    bool ok = true;
+    for (ListNode *p = head, *q = second; q; p = p->next, q = q->next)
+        if (p->val != q->val) { ok = false; break; }
+
+    // 4. put it back the way we found it
+    slow->next = reverseList(second);
+
+    return ok;
+}
+```
+
+</Code>

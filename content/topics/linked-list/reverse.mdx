@@ -1,0 +1,43 @@
+---
+title: Reverse a Linked List
+order: 1
+difficulty: easy
+time: "O(n)"
+space: "O(1)"
+---
+
+Reverse the list and return the new head.
+
+<Example>
+
+```text
+1 -> 2 -> 3 -> 4 -> null    ->    4 -> 3 -> 2 -> 1 -> null
+```
+
+</Example>
+
+<Hint>
+
+Simple question. Walk once with three pointers — `prev`, `cur`, `next` — flipping each link as you
+pass it. Save `next` **before** you overwrite `cur->next`, or you lose the rest of the list.
+
+</Hint>
+
+<Code>
+
+```cpp
+ListNode* reverseList(ListNode* head) {
+    ListNode* prev = nullptr;
+
+    while (head) {
+        ListNode* next = head->next;   // save BEFORE overwriting — the rest of
+                                       // the list is only reachable through it
+        head->next = prev;             // flip this link
+        prev = head;                   // and step both forward
+        head = next;
+    }
+    return prev;                       // head walked off the end; prev is the new head
+}
+```
+
+</Code>

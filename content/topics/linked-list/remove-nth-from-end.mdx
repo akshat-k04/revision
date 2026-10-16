@@ -1,0 +1,54 @@
+---
+title: Remove N-th Node From End
+order: 4
+difficulty: medium
+time: "O(n)"
+space: "O(1)"
+---
+
+Remove the n-th node counting from the end and return the head. One pass.
+
+<Example>
+
+```text
+1 -> 2 -> 3 -> 4 -> 5,  n = 2   ->   1 -> 2 -> 3 -> 5     (removed the 4)
+1,                      n = 1   ->   null
+```
+
+</Example>
+
+<Hint>
+
+**forward − backward = n.** Open a gap of `n` between two pointers, then move both until the front
+one hits the end — the back one is now exactly `n` from the end.
+
+Start both at a **dummy** node, not at `head`: with `n == length` the node to remove is the head
+itself, and the dummy is what gives you a node sitting before it.
+
+</Hint>
+
+<Code>
+
+```cpp
+ListNode* removeNthFromEnd(ListNode* head, int n) {
+    ListNode dummy(0);
+    dummy.next = head;                 // without this, removing the HEAD is a special case
+    ListNode *fast = &dummy, *slow = &dummy;
+
+    for (int i = 0; i < n; ++i)        // open the gap: fast is n ahead of slow
+        fast = fast->next;
+
+    while (fast->next) {               // stop when fast is ON the last node, so
+        fast = fast->next;             // slow lands just BEFORE the target
+        slow = slow->next;
+    }
+
+    ListNode* doomed = slow->next;
+    slow->next = doomed->next;
+    delete doomed;
+
+    return dummy.next;                 // NOT head — head may be the node we deleted
+}
+```
+
+</Code>

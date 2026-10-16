@@ -1,0 +1,47 @@
+---
+title: Floyd's Cycle Detection
+order: 6
+difficulty: easy
+time: "O(n)"
+space: "O(1)"
+---
+
+Does the list loop back on itself? No visited set — `O(1)` space.
+
+<Example>
+
+```text
+1 -> 2 -> 3 -> 4
+     ^---------'      ->  true
+
+1 -> 2 -> 3 -> null   ->  false
+```
+
+</Example>
+
+<Hint>
+
+Slow and fast. If there is a cycle, both end up inside it and fast gains **exactly one step** on
+slow per iteration — so the gap shrinks by one each time and must reach zero. Fast cannot jump
+over slow.
+
+If there is no cycle, fast reaches null first and the loop ends.
+
+</Hint>
+
+<Code>
+
+```cpp
+bool hasCycle(ListNode* head) {
+    ListNode *slow = head, *fast = head;
+
+    while (fast && fast->next) {       // both guards needed: fast->next->next
+        slow = slow->next;
+        fast = fast->next->next;
+        if (slow == fast) return true; // gap closed ⇒ they are in a loop
+    }
+    return false;                      // fast ran off the end
+}
+```
+
+</Code>

@@ -46,6 +46,15 @@ export function Crux({ children, label = "Crux" }: { children: ReactNode; label?
   );
 }
 
+/** The one-line idea, hidden so the problem can still be attempted cold. */
+export function Hint({ children }: { children: ReactNode }) {
+  return (
+    <Reveal label="Hint" tone="crux">
+      {children}
+    </Reveal>
+  );
+}
+
 /** Alias for pages where the hidden part is a construction, not a trick. */
 export function Logic({ children }: { children: ReactNode }) {
   return (
@@ -256,6 +265,7 @@ export const mdxComponents: MDXComponents = {
   Example,
   UseWhen,
   Crux,
+  Hint,
   Logic,
   Code,
   Template,

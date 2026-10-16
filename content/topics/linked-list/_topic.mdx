@@ -1,0 +1,32 @@
+---
+title: Linked List
+slug: linked-list
+part: patterns
+order: 5
+oneLiner: "Ten problems. Every one is O(n) time and O(1) space."
+---
+
+## The node, and the two tricks
+
+```cpp
+struct ListNode {
+    int val;
+    ListNode* next = nullptr;
+    ListNode(int v) : val(v) {}
+};
+```
+
+Almost everything below is one of these two:
+
+**A dummy head.** `ListNode dummy(0); dummy.next = head;` — removes every "what if it's the first
+node" special case, because now there is always a node before the one you care about. Return
+`dummy.next`, never `head`.
+
+**Two pointers at an offset or at different speeds.** A gap of `n` finds the n-th from the end; a
+gap of `lenA - lenB` aligns two lists; speeds of 1 and 2 find the middle and detect cycles.
+
+<Note>
+`O(1) space` means no extra list and no array — it does **not** permit recursion, which costs
+`O(n)` stack. Where the natural solution is recursive (reverse in k-groups, flattening), the
+iterative version is the one given.
+</Note>

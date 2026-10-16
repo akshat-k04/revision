@@ -1,0 +1,65 @@
+---
+title: Starting Point of the Loop
+order: 9
+difficulty: medium
+time: "O(n)"
+space: "O(1)"
+---
+
+If the list has a cycle, return the node where it **begins**. Otherwise null.
+
+<Example>
+
+```text
+1 -> 2 -> 3 -> 4
+     ^---------'      ->  node 2
+```
+
+</Example>
+
+<Hint>
+
+Slow and fast to find a meeting point, then a length calculation.
+
+Call the distance from head to the cycle start `a`, from the start to the meeting point `b`, and
+the cycle length `c`.
+
+```text
+slow walked  a + b
+fast walked  2(a + b)       and fast is a whole number of laps ahead
+so           2(a + b) - (a + b) = a + b  is a multiple of c
+hence        a + b = kc      i.e.   a = kc - b
+```
+
+So walking `a` steps **from the meeting point** lands on `b + (kc - b) = kc`, which is the cycle
+start. And `a` steps from the head is also the cycle start, by definition.
+
+Therefore: reset one pointer to `head`, advance both **one step at a time**, and they meet exactly
+at the start. No lengths ever get measured.
+
+</Hint>
+
+<Code>
+
+```cpp
+ListNode* detectCycle(ListNode* head) {
+    ListNode *slow = head, *fast = head;
+
+    while (fast && fast->next) {
+        slow = slow->next;
+        fast = fast->next->next;
+
+        if (slow == fast) {            // meeting point, b into the cycle
+            ListNode* p = head;
+            while (p != slow) {        // ONE step each from here
+                p = p->next;
+                slow = slow->next;
+            }
+            return p;                  // a = kc - b makes them meet at the start
+        }
+    }
+    return nullptr;                    // no cycle
+}
+```
+
+</Code>
