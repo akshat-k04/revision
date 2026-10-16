@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getTopics, getTopic, getTopicNeighbours } from "@/lib/content";
+import { getTopics, getTopic, getTopicNeighbours, splitBody } from "@/lib/content";
 import { Mdx } from "@/lib/mdx";
 import { QuestionCard } from "@/components/question-card";
 
@@ -20,6 +20,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
   if (!topic) notFound();
 
   const { prev, next } = getTopicNeighbours(slug);
+  const segments = splitBody(topic.body);
 
   return (
     <main className="min-w-0 flex-1 px-1 py-9 lg:ml-6">
@@ -28,11 +29,31 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
         <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>
       </header>
 
-      {/* Rules + templates. Some topics have none — don't leave the gap. */}
-      {topic.body.trim() && (
-        <section className="prose-handbook prose mt-8 max-w-3xl">
-          <Mdx source={topic.body} />
-        </section>
+      {/* Prose sections and templates each get their own dark block; the
+          headings that introduce them stay light. */}
+      {segments.length > 0 && (
+        <div className="mt-8 max-w-3xl">
+          {segments.map((seg, i) => {
+            if (seg.kind === "template")
+              return <Mdx key={i} source={seg.source} />;
+
+            if (seg.kind === "heading")
+              return (
+                <div key={i} className="prose-handbook prose mt-8 max-w-none [&_h2]:mb-3">
+                  <Mdx source={seg.source} />
+                </div>
+              );
+
+            return (
+              <section
+                key={i}
+                className="content-dark prose-handbook prose my-4 max-w-none rounded-xl border border-border-base bg-bg px-5 py-1 [&_h2]:mt-5"
+              >
+                <Mdx source={seg.source} />
+              </section>
+            );
+          })}
+        </div>
       )}
 
       {topic.questions.length > 0 && (

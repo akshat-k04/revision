@@ -149,6 +149,63 @@ export function getTopicsByPart() {
   })).filter((g) => g.topics.length > 0);
 }
 
+/**
+ * A topic body mixes prose with <Template> blocks. Each wants different
+ * treatment on the page — prose sections and templates are dark blocks,
+ * bare section headings stay light — so split the source into pieces.
+ */
+export type BodySegment =
+  | { kind: "heading"; source: string }   // a lone "## X" — render light, no block
+  | { kind: "prose"; source: string }     // a section with real content — dark block
+  | { kind: "template"; source: string }; // <Template> — brings its own dark block
+
+/** Split on `## ` headings, ignoring any that sit inside a fenced code block. */
+function splitSections(markdown: string): string[] {
+  const lines = markdown.split("\n");
+  const out: string[] = [];
+  let current: string[] = [];
+  let inFence = false;
+
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) inFence = !inFence;
+
+    if (!inFence && /^##\s+/.test(line) && current.some((l) => l.trim())) {
+      out.push(current.join("\n"));
+      current = [];
+    }
+    current.push(line);
+  }
+  if (current.some((l) => l.trim())) out.push(current.join("\n"));
+  return out;
+}
+
+export function splitBody(body: string): BodySegment[] {
+  const out: BodySegment[] = [];
+
+  const pushProse = (chunk: string) => {
+    for (const section of splitSections(chunk)) {
+      const trimmed = section.trim();
+      if (!trimmed) continue;
+      // A section that is nothing but its heading introduces the blocks below
+      // it, so it reads better as a plain light label than as a dark slab.
+      const withoutHeadings = trimmed.replace(/^#{2,6}\s+.*$/gm, "").trim();
+      out.push({ kind: withoutHeadings ? "prose" : "heading", source: trimmed });
+    }
+  };
+
+  const re = /<Template[\s\S]*?<\/Template>/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(body)) !== null) {
+    pushProse(body.slice(last, m.index));
+    out.push({ kind: "template", source: m[0] });
+    last = m.index + m[0].length;
+  }
+  pushProse(body.slice(last));
+
+  return out;
+}
+
 export function getTopic(slug: string): Topic | undefined {
   return getTopics().find((t) => t.slug === slug);
 }

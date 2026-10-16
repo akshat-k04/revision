@@ -11,7 +11,10 @@ content** is dark, with the light page showing through between them:
 - light — page background, headings, prose, section labels, callouts
 - dark — the sidebar, each `<Template>`, each problem card, the complexity recap
 
-The rule is *boxed content is dark, connective text is light*. It works through `.content-dark`,
+The rule is *boxed content is dark, connective text is light*. A topic body mixes prose with
+`<Template>` blocks, so `splitBody()` in `lib/content.ts` cuts it into segments: each `##` section
+with real content becomes its own dark block, a section that is **only** a heading stays light
+(it introduces the blocks under it), and templates render as the blocks they already are. It works through `.content-dark`,
 which redefines the same token names (`--bg`, `--fg`, `--border`, …) on whichever element carries
 it. Components only ever reference those tokens, so none of them know a theme exists — to make
 something a dark block, add the class. To retune the dark, edit that one block in `globals.css`.
