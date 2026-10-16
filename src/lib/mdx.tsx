@@ -6,8 +6,9 @@ import rehypePrettyCode, { type Options as PrettyCodeOptions } from "rehype-pret
 import { mdxComponents } from "@/components/mdx";
 
 const prettyCodeOptions: PrettyCodeOptions = {
-  // Dual themes — CSS in globals.css picks one via --shiki-light / --shiki-dark.
-  theme: { light: "github-light", dark: "github-dark" },
+  // One dark theme for both modes: code is always a dark slab on a light page,
+  // which is the contrast that makes it findable while scrolling.
+  theme: "nord",
   defaultLang: "cpp",
   keepBackground: false,
 };

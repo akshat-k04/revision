@@ -11,7 +11,6 @@ export function QuestionCard({ question, index }: { question: Question; index: n
     <article
       id={question.slug}
       className="scroll-mt-20 rounded-xl border border-border-base bg-bg-raised p-5"
-      style={{ boxShadow: "var(--shadow-card)" }}
     >
       <header className="flex items-baseline gap-3">
         <span className="font-mono text-xs text-fg-faint">

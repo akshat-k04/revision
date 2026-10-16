@@ -9,9 +9,10 @@
    redefine tokens, never introduce new ones.
    --------------------------------------------------------------- */
 :root {
-  --bg: #fafbfc;
-  --bg-raised: #ffffff;
-  --bg-sunken: #f1f3f6;
+  --bg: #edeff2;          /* grey surround, so the white reading card is bounded */
+  --bg-raised: #ffffff;   /* the reading card itself */
+  --bg-sunken: #f1f3f6;   /* subtle fills: inline code, kbd, table headers */
+  --code-bg: #2c3e50;     /* fenced code — dark navy slab in BOTH themes */
   --fg: #15181d;
   --fg-muted: #474e5c;
   --fg-faint: #686f7e;
@@ -45,6 +46,7 @@
   --bg: #171b23;
   --bg-raised: #1e222c;
   --bg-sunken: #0a0c11;
+  --code-bg: #141a24;
   --fg: #eceef4;
   --fg-muted: #a4acbe;
   --fg-faint: #767e91;
@@ -78,6 +80,7 @@
   --color-bg: var(--bg);
   --color-bg-raised: var(--bg-raised);
   --color-bg-sunken: var(--bg-sunken);
+  --color-code-bg: var(--code-bg);
   --color-fg: var(--fg);
   --color-fg-muted: var(--fg-muted);
   --color-fg-faint: var(--fg-faint);
@@ -117,24 +120,8 @@ body {
   color: var(--fg);
 }
 
-/* ---------------------------------------------------------------
-   Shiki dual-theme code blocks (emitted by rehype-pretty-code).
-   --------------------------------------------------------------- */
-code[data-theme],
-code[data-theme] span {
-  color: var(--shiki-light);
-  background-color: var(--shiki-light-bg);
-}
-
-:root.dark code[data-theme],
-:root.dark code[data-theme] span {
-  color: var(--shiki-dark);
-  background-color: var(--shiki-dark-bg);
-}
-
 
 figure[data-rehype-pretty-code-figure] {
-  border: 1px solid var(--border-strong);
   border-radius: 0.5rem;
   overflow: hidden;
 }
@@ -142,7 +129,7 @@ figure[data-rehype-pretty-code-figure] {
 figure[data-rehype-pretty-code-figure] pre {
   padding: 0.9rem 0;
   overflow-x: auto;
-  background: var(--bg-sunken);
+  background: var(--code-bg);
   font-size: 0.8125rem;
   line-height: 1.7;
 }
@@ -161,8 +148,8 @@ figure[data-rehype-pretty-code-figure] code > [data-line] {
 /* Lines flagged with {1,4-6} in the fence meta — used to point at the
    line that actually carries the algorithm's invariant. */
 figure[data-rehype-pretty-code-figure] code > [data-highlighted-line] {
-  background: var(--accent-soft);
-  border-left-color: var(--accent);
+  background: rgb(255 255 255 / 0.07);
+  border-left-color: #88c0d0;
 }
 
 figure[data-rehype-pretty-code-figure] code[data-line-numbers] > [data-line]::before {
@@ -172,7 +159,7 @@ figure[data-rehype-pretty-code-figure] code[data-line-numbers] > [data-line]::be
   width: 1.5rem;
   margin-right: 1.25rem;
   text-align: right;
-  color: var(--fg-faint);
+  color: rgb(216 222 233 / 0.4);
 }
 
 /* ---------------------------------------------------------------
@@ -326,6 +313,5 @@ figure[data-rehype-pretty-code-figure] code[data-line-numbers] > [data-line]::be
 .prose-question figure[data-rehype-pretty-code-figure] {
   margin: 0;
   overflow: hidden;
-  border: 1px solid var(--border);
   border-radius: 0.5rem;
 }

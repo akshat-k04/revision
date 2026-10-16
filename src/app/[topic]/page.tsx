@@ -22,7 +22,7 @@ export default async function TopicPage({ params }: { params: Promise<{ topic: s
   const { prev, next } = getTopicNeighbours(slug);
 
   return (
-    <main className="min-w-0 flex-1 py-10 lg:px-8">
+    <main className="min-w-0 flex-1 rounded-xl border border-border-base bg-bg-raised px-6 py-9 sm:px-8 lg:my-6 lg:ml-8 lg:px-10">
       <header className="max-w-3xl">
         <h1 className="text-2xl font-semibold tracking-tight">{topic.title}</h1>
         <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>

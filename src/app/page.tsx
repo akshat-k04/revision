@@ -9,7 +9,7 @@ export default function HomePage() {
   );
 
   return (
-    <main className="min-w-0 flex-1 py-10 lg:pl-8">
+    <main className="min-w-0 flex-1 rounded-xl border border-border-base bg-bg-raised px-6 py-9 sm:px-8 lg:my-6 lg:ml-8 lg:px-10">
       <h1 className="text-2xl font-semibold tracking-tight">Pick a topic</h1>
       <p className="mt-2 max-w-xl text-sm text-fg-muted">
         Rules and a template at the top, then problems to attempt from memory — the crux and the
@@ -33,8 +33,7 @@ export default function HomePage() {
                 <li key={topic.slug}>
                   <Link
                     href={`/${topic.slug}/`}
-                    className="group block h-full rounded-xl border border-border-base bg-bg-raised p-4 transition-colors hover:border-border-strong"
-                    style={{ boxShadow: "var(--shadow-card)" }}
+                    className="group block h-full rounded-xl border border-border-base bg-bg-raised p-4 transition-colors hover:border-border-strong hover:bg-bg-sunken/40"
                   >
                     <div className="flex items-baseline justify-between gap-3">
                       <h3 className="font-semibold tracking-tight group-hover:text-accent">
