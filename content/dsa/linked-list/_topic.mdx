@@ -6,7 +6,7 @@ order: 5
 oneLiner: "Ten problems. Every one is O(n) time and O(1) space."
 ---
 
-## The node, and the two tricks
+## The node
 
 ```cpp
 struct ListNode {
@@ -16,14 +16,49 @@ struct ListNode {
 };
 ```
 
-Almost everything below is one of these two:
+## The toolkit
 
-**A dummy head.** `ListNode dummy(0); dummy.next = head;` — removes every "what if it's the first
-node" special case, because now there is always a node before the one you care about. Return
+Almost every linked-list problem is one of these, or two of them glued together. Read the problem,
+then ask which one it is.
+
+**1. Fixed gap — the difference between two pointers never changes.** Move one pointer `k` ahead,
+then move both together; the gap stays `k`, so when the front one hits the end the back one is
+exactly where you want it.
+- n-th from the end: gap `n`.
+- Intersection: gap `lenA - lenB`. Or the no-counting version: when a pointer falls off its list,
+  restart it at the **other** list's head. Both then walk `lenA + lenB` and meet at the junction.
+
+**2. Fast and slow — different speeds.** Speeds 1 and 2: when fast reaches the end, slow is at the
+middle; if there is a cycle, they meet inside it. Reset one to `head` and step both by 1 — they meet
+at the cycle's start.
+
+**3. Interleave — store a relative reference in the list itself.** When every node needs a link to
+"its partner" (a clone, a node in a second list), weave the partner in right after it:
+`A → A' → B → B' → …`. Now the partner of `x` is just `x->next`, with no hash map, so space is `O(1)`.
+Fix up the links, then unweave.
+
+```cpp
+// Copy List with Random Pointer, O(1) extra space
+Node* copyRandomList(Node* head) {
+    for (Node* x = head; x; x = x->next->next) {          // 1. weave: A A' B B' ...
+        Node* c = new Node(x->val);
+        c->next = x->next;
+        x->next = c;
+    }
+    for (Node* x = head; x; x = x->next->next)            // 2. clone's random = original's
+        if (x->random) x->next->random = x->random->next; //    random's clone, one hop away
+    Node dummy(0), *t = &dummy;
+    for (Node* x = head; x; x = x->next) {                // 3. unweave, restoring the original
+        t = t->next = x->next;
+        x->next = x->next->next;
+    }
+    return dummy.next;
+}
+```
+
+**4. Dummy head.** `ListNode dummy(0); dummy.next = head;` removes every "what if it's the first
+node" special case, because there is always a node before the one you care about. Return
 `dummy.next`, never `head`.
-
-**Two pointers at an offset or at different speeds.** A gap of `n` finds the n-th from the end; a
-gap of `lenA - lenB` aligns two lists; speeds of 1 and 2 find the middle and detect cycles.
 
 <Note>
 `O(1) space` means no extra list and no array — it does **not** permit recursion, which costs
