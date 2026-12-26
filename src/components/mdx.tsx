@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
 import type { MDXComponents } from "mdx/types";
+import { KafkaCluster } from "@/components/kafka-cluster";
+import { Flow, Step, Breaks, Sequence, Msg, Event, Cluster, Broker, R } from "@/components/diagrams";
 
 /* ------------------------------------------------------------------ *
  * Reveals — nothing on a question card is visible until asked for.
@@ -274,4 +276,14 @@ export const mdxComponents: MDXComponents = {
   Fails,
   Fail,
   Note,
+  Flow,
+  Step,
+  Breaks,
+  Sequence,
+  Msg,
+  Event,
+  Cluster,
+  Broker,
+  R,
+  KafkaCluster,
 };

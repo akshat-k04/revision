@@ -39,7 +39,8 @@ export interface Question {
   topicSlug: string;
   subjectSlug: string;
   title: string;
-  difficulty: Difficulty;
+  /** Absent on non-DSA cards (Kafka etc.), which have no difficulty or complexity. */
+  difficulty?: Difficulty;
   time: string;
   space: string;
   order: number;
@@ -110,7 +111,7 @@ function loadQuestions(subjectSlug: string, topicSlug: string): Question[] {
         topicSlug,
         subjectSlug,
         title: String(data.title ?? file),
-        difficulty: (data.difficulty as Difficulty) ?? "medium",
+        difficulty: data.difficulty as Difficulty | undefined,
         time: String(data.time ?? "—"),
         space: String(data.space ?? "—"),
         order: Number(data.order ?? 999),

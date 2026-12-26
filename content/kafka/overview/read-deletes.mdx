@@ -1,0 +1,12 @@
+---
+title: Does Kafka delete a message once it has been consumed?
+order: 2
+---
+
+Group A has read and committed everything in `orders`. Is the data still there for Group B?
+
+<Crux label="Answer">
+Yes. Reading only moves the reader's own offset. Records are removed by **retention** — time or
+size, on whole segments — regardless of who has read them. That is the difference from a queue, and
+it is what makes replay and many independent groups possible.
+</Crux>

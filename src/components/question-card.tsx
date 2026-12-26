@@ -21,7 +21,7 @@ export function QuestionCard({ question, index }: { question: Question; index: n
             {question.title}
           </a>
         </h3>
-        <DifficultyTag level={question.difficulty} />
+        {question.difficulty && <DifficultyTag level={question.difficulty} />}
       </header>
 
       <div className="prose-question mt-3 text-[15px] sm:pl-8">

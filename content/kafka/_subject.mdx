@@ -3,4 +3,21 @@ title: Kafka
 slug: kafka
 order: 2
 oneLiner: "Brokers, partitions, consumer groups, and what actually guarantees ordering."
+itemsLabel: Topics
+parts:
+  - id: map
+    title: The map
+    blurb: Every component in one picture, and the path a message takes.
+  - id: write
+    title: Write path
+    blurb: How a record gets from your code into a partition.
+  - id: broker
+    title: Inside the broker
+    blurb: Storage, replication, and who coordinates the cluster.
+  - id: read
+    title: Read path
+    blurb: Offsets, consumer groups, and rebalancing.
+  - id: guarantees
+    title: Guarantees
+    blurb: Where loss and duplicates come from, and what stops them.
 ---

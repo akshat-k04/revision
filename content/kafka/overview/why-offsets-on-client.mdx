@@ -1,0 +1,21 @@
+---
+title: Why doesn't the partition leader just remember each consumer's position?
+order: 3
+---
+
+Every `Fetch` carries the offset to read from. Wouldn't it be simpler for the leader to remember it?
+
+<Crux label="Answer">
+Many groups read the same partition, each at a different place — Group A at 100, Group B at 103.
+The leader would have to keep a position per group per partition, update it on every fetch, and
+replicate it so a new leader knew it too.
+
+Kafka splits the job instead:
+
+- the **consumer** holds its current position in memory and sends it with every fetch, so the leader
+  stays stateless about readers;
+- the **coordinator** stores the **committed** offset — the durable checkpoint used after a restart or
+  a rebalance — in `__consumer_offsets`, replicated like any other data.
+
+Position is fast and disposable; committed is slow and durable. Two jobs, two owners.
+</Crux>

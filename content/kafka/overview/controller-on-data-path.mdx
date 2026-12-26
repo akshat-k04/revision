@@ -1,0 +1,14 @@
+---
+title: Does every message pass through the controller or the coordinator?
+order: 1
+---
+
+A producer sends 100k records/sec to a 3-broker cluster. Which brokers do those records touch?
+
+<Crux label="Answer">
+Only the **leaders of the partitions** being written (and then their followers, which pull copies).
+The controller decides *who* leads each partition and is otherwise off the path. The group
+coordinator handles membership and committed offsets for consumers — small requests, not records.
+
+If either sat on the data path, one machine would cap the whole cluster's throughput.
+</Crux>
