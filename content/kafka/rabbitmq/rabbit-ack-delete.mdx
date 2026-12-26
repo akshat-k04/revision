@@ -1,0 +1,10 @@
+---
+title: A new service wants yesterday's messages from a RabbitMQ queue. Can it have them?
+order: 2
+---
+
+<Crux label="Answer">
+No. In a classic or quorum queue a message is deleted once a consumer acknowledges it, and a queue
+only receives messages published after it was bound. Messages already consumed are gone. Replay needs
+a log — Kafka, or a RabbitMQ Stream.
+</Crux>
