@@ -1,0 +1,162 @@
+---
+title: Storage
+slug: storage
+part: broker
+order: 4
+itemsLabel: Questions
+oneLiner: "Append-only files, the OS page cache, sparse indexes, and deletion by whole segment."
+---
+
+## What a partition looks like on disk
+
+Each partition replica is a directory on its broker. The log inside is split into **segments**, each a
+set of files named after the **first offset** it holds:
+
+```text
+/var/kafka/data/orders-1/
+  00000000000000000000.log         records, offsets 0 – 41 999          (closed)
+  00000000000000000000.index       offset → byte position in that .log
+  00000000000000000000.timeindex   timestamp → offset
+  00000000000000042000.log         offsets 42 000 – 83 211              (closed)
+  00000000000000042000.index
+  00000000000000042000.timeindex
+  00000000000000083212.log         offsets 83 212 → …                    (ACTIVE: appends go here)
+  00000000000000083212.index
+  00000000000000083212.timeindex
+  leader-epoch-checkpoint          which leader epoch started at which offset
+```
+
+Only the **active** segment is ever written. Every other file is immutable.
+
+## Why it is fast
+
+**Append-only means sequential I/O.** Disks — spinning or SSD — are far faster writing one long
+stream than updating scattered places. Kafka never updates a record in place, so every write is an
+append to the end of one file.
+
+**The OS page cache is the cache.** Kafka writes to the file and lets the operating system keep recent
+pages in RAM. It deliberately avoids its own in-process cache:
+
+- no duplicate copy of the data in the JVM heap, and no garbage-collector pressure from it;
+- the cache **survives a broker restart** — it belongs to the OS, not the process;
+- consumers that are caught up read data written moments ago, which is still in the page cache — they
+  hit RAM, not disk.
+
+**Records leave the way they arrived.** The broker stores the producer's batch byte-for-byte (still
+compressed) and serves the same bytes to consumers. No decoding, no re-encoding.
+
+**Zero-copy.** To serve a fetch, the broker can ask the OS to send file bytes straight to the socket
+(`sendfile`), without copying them into the broker process first. With TLS this is lost — encryption
+has to happen in the process.
+
+**No `fsync` per write.** Kafka does not force each write to the physical disk. Durability comes from
+**replication**: a record acknowledged with `acks=all` sits in the page cache of several machines, and
+losing all of them at once is the failure Kafka is designed around.
+
+## Segments: why the log is split
+
+- **Deletion is cheap.** Retention removes a whole old segment file — one file delete — instead of
+  rewriting a huge file to cut records out of its start.
+- **Indexes stay small.** Each segment has its own small index.
+- **Crash recovery is bounded.** After an unclean shutdown only segments since the last checkpoint
+  are re-scanned.
+
+A new segment is **rolled** when the active one reaches `segment.bytes` (1 GB) or has been open
+`segment.ms` (7 days), whichever comes first.
+
+## Index files: finding offset 1025
+
+A consumer asks for offset 1025. Scanning the log from the start would be absurd. But indexing every
+record would make the index almost as large as the log.
+
+So the offset index is **sparse**: an entry roughly every `index.interval.bytes` (4 KB) of log. It
+is small enough to be memory-mapped, and it answers "where approximately", with a short scan finishing
+the job.
+
+<Flow title="Read offset 1025">
+  <Step actor="Broker" title="Pick the segment">
+    Segment base offsets are kept sorted in memory. Binary search: 1025 falls in the segment starting at
+    1000.
+  </Step>
+  <Step actor="Broker" title="Look up the sparse index">
+    `.index` has 1000 → byte 0, 1010 → 500, **1020 → 1000**, 1030 → 1500. Binary search gives the
+    greatest entry ≤ 1025: offset 1020 at byte 1000.
+  </Step>
+  <Step actor="Broker" title="Seek and scan forward">
+    Seek to byte 1000 in the `.log` and read forward batch by batch until offset 1025. At most ~4 KB to
+    skip.
+  </Step>
+</Flow>
+
+The **time index** maps timestamps to offsets the same way. It answers "give me the first offset at or
+after 09:00" — used by `offsetsForTimes` and by "reset this group to yesterday" tooling.
+
+## Retention: deleting by time or size
+
+Records are deleted by policy, **never because someone read them**.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `retention.ms` | 7 days | a segment can go once its **newest** record is older than this |
+| `retention.bytes` | unlimited | per **partition**: delete oldest segments while the partition is larger |
+
+Retention works on **whole closed segments**, which has consequences:
+
+- **Records outlive their retention.** A segment is deleted only when its *newest* record has
+  expired, so its oldest records can be up to one segment-lifetime older.
+- **The active segment is never deleted.** On a quiet topic with a 7-day `segment.ms`, a "1-hour
+  retention" can keep data for days. Lower `segment.ms` too if you need retention to bite.
+- **Cleanup is periodic**, every `log.retention.check.interval.ms` (5 min).
+
+### Changing retention after creation
+
+Yes, at any time and without a restart — it's a dynamic topic config:
+
+```text
+kafka-configs.sh --bootstrap-server b1:9092 --alter \
+  --entity-type topics --entity-name orders --add-config retention.ms=86400000
+```
+
+Shrinking it does **not** delete anything immediately. On the next check, closed segments now past the
+limit are deleted. Records still in the active segment wait for it to roll. Producers and consumers are
+unaffected; the deletes are just file removals.
+
+## Compaction: keep the latest per key
+
+For a topic that represents **state** — the latest address per user, the latest price per product — old
+values for a key are noise, but the latest must be kept forever. `cleanup.policy=compact` does that.
+
+```text
+before   offset  0     1     2     3     4     5
+         key     u1    u2    u1    u3    u1    u2
+         value   A     B     C     D     E     null   ← tombstone: delete u2
+
+after    offset  3     4     5
+         key     u3    u1    u2
+         value   D     E     null      (the tombstone is itself removed after delete.retention.ms)
+```
+
+How it works and what it promises:
+
+- A background **cleaner** rewrites closed segments, keeping only each key's latest record. It runs
+  when enough of the log is "dirty" (uncompacted). It is **asynchronous** — a consumer may still see
+  several values for a key.
+- **Offsets never change.** Compaction leaves gaps; it never renumbers.
+- **Order is preserved** for the records that remain.
+- The **active segment is never compacted.**
+- A **tombstone** (key with a `null` value) deletes the key. It is kept for `delete.retention.ms` (1 day)
+  so consumers that are behind still see the delete.
+- `cleanup.policy=compact,delete` compacts **and** drops anything older than retention.
+
+`__consumer_offsets` is a compacted topic: only each group's latest committed offset per partition
+matters.
+
+## Failure cases
+
+| What happens | Why | You see | Protection |
+| --- | --- | --- | --- |
+| **Disk full** | retention too long for traffic | the broker takes that log directory offline; its partitions fail over | alert on disk usage; size retention for peak traffic |
+| **Unclean shutdown** | power loss mid-write | slow restart while recent segments are re-scanned and indexes rebuilt; a torn last batch is truncated | replicas hold the data; RF ≥ 3 |
+| **Consumer reads a deleted offset** | lag outgrew retention | `OFFSET_OUT_OF_RANGE`, then `auto.offset.reset` jumps — **silently skipping data** with `latest` | alert on lag vs retention |
+| **Retention "doesn't work"** | quiet topic, data still in the active segment | old data still present | lower `segment.ms` |
+| **Compacted topic keeps duplicates** | cleaner hasn't run; active segment untouched | multiple values per key | consumers must apply "last wins" themselves |

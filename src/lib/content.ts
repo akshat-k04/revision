@@ -39,7 +39,8 @@ export interface Question {
   topicSlug: string;
   subjectSlug: string;
   title: string;
-  difficulty: Difficulty;
+  /** Absent on non-DSA cards (Kafka etc.), which have no difficulty or complexity. */
+  difficulty?: Difficulty;
   time: string;
   space: string;
   order: number;
@@ -110,7 +111,7 @@ function loadQuestions(subjectSlug: string, topicSlug: string): Question[] {
         topicSlug,
         subjectSlug,
         title: String(data.title ?? file),
-        difficulty: (data.difficulty as Difficulty) ?? "medium",
+        difficulty: data.difficulty as Difficulty | undefined,
         time: String(data.time ?? "—"),
         space: String(data.space ?? "—"),
         order: Number(data.order ?? 999),
@@ -122,6 +123,9 @@ function loadQuestions(subjectSlug: string, topicSlug: string): Question[] {
 
 function loadTopics(subjectSlug: string): Topic[] {
   return dirsIn(path.join(CONTENT_ROOT, subjectSlug))
+    // A folder becomes a topic only once it has its _topic.mdx — an empty
+    // folder created ahead of its content must not break the whole site.
+    .filter((slug) => fs.existsSync(path.join(CONTENT_ROOT, subjectSlug, slug, TOPIC_FILE)))
     .map((slug) => {
       const { data, content } = read(path.join(CONTENT_ROOT, subjectSlug, slug, TOPIC_FILE));
       return {

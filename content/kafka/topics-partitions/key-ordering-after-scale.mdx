@@ -1,0 +1,17 @@
+---
+title: You add partitions to a keyed topic. What breaks?
+order: 2
+---
+
+`payments` has 6 partitions, keyed by `accountId`. You raise it to 12. Consumers process each account's
+events strictly in order. What goes wrong, and for how long?
+
+<Crux label="Answer">
+`hash(accountId) % 6` and `% 12` differ for about half the keys, so those accounts' **new** events go to
+a new partition while their **old**, not-yet-consumed events sit in the old one. Two consumers can now
+process one account concurrently, in either order.
+
+It lasts until the old partition's backlog for those keys drains. To avoid it: pause producers and
+drain before resizing, or create a new topic with the new count and cut over — or size generously at
+creation, since partitions can never be removed.
+</Crux>

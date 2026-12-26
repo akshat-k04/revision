@@ -25,6 +25,8 @@ export function SubjectBody({ subject }: { subject: Subject }) {
   const problems = subject.topics.reduce((n, t) => n + t.questions.length, 0);
   const templates = subject.topics.reduce((n, t) => n + t.templates.length, 0);
   const empty = subject.topics.length === 0;
+  // "problems" for DSA, "questions" for Kafka — whatever the topics call their cards.
+  const itemWord = (subject.topics.find((t) => t.questions.length)?.itemsLabel ?? "Problems").toLowerCase();
 
   return (
     <main className="min-w-0 flex-1 px-1 py-9 lg:ml-6">
@@ -37,12 +39,16 @@ export function SubjectBody({ subject }: { subject: Subject }) {
             <span>
               <span className="text-fg">{subject.topics.length}</span> topics
             </span>
-            <span>
-              <span className="text-fg">{templates}</span> templates
-            </span>
-            <span>
-              <span className="text-fg">{problems}</span> problems
-            </span>
+            {templates > 0 && (
+              <span>
+                <span className="text-fg">{templates}</span> templates
+              </span>
+            )}
+            {problems > 0 && (
+              <span>
+                <span className="text-fg">{problems}</span> {itemWord}
+              </span>
+            )}
             <span className="ml-auto">
               <kbd className="rounded border border-border-base bg-bg-sunken px-1">⌘K</kbd> to jump
               anywhere

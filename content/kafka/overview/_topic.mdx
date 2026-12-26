@@ -1,0 +1,201 @@
+---
+title: Kafka in One Picture
+slug: overview
+part: map
+order: 1
+itemsLabel: Questions
+oneLiner: "A replicated, append-only log. Every component exists to write it, copy it, or read it."
+---
+
+## Why Kafka exists
+
+Start with services calling each other directly. Order service calls inventory, payments and
+notifications. Three problems:
+
+- **Coupling.** Adding an analytics service means changing the order service.
+- **Availability chains.** If notifications is down, the order service must retry, buffer, or fail.
+- **Speed mismatch.** A spike of 50k orders/min hits every downstream service at that rate.
+
+A **message queue** fixes the coupling: the order service drops a message in the middle, and
+consumers pick it up when they can. But a classic queue **deletes a message once it is consumed**.
+So only one consumer gets each message, and nothing can be read twice.
+
+Kafka's answer is a **log**: an append-only file. Writers only ever add to the end. Each reader keeps
+its own bookmark — the **offset** — into the log. Reading moves *your* bookmark; it deletes nothing.
+
+| | Queue | Kafka log |
+| --- | --- | --- |
+| After a message is read | removed | stays, until retention removes it |
+| Many independent readers | need one copy per reader | all read the same log, each at its own offset |
+| Replay yesterday's events | impossible | move the offset back |
+| Who tracks progress | the broker, per message | the reader, one number per partition |
+
+Everything else in Kafka exists to make that log **big** (split it), **safe** (copy it), and
+**shared** (many readers coordinating over it).
+
+## Two planes: data and control
+
+The most common wrong picture is that requests flow *through* the controller or the coordinator.
+They don't. There are two separate planes:
+
+- **Data plane** — `Produce` and `Fetch`. Clients talk **directly to the leader of each partition**.
+  This is where the volume is.
+- **Control plane** — who leads what (controller), who owns which partition in a group, and where
+  each group has got to (coordinator). Small, infrequent requests.
+
+<KafkaCluster />
+
+Things to try: kill **Broker 2** (it leads a partition, leads the coordinator's partition, and is a
+bootstrap server — all three roles move or degrade at once). Kill **two controllers** to lose the
+quorum, then kill a broker and see that nobody can elect its replacement. Switch to **combined mode**
+and kill a node to see one crash take out a broker and a voter together.
+
+Every role above is **a broker doing an extra job**, never a separate kind of server — except
+controller-only nodes, which are deliberately kept off the data path.
+
+## The components
+
+Everything in the map above, defined once. Later pages go deep on one component at a time.
+
+| Component | What it is | Why it has to exist |
+| --- | --- | --- |
+| **Record** | key, value, timestamp, headers | The key decides the partition — and so the order. |
+| **Topic** | a name for a stream, e.g. `orders` | A logical label only. Nothing is stored "in a topic". |
+| **Partition** | one ordered, append-only log; every record gets an **offset** in it | One log on one disk cannot scale. A topic is split into N partitions that live on different machines. Order is kept **only inside a partition**. |
+| **Broker** | a Kafka server; stores partition replicas on its disk | The machines the partitions are spread across. |
+| **Replica** | a copy of a partition; one **leader**, the rest **followers** | A disk can die. RF = 3 means three copies on three brokers. Reads and writes go to the leader; followers copy it. |
+| **ISR** | in-sync replicas — the followers caught up with the leader | Only these are safe to promote, and `acks=all` waits for exactly these. |
+| **Controller** | the metadata brain (a Raft quorum in KRaft mode) | Someone must decide who leads each partition, and re-decide when a broker dies. |
+| **Producer** | client library in your service | Picks the partition, batches records, sends them to the partition leader. |
+| **Consumer** | client library in your service | **Pulls** records from partition leaders, starting at an offset it supplies. |
+| **Consumer group** | consumers sharing a `group.id` | Splits the partitions among its members: each partition has exactly one owner in the group. |
+| **Group coordinator** | one broker, chosen per group | Tracks who is in the group, runs rebalances, and stores the group's **committed offsets**. |
+| `__consumer_offsets` | an internal Kafka topic | Where committed offsets are stored — so they are replicated like any other data. |
+
+How a group finds its coordinator is worth knowing: `hash(group.id) % 50` picks one partition of
+`__consumer_offsets` (50 partitions by default), and **whichever broker leads that partition is the
+coordinator**. No election, no extra state — it reuses partition leadership.
+
+## Bootstrap servers
+
+"Bootstrap server" is not a role a broker has. It is a **client setting**: `bootstrap.servers` is the
+list of addresses your client dials **first**, and only first.
+
+Why any broker will do: every broker keeps a full copy of the cluster metadata (in KRaft, brokers
+follow the controllers' metadata log). So any broker can answer the client's first question —
+*which brokers exist, and who leads each partition?*
+
+<Flow title="What bootstrap.servers is used for">
+  <Step actor="Client" title="Dial an address from the list">
+    Tries them until one answers. Only these few addresses need to be known up front.
+  </Step>
+  <Step actor="Any broker" title="Return the full metadata">
+    Every broker's address (its `advertised.listeners`) and the leader of every partition.
+  </Step>
+  <Step actor="Client" title="Talk to leaders directly from now on">
+    The bootstrap list is done. Later metadata refreshes go to any broker the client already knows.
+    <Breaks>The metadata returns `advertised.listeners`, not the address you dialled. If a broker advertises an internal hostname (common in Docker and Kubernetes), bootstrap succeeds and the very next connection fails.</Breaks>
+  </Step>
+</Flow>
+
+How to choose the list:
+
+- **List 2–3 brokers**, or a DNS name that resolves to several. Listing every broker is unnecessary; listing
+  one makes that broker a single point of failure — but only for **starting** clients.
+- **Never controller-only nodes.** They have no client listener and serve no client requests.
+- If **every** listed address is down, new clients cannot start even though other brokers are healthy.
+  Running clients are unaffected: they already know the whole cluster.
+
+## Life of a message
+
+One record, from `send()` to the consumer committing it. Each hop is a page of its own later; the red
+boxes are what can go wrong at that hop.
+
+<Flow title="orders · key = order-101">
+  <Step actor="Producer" title="Learn the layout">
+    On start-up the client asks **any** broker for metadata: topic → partitions → current leader of each.
+    It caches this.
+    <Breaks>The cache goes stale when leadership moves. The send fails with `NOT_LEADER_OR_FOLLOWER`; the client refreshes metadata and retries. Harmless.</Breaks>
+  </Step>
+  <Step actor="Producer" title="Pick a partition, then batch">
+    `hash(key) % partitions` → P1. The record waits in an in-memory batch for P1, so that many records
+    travel in one request.
+    <Breaks>The process dies with records still in the batch: they were never sent, so they are simply gone. `send()` returning is **not** delivery.</Breaks>
+  </Step>
+  <Step actor="Producer → Leader" title="Produce request">
+    The batch goes straight to P1's leader, Broker 2.
+    <Breaks>The request or its reply is lost. The producer retries — and without idempotence, the leader writes the batch **twice**.</Breaks>
+  </Step>
+  <Step actor="Leader" title="Append and assign an offset">
+    Broker 2 appends the batch to the end of P1's log and gives each record the next offset.
+    It is in the OS page cache, not necessarily on disk yet.
+    <Breaks>The leader dies right now: nothing else has a copy. Whether the producer was told "success" depends on `acks`.</Breaks>
+  </Step>
+  <Step actor="Followers" title="Copy from the leader">
+    Followers **pull** from the leader, exactly like a consumer does. When every ISR member has a record,
+    the leader moves the **high watermark** past it — only records below the high watermark are visible
+    to consumers.
+    <Breaks>A follower falls behind and is dropped from the ISR. If the ISR shrinks below `min.insync.replicas`, `acks=all` writes are refused.</Breaks>
+  </Step>
+  <Step actor="Leader → Producer" title="Acknowledge">
+    When depends on `acks`: `0` — never waits; `1` — after the leader's own append; `all` — after every ISR member has it.
+    <Breaks>`acks=1` and the leader dies before a follower copied it: the producer was told "success", and the record is lost.</Breaks>
+  </Step>
+  <Step actor="Consumer" title="Join the group, find the starting offset">
+    The coordinator assigns P1 to this consumer. The consumer asks the coordinator for the group's
+    committed offset on P1.
+    <Breaks>No committed offset yet (new group): `auto.offset.reset` decides — `earliest` reads everything, `latest` skips to new records only.</Breaks>
+  </Step>
+  <Step actor="Consumer → Leader" title="Fetch from that offset">
+    The consumer asks P1's leader for records starting **at an offset it sends**. The leader keeps no
+    per-consumer position.
+    <Breaks>The consumer is so far behind that retention deleted the records first: the offset no longer exists, and `auto.offset.reset` kicks in — silently skipping data.</Breaks>
+  </Step>
+  <Step actor="Consumer → Coordinator" title="Process, then commit">
+    After processing, the consumer tells the coordinator "next offset to read is N". This is stored in
+    `__consumer_offsets`.
+    <Breaks>Crash after processing but before committing → the next owner reprocesses (duplicate). Commit before processing, then crash → never processed (loss).</Breaks>
+  </Step>
+</Flow>
+
+## The same journey, as requests
+
+<Sequence title="Requests on the wire (acks=all)" actors="Producer, Leader B2, Follower B3, Coordinator, Consumer">
+  <Msg from="Producer" to="Leader B2">Produce(orders-1, batch)</Msg>
+  <Msg from="Leader B2" to="Leader B2">append at offset 42</Msg>
+  <Msg from="Follower B3" to="Leader B2">Fetch(offset 42)</Msg>
+  <Msg from="Leader B2" to="Follower B3" reply>record 42</Msg>
+  <Msg from="Follower B3" to="Leader B2">Fetch(offset 43)</Msg>
+  <Msg from="Leader B2" to="Leader B2">all ISR have 42 → high watermark = 43</Msg>
+  <Msg from="Leader B2" to="Producer" reply>ack: offset 42</Msg>
+  <Msg from="Consumer" to="Coordinator">OffsetFetch(group, orders-1)</Msg>
+  <Msg from="Coordinator" to="Consumer" reply>committed = 42</Msg>
+  <Msg from="Consumer" to="Leader B2">Fetch(offset 42)</Msg>
+  <Msg from="Leader B2" to="Consumer" reply>record 42</Msg>
+  <Msg from="Consumer" to="Consumer">process</Msg>
+  <Msg from="Consumer" to="Coordinator">OffsetCommit(43)</Msg>
+</Sequence>
+
+Two details in this picture carry most of Kafka's design:
+
+- **The follower's next fetch is its acknowledgement.** When Follower B3 asks for offset 43, the leader
+  learns B3 has everything up to 42. There is no separate "I've got it" message — replication is just
+  consumption.
+- **The commit says 43, not 42.** A committed offset means "the next record to read", so a restart
+  resumes at exactly the first unprocessed record.
+
+## Failure map
+
+Where to look when something goes wrong. Every row is covered in depth on its own page.
+
+| Hop | What goes wrong | You see | What protects you |
+| --- | --- | --- | --- |
+| Producer buffer | process dies before the batch is sent | records missing, no error anywhere | flush on shutdown; treat the delivery callback, not `send()`, as success |
+| Produce request | reply lost, producer retries | duplicate records | idempotent producer |
+| Leader append | leader dies before followers copy | acked record missing after failover | `acks=all` + `min.insync.replicas=2` |
+| Replication | followers fall behind | ISR shrinks; `NOT_ENOUGH_REPLICAS` errors | healthy brokers; alert on under-replicated partitions |
+| Leadership | leader broker dies | brief `NOT_LEADER_OR_FOLLOWER`, then recovery | controller elects a new leader from the ISR |
+| Consumer start | no committed offset | reads from the start, or skips to the end | set `auto.offset.reset` deliberately |
+| Consumer fetch | lag outgrows retention | data silently skipped | alert on lag; size retention for the worst outage |
+| Commit | crash between process and commit | duplicates, or losses if committed early | commit after processing; make processing idempotent |
+| Group | members keep leaving and rejoining | throughput drops, lag climbs | keep each poll loop short; cooperative rebalancing |

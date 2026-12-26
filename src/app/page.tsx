@@ -29,6 +29,7 @@ export default function HomePage() {
         {subjects.map((subject) => {
           const templates = subject.topics.reduce((n, t) => n + t.templates.length, 0);
           const problems = subject.topics.reduce((n, t) => n + t.questions.length, 0);
+          const itemWord = (subject.topics.find((t) => t.questions.length)?.itemsLabel ?? "Problems").toLowerCase();
           // Flatten in DISPLAY order — `order` is per-part, so reading
           // subject.topics directly interleaves the parts.
           const ordered = getPartGroups(subject).flatMap((g) => g.topics);
@@ -71,7 +72,7 @@ export default function HomePage() {
                   <p className="mt-4 border-t border-border-base pt-3 font-mono text-[11px] text-fg-faint">
                     {subject.topics.length} topics
                     {templates > 0 && ` · ${templates} templates`}
-                    {problems > 0 && ` · ${problems} problems`}
+                    {problems > 0 && ` · ${problems} ${itemWord}`}
                   </p>
                 )}
               </Link>

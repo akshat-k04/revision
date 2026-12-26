@@ -1,0 +1,130 @@
+---
+title: Controller and Metadata
+slug: controller
+part: broker
+order: 6
+itemsLabel: Questions
+oneLiner: "Metadata is itself a replicated log. The active controller is the only writer; everyone else follows it."
+---
+
+## What the controller owns
+
+The cluster needs one authority for facts that every node must agree on:
+
+- which brokers exist and are alive;
+- which topics and partitions exist, and where each replica lives;
+- **who leads each partition**, its leader epoch, and its ISR;
+- topic and broker configs, ACLs, quotas.
+
+The controller owns these facts and **nothing on the data path**. It never sees a produced record.
+
+## Metadata is a log too
+
+In KRaft mode (the only mode since Kafka 4.0) the metadata is stored the way Kafka stores everything:
+as an append-only log, an internal single-partition topic called `__cluster_metadata`. Every change —
+"broker 3 registered", "orders-1 leader is now B3, epoch 8", "ISR of orders-1 is [B2,B3]" — is one record.
+
+- **Controller voters** (3 or 5 nodes) replicate this log using the **Raft** consensus protocol. A record
+  is committed once a **majority** of voters has it.
+- The **active controller** is the Raft leader: the only node that appends to the log.
+- **Standby controllers** replicate it and are ready to take over.
+- **Brokers** are not voters; they **fetch** the log from the active controller — the same pull model
+  as followers and consumers — and apply each record to their in-memory copy of the metadata.
+- The log is periodically **snapshotted**, so a new or returning node loads a snapshot plus the recent
+  tail instead of replaying history.
+
+Because every broker holds a full, current copy of the metadata, **any broker can answer a client's
+Metadata request** — which is why any broker can be a bootstrap server.
+
+## Liveness: how a dead broker is noticed
+
+<Flow title="A broker dies">
+  <Step actor="Broker" title="Heartbeats stop">
+    Every broker sends `BrokerHeartbeat` to the active controller every `broker.heartbeat.interval.ms`
+    (2 s).
+  </Step>
+  <Step actor="Active controller" title="Fence it">
+    No heartbeat for `broker.session.timeout.ms` (9 s): the broker is **fenced** — recorded as not
+    eligible to lead or be in any ISR.
+  </Step>
+  <Step actor="Active controller" title="Re-elect its leaderships">
+    For every partition it led, pick a new leader from the remaining ISR, bump the leader epoch, and
+    write it all to the metadata log.
+  </Step>
+  <Step actor="Brokers" title="Apply the change">
+    Brokers fetch the new records: the new leaders start serving, followers switch to fetching from them.
+  </Step>
+  <Step actor="Clients" title="Find the new leaders">
+    Requests to the dead broker fail, or get `NOT_LEADER_OR_FOLLOWER`; the client refreshes metadata from
+    any broker and retries.
+    <Breaks>Everything in this flow depends on an active controller. Without a quorum, step 3 never happens and the partitions stay offline.</Breaks>
+  </Step>
+</Flow>
+
+You can watch this on the [interactive cluster map](/kafka/overview/#two-planes-data-and-control): kill a
+broker that leads partitions.
+
+## Controller failover
+
+When the active controller dies, the standbys notice that its Raft heartbeats have stopped and hold an
+election; a voter with an up-to-date log wins with a majority of votes. Because standbys already hold the
+whole metadata log in memory, the new active controller is ready **immediately** — failover takes about a
+second or two.
+
+That speed is the main reason ZooKeeper was dropped. Under ZooKeeper, the controller was an ordinary
+broker that, after winning an election, had to **load all metadata from ZooKeeper** and push it to every
+broker. On large clusters that took minutes, during which no leader could change.
+
+### Why 3 or 5 voters, never 2 or 4
+
+A change commits when a **majority** has it, so the cluster survives losing a minority.
+
+| Voters | Majority | Can lose |
+| --- | --- | --- |
+| 1 | 1 | 0 |
+| 2 | 2 | 0 — no better than 1, and twice the machines |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 — no better than 3 |
+| 5 | 3 | 2 |
+
+## When the quorum is lost
+
+Say 2 of 3 controller voters are down. No majority ⇒ no active controller ⇒ **nothing can be written to
+the metadata log**. Do the brokers stop?
+
+**No. The data plane keeps running; the cluster just cannot change.** Brokers serve with the last
+metadata they applied.
+
+| Keeps working | Stops |
+| --- | --- |
+| Produce and Fetch on every partition whose leader is alive | **Leader election.** A broker that dies now leaves its partitions **offline** — nobody can appoint replacements. |
+| Consumer groups: the coordinator is a broker, and committed offsets live in an ordinary partition | **ISR changes.** A leader can't remove a dead follower, so it waits for it forever: `acks=all` writes to that partition **stall**. `acks=1` keeps working. |
+| New clients bootstrapping — any broker answers Metadata from its copy | **Admin changes.** Creating or deleting topics, adding partitions, configs, reassignment. |
+| | **Membership.** A restarted broker can't register; a new one can't join. |
+
+So a cluster without a quorum runs fine **until the next failure**, and then cannot recover from it. That
+is why controller voters go on separate machines (and racks), and why losing one is an alert, not a
+footnote.
+
+## A broker cut off from the controller
+
+A broker can lose its link to the controller while clients can still reach it. The controller fences it
+and moves its leaderships — but the old broker doesn't know yet and still believes it leads:
+
+- Its followers now fetch from the new leader, so its high watermark can't advance, and its
+  `AlterPartition` requests are rejected (stale epoch). **`acks=all` writes to it time out**; producers
+  refresh metadata and move to the new leader. Nothing is lost.
+- **`acks=1` writes to it are acknowledged** — then truncated when it rejoins as a follower. Lost.
+
+The leader epoch is what makes the cluster safe here: every stale leader's requests carry an old epoch
+and are refused.
+
+## Failure cases
+
+| What happens | You see | Protection |
+| --- | --- | --- |
+| A broker dies | ~10 s of errors on its partitions, then new leaders | automatic; keep RF ≥ 3 |
+| The active controller dies | ~1–2 s without metadata changes | standbys take over automatically |
+| Quorum lost | data flows, but no failover, stalled `acks=all` on degraded partitions, admin fails | 3 or 5 voters across racks; alert on voter loss |
+| A broker cut off from the controller | its `acks=all` writes time out; `acks=1` writes lost | `acks=all` |
+| Client has stale metadata | `NOT_LEADER_OR_FOLLOWER` | automatic refresh and retry |

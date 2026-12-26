@@ -1,0 +1,161 @@
+---
+title: Replication
+slug: replication
+part: broker
+order: 5
+itemsLabel: Questions
+oneLiner: "Followers pull like consumers. The ISR decides who may lead; the high watermark decides what anyone may read."
+---
+
+## Followers are consumers
+
+A follower replicates by sending the leader the same `Fetch` request a consumer sends: "give me
+records from offset X". It appends what it gets to its own log and asks again.
+
+Why pull instead of the leader pushing:
+
+- **The follower sets its own pace.** A slow follower simply asks less often; the leader keeps no
+  per-follower send queue.
+- **Batching comes free.** A follower that fell behind gets a large batch in one fetch.
+- **One code path.** Serving followers and consumers is the same read from the same log.
+
+And the detail everything else depends on: **a fetch for offset X tells the leader the follower has
+everything below X.** There is no separate "I've got it" message.
+
+## Two positions: LEO and high watermark
+
+| Name | What it is | Kept by |
+| --- | --- | --- |
+| **Log end offset (LEO)** | the next offset this replica would write | every replica, for itself; the leader also tracks each follower's, from their fetches |
+| **High watermark (HW)** | the first offset **not** yet on every in-sync replica | the leader: `HW = min(LEO of each ISR member)` |
+
+```text
+leader B2    LEO 105   [ 95 96 97 98 99 | 100 101 102 103 104 ]
+follower B3  LEO 102   [ 95 96 97 98 99 | 100 101 ]
+follower B1  LEO 100   [ 95 96 97 98 99 ]
+                                         ↑
+                            high watermark = 100
+```
+
+**Consumers can read only below the high watermark.** Records 100–104 exist on the leader but are not
+yet on every in-sync replica, so a failover could lose them. If consumers could read them, a consumer
+might process a record that later **disappears** from the log. Holding reads back to the HW means
+consumers only ever see records that will survive a failover.
+
+The HW reaches followers in each fetch response, so a follower knows how far is safe too.
+
+## The ISR: who maintains it
+
+**The leader decides; the controller records.**
+
+- **The leader decides**, because it is the only node that sees every follower's fetches. For each
+  follower it knows its LEO and the last time it was **fully caught up**. A follower that has not been
+  caught up for `replica.lag.time.max.ms` (30 s) should leave the ISR; one that catches up should rejoin.
+  The rule is about **time**, not how many records behind — a follower 10,000 records behind but
+  catching up quickly is fine.
+- **The controller records**, because the ISR decides who may become leader, and the controller runs
+  that election. If the ISR lived only in the leader's memory and the leader died, nobody would know
+  which followers were safe to promote.
+
+So a change goes through the controller before it counts:
+
+<Sequence title="Shrinking the ISR" actors="Follower B1, Leader B2, Active controller">
+  <Event at="Follower B1" tone="bad">stops fetching (GC pause, network)</Event>
+  <Msg from="Leader B2" to="Leader B2">B1 not caught up for 30 s</Msg>
+  <Msg from="Leader B2" to="Active controller">AlterPartition(orders-1, ISR=[B2,B3], leader epoch 7)</Msg>
+  <Msg from="Active controller" to="Active controller">epoch 7 current? → write to metadata log</Msg>
+  <Msg from="Active controller" to="Leader B2" reply>OK, partition epoch 12</Msg>
+  <Msg from="Leader B2" to="Leader B2">ISR = [B2,B3]; HW no longer waits for B1</Msg>
+</Sequence>
+
+- **The leader epoch check** stops a stale leader — one that was cut off and replaced — from
+  overwriting the ISR. The controller rejects any request with an old epoch.
+- **Expansion** is the same request: once B1 catches up to the leader, the leader asks to add it back.
+- Under ZooKeeper (older Kafka) the leader wrote the new ISR into ZooKeeper itself. KRaft routes it
+  through the controller so the metadata log is the single source of truth.
+
+You see the result as `Isr:` in `kafka-topics --describe`. Newer versions also print `Elr:` —
+*eligible leader replicas*: replicas that left the ISR while it was below `min.insync.replicas` but are
+known to hold everything up to the HW, so they remain safe to elect.
+
+## acks=all and min.insync.replicas
+
+`acks=all` means "reply once **every current ISR member** has the record" — i.e. once the HW passes it.
+The catch is the word *current*: if the ISR has shrunk to just the leader, `acks=all` waits for the
+leader alone, which is no safer than `acks=1`.
+
+`min.insync.replicas` closes that hole. If the ISR is smaller than this, the leader **refuses**
+`acks=all` writes with `NOT_ENOUGH_REPLICAS` instead of accepting them with fewer copies.
+
+The standard setting is **RF = 3, `min.insync.replicas` = 2, `acks=all`**:
+
+| Brokers lost (of 3) | Writes | Acked data |
+| --- | --- | --- |
+| 0 | accepted | safe |
+| 1 | accepted (ISR = 2) | safe — every acked record is on 2 replicas, so one still has it |
+| 2 | **refused** (ISR = 1 < 2) | safe — nothing was acked with only one copy |
+
+That is the deliberate trade: with two brokers down you lose **availability for writes** rather than
+risk losing data.
+
+## Leader election and truncation
+
+When a leader dies, the active controller picks a new one from the ISR and increases the **leader
+epoch** — a counter of "which leadership term is this". Every leader term is written into each
+replica's `leader-epoch-checkpoint`: *epoch 7 started at offset 100*.
+
+The old leader may have records the new leader never received. When it comes back it is a follower,
+and it must make its log identical to the new leader's. It asks the new leader where its own last epoch
+ended, and **truncates** everything after that point, then fetches from there.
+
+That truncation is exactly what your experiment showed.
+
+## Your experiment: acks=1, kill the leader
+
+`loss-test-clean`: RF 3, `min.insync.replicas=2`, leader Broker 2, ISR [2, 3, 1]; producer with `acks=1`.
+`min.insync.replicas` only affects `acks=all`, so here it has no effect.
+
+<Sequence title="acks=1 — acknowledged, then lost" actors="Producer, B2 leader, B3 follower, Controller">
+  <Msg from="Producer" to="B2 leader">Produce r100..r104</Msg>
+  <Msg from="B2 leader" to="B2 leader">append at 100–104</Msg>
+  <Msg from="B2 leader" to="Producer" reply>ack (acks=1: own log only)</Msg>
+  <Msg from="B3 follower" to="B2 leader">Fetch(100)</Msg>
+  <Event at="B2 leader" tone="bad">docker kill kafka-2 — before replying</Event>
+  <Msg from="Controller" to="B3 follower">you lead now, epoch 8</Msg>
+  <Msg from="Producer" to="B3 follower">Produce r105.. (after NOT_LEADER, metadata refresh)</Msg>
+  <Msg from="B3 follower" to="B3 follower">append r105 at offset 100</Msg>
+  <Event at="B2 leader" tone="info">restarts as a follower</Event>
+  <Msg from="B2 leader" to="B3 follower">where did epoch 7 end?</Msg>
+  <Msg from="B3 follower" to="B2 leader" reply>at offset 100</Msg>
+  <Msg from="B2 leader" to="B2 leader">truncate 100–104 — r100..r104 gone</Msg>
+</Sequence>
+
+- The producer's `acked.txt` lists r100–r104 as **successfully written**. They exist nowhere now.
+- Offset 100 is reused by a different record, r105. Offsets are positions, not identities.
+- No consumer ever saw r100–r104: they were above the high watermark the whole time. The loss is
+  invisible downstream — only the producer's own records reveal it.
+
+With `acks=all` the leader would not have acknowledged r100–r104 until B3 and B1 had them, so the new
+leader would have had them too.
+
+## Unclean leader election
+
+If **every** in-sync replica is gone and only out-of-sync replicas survive:
+
+- `unclean.leader.election.enable=false` (default): the partition stays **offline** until an in-sync
+  replica returns. No data loss, no availability.
+- `true`: an out-of-sync replica is made leader. The partition comes back immediately, but records it
+  never received are lost — including acknowledged ones — and the returning replicas truncate to match.
+
+Availability or consistency: this setting is where you choose, per topic.
+
+## Failure cases
+
+| What happens | You see | Protection |
+| --- | --- | --- |
+| A follower is slow or paused | ISR shrinks; `UnderReplicatedPartitions` > 0 | fix the broker; alert on under-replication |
+| ISR drops below `min.insync.replicas` | `acks=all` producers get `NOT_ENOUGH_REPLICAS` | intended — protects acked data; restore brokers |
+| Leader dies with `acks=1` | acked records missing after failover | `acks=all` + `min.insync.replicas=2` |
+| Leader dies, ISR members alive | a few seconds of `NOT_LEADER_OR_FOLLOWER`, then recovery | automatic; clients retry |
+| Every in-sync replica dies | partition offline | wait — or unclean election, accepting loss |
+| No controller quorum while a follower dies | ISR can't shrink; `acks=all` writes stall | keep the controller quorum healthy (next page) |

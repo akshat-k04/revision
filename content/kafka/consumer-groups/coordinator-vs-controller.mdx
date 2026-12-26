@@ -1,0 +1,12 @@
+---
+title: Does the coordinator get partition metadata from the controller and give it to the group leader?
+order: 2
+---
+
+<Crux label="Answer">
+No. The coordinator handles **membership and assignment relaying** — who's in the group, the
+generation, passing the leader's assignment to everyone — and stores committed offsets. Consumers get
+topic metadata (partition count, leaders) themselves, from any broker. The group leader (a consumer)
+combines that metadata with the member list from `JoinGroup` and runs the assignor. The controller isn't
+involved in groups at all.
+</Crux>

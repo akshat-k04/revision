@@ -1,0 +1,17 @@
+---
+title: acks=1, min.insync.replicas=2, kill the leader. Is anything lost?
+order: 3
+---
+
+RF 3, all replicas in sync, `min.insync.replicas=2`. The producer uses `acks=1`. You kill the leader
+mid-stream. Do acknowledged records survive?
+
+<Crux label="Answer">
+Some may not. `min.insync.replicas` is only checked for `acks=all`, so it does nothing here. With
+`acks=1` the leader acknowledges after its own append. Records acknowledged but not yet fetched by a
+follower exist only on the dead leader. A follower becomes leader without them, and when the old leader
+returns it truncates them to match.
+
+Consumers never saw those records — they were above the high watermark — so the loss shows up only by
+comparing the producer's acknowledged list with what is in the topic.
+</Crux>

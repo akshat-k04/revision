@@ -1,0 +1,131 @@
+---
+title: Delivery Semantics
+slug: delivery-semantics
+part: guarantees
+order: 9
+itemsLabel: Questions
+oneLiner: "Loss and duplicates each come from a specific hop. Pick the guarantee, then close those hops."
+---
+
+## Three guarantees, defined by the effect
+
+The question is not how many times a record crosses the network — it is how many times its **effect**
+happens in your system.
+
+| Guarantee | Effect happens | Typical use |
+| --- | --- | --- |
+| **At-most-once** | 0 or 1 times — may be lost, never repeated | metrics, logs where a gap is acceptable |
+| **At-least-once** | 1 or more times — never lost, may repeat | almost everything; duplicates handled by idempotent processing |
+| **Exactly-once** | exactly 1 time | money movement, counts that must be right |
+
+## Where loss and duplicates come from
+
+Every earlier page ended with failure cases. Sorted by **what they cost you**:
+
+| Hop | Causes **loss** | Causes **duplicates** |
+| --- | --- | --- |
+| Producer buffer | exiting before `flush()`; treating `send()` as success | — |
+| Produce request | `acks=0` | retry after a lost reply (no idempotence) |
+| Leader | `acks=1`, or `acks=all` with `min.insync.replicas=1`, then the leader dies; unclean election | — |
+| Retention | lag outgrows retention, `auto.offset.reset=latest` skips | — |
+| Consumer commit | commit **before** processing, then crash; librdkafka's default offset store | crash **after** processing, before commit; rebalance with uncommitted work |
+| Your code | swallowing an exception and moving on | calling `send()` twice for one event |
+
+So each guarantee is a choice about which column you allow.
+
+## At-most-once
+
+Commit **before** processing; `acks=0` or `1`, no retries. Anything in flight during a failure is gone,
+but nothing repeats. Rarely what you actually want.
+
+## At-least-once: the practical default
+
+Close every loss hop, accept duplicates, and make them harmless.
+
+| Side | Setting | Closes |
+| --- | --- | --- |
+| Producer | `acks=all` | leader dying before replication |
+| Producer | `enable.idempotence=true` | duplicates from its own retries |
+| Producer | wait for the delivery callback; `flush()` on shutdown | buffered records lost |
+| Topic | RF 3, `min.insync.replicas=2`, unclean election off | acked data on one copy only |
+| Consumer | commit **after** processing (librdkafka: `enable.auto.offset.store=false`) | committing unfinished work |
+| Consumer | `auto.offset.reset=earliest` for new groups | skipping history |
+
+Duplicates still reach the consumer — after a crash, a rebalance, or a restart. So make processing
+**idempotent**: applying the same event twice has the same effect as once.
+
+- **Natural keys and upserts** — `INSERT … ON CONFLICT (order_id) DO UPDATE`; setting a status, not
+  incrementing it.
+- **A processed-events table** — store each event ID in the **same database transaction** as its effect;
+  skip IDs already present.
+- **Version checks** — apply an update only if its version is newer than what is stored.
+
+## Exactly-once inside Kafka: transactions
+
+For **read from Kafka → process → write to Kafka**, Kafka can make the whole step atomic. The trick is
+that the consumer's committed offset is itself just a record written to `__consumer_offsets` — so the
+output records **and** the offset commit can go into one transaction.
+
+<Sequence title="Consume-transform-produce in one transaction" actors="App, Transaction coordinator, Output partitions, Group coordinator">
+  <Msg from="App" to="Transaction coordinator">InitProducerId(transactional.id = payments-1)</Msg>
+  <Msg from="Transaction coordinator" to="App" reply>PID 7, epoch 3 — any older epoch is now fenced</Msg>
+  <Msg from="App" to="App">beginTransaction; process input batch</Msg>
+  <Msg from="App" to="Output partitions">Produce results (PID 7, epoch 3)</Msg>
+  <Msg from="App" to="Group coordinator">offsets as part of the transaction</Msg>
+  <Msg from="App" to="Transaction coordinator">commitTransaction</Msg>
+  <Msg from="Transaction coordinator" to="Output partitions">write COMMIT markers</Msg>
+  <Msg from="Transaction coordinator" to="Group coordinator">write COMMIT marker</Msg>
+</Sequence>
+
+The pieces, and what each is for:
+
+- **`transactional.id`** — a stable name per producer *instance role*. It survives restarts, unlike the
+  PID, so a restarted instance takes over the same identity.
+- **Epoch fencing** — `InitProducerId` bumps the epoch. A zombie (the old instance, still alive after a
+  network partition) writes with the old epoch and is rejected. Two live copies can never both commit.
+- **Transaction coordinator** — a broker, found the same way as the group coordinator, that records
+  transaction state in the internal `__transaction_state` topic and writes the **markers**.
+- **Markers** — `COMMIT` or `ABORT` records written into every partition the transaction touched.
+- **`isolation.level=read_committed`** on downstream consumers — they read only up to the **last stable
+  offset** (the first record of any still-open transaction) and skip aborted records. With the default
+  `read_uncommitted`, they would see the output of transactions that later abort.
+
+If the app crashes mid-transaction, the transaction aborts — outputs are discarded, offsets aren't
+committed — and the restarted instance reprocesses the same input. The effect lands exactly once.
+
+## Where exactly-once stops
+
+Transactions cover **Kafka → Kafka** only. The moment processing has a side effect **outside** Kafka —
+a database write, an HTTP call, an email — Kafka can't include it in the transaction:
+
+- the DB write succeeds, then the app dies before the transaction commits → the input is reprocessed →
+  the DB write happens again.
+
+Two standard ways out:
+
+- **Idempotent side effects** — the at-least-once techniques above: idempotency keys, upserts,
+  processed-ID tables.
+- **Transactional outbox** (for *producing* from a database-backed service) — write the business row
+  **and** an outbox row in one DB transaction; a separate relay publishes outbox rows to Kafka
+  (at-least-once) with an event ID consumers dedupe on. This avoids the dual write "update DB, then
+  produce", where a crash between the two loses the event or publishes one that never happened.
+
+## Choosing
+
+| You need | Do |
+| --- | --- |
+| Gaps are fine, speed matters | at-most-once |
+| No loss, the usual case | at-least-once + idempotent consumers |
+| Kafka-to-Kafka pipelines with exact counts | transactions + `read_committed` |
+| Exactly one effect in a database | at-least-once + idempotency in the database (same transaction as the effect) |
+| Publish reliably from a database service | transactional outbox |
+
+## Failure cases
+
+| What happens | You see | Protection |
+| --- | --- | --- |
+| Duplicates after a rebalance or restart | the same event processed twice | idempotent processing |
+| Zombie producer after a network partition | `ProducerFencedException` on the old instance | expected — epoch fencing; let it exit |
+| Transaction left open (producer hung) | `read_committed` consumers stall at the last stable offset | `transaction.timeout.ms` aborts it |
+| Downstream reads aborted data | phantom records | `isolation.level=read_committed` |
+| DB write then crash | the write repeats | idempotency key in the same DB transaction |

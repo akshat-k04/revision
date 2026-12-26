@@ -1,0 +1,11 @@
+---
+title: Why does idempotence limit in-flight requests to 5?
+order: 3
+---
+
+<Crux label="Answer">
+To recognise a resend, the leader must remember it. It keeps the sequence numbers of only the **last 5
+batches** per producer per partition. With at most 5 requests in flight, any batch that might be
+retried is one of those 5, so a duplicate is always detectable. With more in flight, a retried batch
+could be older than the leader's memory and be appended twice.
+</Crux>

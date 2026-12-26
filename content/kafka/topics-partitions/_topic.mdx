@@ -1,0 +1,114 @@
+---
+title: Topics and Partitions
+slug: topics-partitions
+part: write
+order: 2
+itemsLabel: Questions
+oneLiner: "A partition is the unit of order, parallelism and placement. The key decides which one."
+---
+
+## Why a topic is split at all
+
+One log has hard ceilings: it lives on **one disk**, its leader is **one machine**, and within one
+consumer group it can be read by **one consumer**. A topic is therefore split into N partitions, each
+an independent log with its own leader on its own broker.
+
+A partition is the unit of three things at once — which is why choosing the count and the key matters:
+
+| A partition is the unit of… | Consequence |
+| --- | --- |
+| **Ordering** | Order is guaranteed only inside one partition. |
+| **Parallelism** | In a consumer group, each partition has exactly one consumer. 6 partitions ⇒ at most 6 busy consumers; a 7th sits idle. |
+| **Placement** | Each partition (and each replica) lives whole on one broker. Load spreads only as far as partitions do. |
+
+## Why order holds only inside a partition
+
+Each partition's leader assigns offsets on its own: "next offset = last + 1". That is a local counter
+on one machine, so it is cheap and needs no coordination.
+
+A total order across the whole topic would need every write, on every broker, to agree on one global
+sequence — a coordination round on the hot path of every message. Kafka refuses that cost. Instead it
+gives you a tool: **records that must stay in order must share a partition**, and the key is how you
+make that happen.
+
+## Who picks the partition
+
+**The producer client, before anything is sent.** The broker never chooses — a Produce request
+already names its partition. The decision is made in your service's process, in this order:
+
+1. **Explicit partition** in the record → used as-is.
+2. **Key present** → `hash(key) % partitions`. Same key ⇒ same partition, as long as the partition
+   count and the hash function don't change.
+3. **No key** → spread for throughput, with no ordering promise at all.
+
+What "hash" and "spread" mean depends on the **client library**, and the two big families differ:
+
+| | Java client | librdkafka (Go `confluent-kafka-go`, Python, .NET) |
+| --- | --- | --- |
+| Keyed | `murmur2(key) % N` | `crc32(key) % N` — default `partitioner=consistent_random` |
+| No key | **sticky**: fill one batch for a partition, then switch | **random** partition per message |
+| Configured by | `partitioner.class` | `partitioner` |
+| Match the other family | — | set `partitioner=murmur2_random` |
+
+Sticky exists because of batching: random-per-record spreads a burst across every partition, so each
+batch stays tiny. Sticking to one partition until its batch is sent fills batches up — fewer, bigger
+requests, lower latency.
+
+<PartitionerDemo />
+
+The demo uses the real hash functions (checked against Kafka's own test vectors). Two things to take
+from it:
+
+- **Mixed clients break per-key order.** A Java service and a Go service producing the same key to
+  the same topic, both on default settings, put it in different partitions. Fix: set
+  `partitioner=murmur2_random` on every librdkafka producer.
+- **Adding partitions moves keys.** `% N` changes with N. Old records for a key stay where they were,
+  new ones go elsewhere, and two consumers can process that key's events concurrently.
+
+## Changing the partition count
+
+- **You can only add.** Removing a partition would mean deleting its data or rewriting it into other
+  partitions with new offsets — breaking every consumer's committed position. Kafka simply doesn't
+  allow it.
+- **Adding is instant but not free**: keys remap (above), and the new partitions start empty.
+- If per-key order matters, **size it right at creation** (over-provision a little), or create a new
+  topic and migrate.
+
+## How many partitions
+
+Start from what you need, not a habit:
+
+- **Throughput**: if one partition sustains ~*p* MB/s on your hardware (produce or consume, whichever
+  is slower) and you need *T*, you need at least *T / p*.
+- **Consumer parallelism**: the maximum consumers you will ever run in one group.
+
+What too many costs:
+
+- **Failover time** — when a broker dies, the controller must elect a new leader for every partition
+  it led. Thousands of leaders take longer than tens.
+- **Producer memory and batching** — the producer keeps a batch buffer per partition; spreading the
+  same traffic over more partitions means smaller batches.
+- **Open files** — every partition is a directory of segment and index files on each replica.
+
+## Placement across brokers
+
+When a topic is created, replicas are spread **round-robin across brokers** and, if brokers declare
+`broker.rack`, across racks or availability zones — so one rack failure never takes every copy. The
+first replica in each list is the **preferred leader**, and those are rotated too, so every broker
+leads its share.
+
+<Cluster title="orders · 3 partitions · RF 3 · leaders rotated">
+  <Broker name="Broker 1" note="rack a"><R leader>orders-0</R><R>orders-1</R><R>orders-2</R></Broker>
+  <Broker name="Broker 2" note="rack b"><R leader>orders-1</R><R>orders-2</R><R>orders-0</R></Broker>
+  <Broker name="Broker 3" note="rack c"><R leader>orders-2</R><R>orders-0</R><R>orders-1</R></Broker>
+</Cluster>
+
+## Failure cases
+
+| What happens | Why | What you see | Fix |
+| --- | --- | --- | --- |
+| **Hot partition** | one key (a giant customer) carries most traffic; it all hashes to one partition | one broker and one consumer saturated, the rest idle; lag on one partition only | a finer key (`customerId:orderId`), or salt the hot key — giving up its order |
+| **Per-key order breaks** after scaling | partition count changed ⇒ `hash % N` changed | events for one entity processed out of order around the change | size up front; or migrate to a new topic |
+| **Per-key order breaks** across services | Java (murmur2) and librdkafka (crc32) producers | same key in two partitions | `partitioner=murmur2_random` everywhere |
+| **Consumers sit idle** | more consumers than partitions | some members own nothing; scaling out doesn't help | more partitions (and accept key remapping) |
+| **"Ordered" data arrives unordered** | records sent **without a key** | no order between them at all | give them a key |

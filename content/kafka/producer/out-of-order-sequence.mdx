@@ -1,0 +1,26 @@
+---
+title: Your Go worker logs OUT_OF_ORDER_SEQUENCE_NUMBER. What happened?
+order: 1
+---
+
+An idempotent producer in a confluent-kafka-go worker fails with `OUT_OF_ORDER_SEQUENCE_NUMBER`. Is
+Kafka reordering messages? Where do you look?
+
+<Crux label="Answer">
+Nothing was reordered. The partition leader expected sequence *N* from this producer ID and got a
+higher one: a **gap** the client couldn't explain, so it can't prove records weren't lost. That makes
+it fatal — the producer must be recreated.
+
+Look for:
+
+- **`acks` lower than `all`**, plus a leader change around that time — the new leader never received
+  batches the old one acknowledged. (With `acks=all` and no unclean election, a leader change alone
+  can't cause it.)
+- **a long idle period** before the error — the broker expires a producer's sequence state after
+  `producer.id.expiration.ms` (1 day), or when retention removes all its records;
+- **delivery timeouts** just before it — the client abandoned a batch and left a hole;
+- **two live instances sharing one `transactional.id`**.
+
+`DUPLICATE_SEQUENCE_NUMBER` is the harmless sibling: a resend of something already written, which the
+client treats as success.
+</Crux>

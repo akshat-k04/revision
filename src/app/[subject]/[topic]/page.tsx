@@ -70,7 +70,7 @@ export default async function TopicPage({
         <section className="mt-12 max-w-none">
           <h2 className="mb-1 text-lg font-semibold tracking-tight">{topic.itemsLabel}</h2>
           <p className="mb-5 text-sm text-fg-muted">
-            Work out the approach before opening anything.
+            Work it out before opening anything.
           </p>
 
           <div className="space-y-4">
@@ -82,7 +82,7 @@ export default async function TopicPage({
       )}
 
       {/* Complexity recap — the one place it's fine to see them all at once. */}
-      {topic.questions.length > 0 && (
+      {topic.questions.some((q) => q.time !== "—") && (
         <section className="mt-12 max-w-none">
           <h2 className="mb-4 text-lg font-semibold tracking-tight">Complexity recap</h2>
           <div className="content-dark overflow-x-auto rounded-xl border border-border-base bg-bg">

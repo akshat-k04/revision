@@ -1,0 +1,21 @@
+---
+title: Who maintains the ISR — the partition leader or the controller?
+order: 1
+---
+
+How does Kafka know how many in-sync replicas a partition has, and who is allowed to change that list?
+
+<Crux label="Answer">
+Both, with different jobs.
+
+- The **leader decides**: it alone sees every follower's fetches, so it knows each follower's position
+  and when it was last fully caught up. A follower not caught up for `replica.lag.time.max.ms` (30 s)
+  should leave; one that catches up should return.
+- The **controller records**: the leader sends `AlterPartition` with the new ISR and its leader epoch.
+  The controller checks the epoch is current, writes the change to the replicated metadata log, and
+  only then does the leader use the new ISR.
+
+The ISR must live in the controller's metadata because it decides who may become leader after a
+failure — and the controller runs that election. A list kept only in a dead leader's memory would be
+useless at exactly the moment it is needed.
+</Crux>

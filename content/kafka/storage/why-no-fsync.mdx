@@ -1,0 +1,13 @@
+---
+title: Kafka doesn't fsync each write. How is acked data safe?
+order: 3
+---
+
+<Crux label="Answer">
+Through **replication** rather than the local disk. With `acks=all` and `min.insync.replicas=2`, an
+acknowledged record is in the memory (page cache) of at least two brokers. Losing it needs both to fail
+before either flushes — correlated failure across machines, which rack/zone placement makes unlikely.
+
+Forcing every write to disk would cost far more throughput than it buys, given that the data is
+already on several machines.
+</Crux>

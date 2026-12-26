@@ -1,0 +1,12 @@
+---
+title: What did moving from ZooKeeper to KRaft actually fix?
+order: 3
+---
+
+<Crux label="Answer">
+Failover time and scale. Under ZooKeeper a newly elected controller had to **read all metadata from
+ZooKeeper** and push it to every broker before it could act — minutes on clusters with many partitions,
+with no leader elections in the meantime. In KRaft the metadata is a replicated log that standby
+controllers already hold in memory, so a new active controller is ready at once, and brokers receive
+changes incrementally by fetching the log. It also removes a second distributed system to run.
+</Crux>

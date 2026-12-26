@@ -1,0 +1,15 @@
+---
+title: Why can't consumers read records above the high watermark?
+order: 2
+---
+
+The leader already has offsets 100–104 on disk. Why does a consumer only get up to 99?
+
+<Crux label="Answer">
+Those records aren't on every in-sync replica yet. If the leader died now, the new leader might not
+have them, and the old leader would truncate them on return. A consumer that had read them would have
+processed records that no longer exist — and the offsets would later be reused by different records.
+
+Holding reads back to the high watermark means a consumer only ever sees records that survive any
+clean failover.
+</Crux>

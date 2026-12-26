@@ -1,0 +1,16 @@
+---
+title: With RF 3 and min.insync.replicas 2, what happens when two brokers die?
+order: 4
+---
+
+<Crux label="Answer">
+The ISR drops to one, below the minimum of two, so the leader **refuses** `acks=all` writes with
+`NOT_ENOUGH_REPLICAS`. Reads of already-committed data still work.
+
+No acknowledged record is lost: each was on at least two replicas. If the survivor was one of them, it
+has everything. If it was the out-of-sync one, it cannot become leader (unclean election is off), so
+the partition stays offline until a replica holding the data returns.
+
+The configuration chooses: under double failure, stop accepting writes rather than accept writes that
+could be lost.
+</Crux>

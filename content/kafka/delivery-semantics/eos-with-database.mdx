@@ -1,0 +1,17 @@
+---
+title: Does Kafka's exactly-once cover writing to Postgres?
+order: 1
+---
+
+A consumer reads `payments`, inserts into Postgres, and commits. Someone enables
+`enable.idempotence` and transactions and calls it exactly-once. Is it?
+
+<Crux label="Answer">
+No. Kafka transactions make **Kafka writes and offset commits** atomic. The Postgres insert is outside
+them: insert succeeds, process dies before the commit, the input is reprocessed, and the insert runs
+again.
+
+Make the database side idempotent instead: store the event ID (or offset) in the **same Postgres
+transaction** as the insert and skip IDs already present — or upsert on a natural key. That's
+at-least-once delivery with an exactly-once *effect*.
+</Crux>
