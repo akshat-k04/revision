@@ -1,0 +1,155 @@
+---
+title: SOS DP (Sum over Subsets)
+order: 16
+difficulty: hard
+time: "O(n · 2^n)"
+space: "O(2^n)"
+---
+
+<UseWhen>
+You have a value `A[x]` for every `n`-bit mask and need, **for every mask**, an aggregate (sum,
+count, max, "any") over all its **submasks** — or all its supersets. Usually `n ≤ 20–22`.
+</UseWhen>
+
+```text
+F[mask] = Σ A[sub]   over every sub ⊆ mask        (sub ⊆ mask  ⇔  (sub & mask) == sub)
+```
+
+Three ways to fill `F`, each one a real improvement on the last.
+
+### 1. Brute force — `O(4^n)`
+
+For every mask, try all `2^n` masks as a candidate and keep the ones that are submasks.
+`2^n × 2^n = 4^n`. Most of the inner loop is wasted on masks that are not submasks at all.
+
+### 2. Enumerate only the submasks — `O(3^n)`
+
+```cpp
+for (int sub = mask; ; sub = (sub - 1) & mask) {
+    F[mask] += A[sub];
+    if (sub == 0) break;          // 0 is a submask too — handle it, then stop
+}
+```
+
+**Why `(sub - 1) & mask` walks every submask.** `sub - 1` turns the lowest set bit of `sub` into
+`0` and every bit below it into `1`. `& mask` then throws away the `1`s that landed outside the
+mask. Look at only the mask's bit positions, squeezed together: this is exactly **"subtract 1"
+from that squeezed number**. So it counts down from `mask` to `0` through every submask once, in
+decreasing order.
+
+```text
+mask = 1011   (bits 3, 1, 0 are "live")
+
+sub     squeezed    next = (sub-1) & mask
+1011    111         1010 & 1011 = 1010
+1010    110         1001 & 1011 = 1001
+1001    101         1000 & 1011 = 1000
+1000    100         0111 & 1011 = 0011    bit 2 is not in mask — & kills it
+0011    011         0010 & 1011 = 0010
+0010    010         0001 & 1011 = 0001
+0001    001         0000 & 1011 = 0000
+0000    000         stop
+
+squeezed column: 7, 6, 5, ..., 0  ->  all 2^3 = 8 submasks, none skipped, none repeated
+```
+
+**Why it totals `3^n`, not `4^n`.** Over all `(mask, sub)` pairs with `sub ⊆ mask`, every bit is in
+one of **three** states: not in mask · in mask but not in sub · in both. Independent per bit ⇒
+`3^n` pairs. (Equivalently `Σ 2^popcount(mask) = Σ C(n,k) 2^k = 3^n` by the binomial theorem.)
+
+<Note>
+The loop must handle `sub = 0` explicitly. `for (sub = mask; sub > 0; ...)` silently skips the
+empty submask; `(0 - 1) & mask = mask` loops forever if you do not break.
+</Note>
+
+### 3. SOS DP — `O(n · 2^n)`
+
+Submask enumeration recomputes the same partial sums over and over. Instead, add the bits **one at a
+time**.
+
+**State.** `dp[i][mask]` = sum of `A[sub]` over submasks `sub` that **agree with `mask` on every bit
+`≥ i`** — only the lowest `i` bits are allowed to be switched off.
+
+- `dp[0][mask] = A[mask]` — nothing may change.
+- `dp[n][mask] = F[mask]` — anything may change.
+
+**Transition**, deciding bit `i`:
+
+- bit `i` **not** in mask → the submask cannot have it either: `dp[i+1][mask] = dp[i][mask]`.
+- bit `i` **in** mask → the submask keeps it or drops it:
+  `dp[i+1][mask] = dp[i][mask] + dp[i][mask ^ (1<<i)]`.
+
+No double counting: every submask is reached along exactly one path — at each bit you decide
+"drop it" or "keep it" once. The two halves of the transition never overlap, since they differ on
+bit `i`.
+
+**Drop a dimension.** `mask ^ (1<<i)` is smaller than `mask` and has bit `i` off, so on round `i` it
+is never itself updated — its value is still the round-`(i-1)` one. One array, updated in place:
+
+```cpp
+for (int i = 0; i < n; ++i)
+    for (int mask = 0; mask < (1 << n); ++mask)
+        if (mask & (1 << i)) F[mask] += F[mask ^ (1 << i)];
+```
+
+**Bit loop outside, mask loop inside.** Swap them and it is wrong — a mask would pull in a value
+that already counts bit `i`, and submasks get counted more than once.
+
+### Variants — same loop, one line changes
+
+| Want | Line |
+| --- | --- |
+| Sum over **submasks** | `if (mask & 1<<i) F[mask] += F[mask ^ 1<<i];` |
+| Sum over **supersets** | `if (!(mask & 1<<i)) F[mask] += F[mask \| 1<<i];` |
+| **Undo** a submask sum (Möbius inversion) | `if (mask & 1<<i) F[mask] -= F[mask ^ 1<<i];` |
+| Max / OR / "any" | replace `+=` with `max`, `\|=`, or "keep if empty" |
+
+### Complexity
+
+| Method | Time | `n = 20` |
+| --- | --- | --- |
+| Brute force | `O(4^n)` | ≈ 10^12 — no |
+| Submask enumeration | `O(3^n)` | ≈ 3.5 · 10^9 — borderline, fine to `n ≈ 15` |
+| SOS DP | `O(n · 2^n)` | ≈ 2 · 10^7 — instant |
+
+Submask enumeration is still the tool when you need **a specific mask's** submasks, or when the
+work per pair is not a decomposable sum (e.g. bitmask DP `dp[mask] = min over sub ⊂ mask`).
+
+<Code>
+
+```cpp
+// A has size 1 << n. Each returns F[mask] = Σ A[sub] over sub ⊆ mask.
+
+// O(4^n): test every mask as a candidate.
+vector<long long> brute(int n, const vector<long long>& A) {
+    int N = 1 << n;
+    vector<long long> F(N, 0);
+    for (int mask = 0; mask < N; ++mask)
+        for (int sub = 0; sub < N; ++sub)
+            if ((sub & mask) == sub) F[mask] += A[sub];
+    return F;
+}
+
+// O(3^n): walk only the submasks of each mask.
+vector<long long> submaskEnum(int n, const vector<long long>& A) {
+    int N = 1 << n;
+    vector<long long> F(N, 0);
+    for (int mask = 0; mask < N; ++mask)
+        for (int sub = mask; ; sub = (sub - 1) & mask) {
+            F[mask] += A[sub];
+            if (sub == 0) break;                       // include the empty submask, then stop
+        }
+    return F;
+}
+
+// O(n · 2^n): add one bit of freedom per round.
+vector<long long> sos(int n, vector<long long> F) {    // copy of A, becomes F
+    for (int i = 0; i < n; ++i)                        // bit loop OUTSIDE
+        for (int mask = 0; mask < (1 << n); ++mask)
+            if (mask & (1 << i))
+                F[mask] += F[mask ^ (1 << i)];         // with bit i  +  without bit i
+    return F;
+}
+```
+
+</Code>

@@ -1,0 +1,68 @@
+---
+title: Number of Valid Words for Each Puzzle
+order: 18
+difficulty: hard
+time: "O(W · L + P · 2^6)"
+space: "O(W)"
+---
+
+A word is **valid** for a puzzle if it contains the puzzle's **first letter**, and **every** letter of
+the word appears in the puzzle. For each puzzle, count the valid words. (LeetCode 1178.)
+
+<Spec
+  input="words[], puzzles[] — each puzzle has 7 distinct lowercase letters"
+  output="answer[i] = number of words valid for puzzles[i]"
+  limits="words ≤ 10^5, length ≤ 50 · puzzles ≤ 10^4"
+/>
+
+<Example>
+
+```text
+words   = ["aaaa","asas","able","ability","actt","actor","access"]
+puzzles = ["aboveyz","abrodyz","abslute","absoryz","actresz","gaswxyz"]
+       ->  [1, 1, 3, 2, 4, 0]
+
+"abslute": aaaa, asas, able    ("ability" has i, t, y — not all in the puzzle)
+"gaswxyz": 0                   every word lacks 'g'
+```
+
+</Example>
+
+<Hint>
+Only the **set** of letters matters, so each word is a 26-bit mask. A word is valid ⇔ its mask is a
+**submask of the puzzle's mask** and contains the first letter. A puzzle has only `2^7 = 128`
+submasks — count words by mask in a hash map and walk them with `sub = (sub - 1) & mask`.
+</Hint>
+
+<Code>
+
+```cpp
+vector<int> findNumOfValidWords(vector<string>& words, vector<string>& puzzles) {
+    unordered_map<int, int> cnt;                       // letter-set mask -> how many words
+    for (auto& w : words) {
+        int m = 0;
+        for (char c : w) m |= 1 << (c - 'a');
+        cnt[m]++;
+    }
+
+    vector<int> ans;
+    for (auto& p : puzzles) {
+        int first = 1 << (p[0] - 'a');
+        int rest = 0;                                  // the other 6 letters
+        for (int k = 1; k < 7; ++k) rest |= 1 << (p[k] - 'a');
+
+        // The first letter is mandatory, so enumerate submasks of the other 6
+        // (64 of them) and always OR the first letter back in.
+        int total = 0;
+        for (int sub = rest; ; sub = (sub - 1) & rest) {
+            auto it = cnt.find(sub | first);
+            if (it != cnt.end()) total += it->second;
+            if (sub == 0) break;                       // the empty submask = word is just {first}
+        }
+        ans.push_back(total);
+    }
+    return ans;
+}
+```
+
+</Code>
