@@ -3,7 +3,7 @@ title: Dynamic Programming
 slug: dp
 part: state
 order: 2
-oneLiner: "Nine shapes. Name the state and the transition writes itself."
+oneLiner: "Ten shapes. Name the state and the transition writes itself."
 ---
 
 ## The three questions
@@ -19,7 +19,7 @@ Every DP is these three, in order. If you cannot answer the first, the other two
 Memoise top-down when the transition is easier to see; tabulate bottom-up when you then want to
 drop a dimension and save space.
 
-## The nine shapes
+## The ten shapes
 
 | Shape | State | Transition | Example |
 | --- | --- | --- | --- |
@@ -32,6 +32,7 @@ drop a dimension and save space.
 | **Partition** | `dp[i][j]` — best split of `i..j` | try every cut `k` between them | [Matrix Chain](#matrix-chain-multiplication) |
 | **Stocks** | `dp[i][holding]` — state machine | buy / sell / hold | [Buy and Sell Stock](#buy-and-sell-stock) |
 | **Squares** | `dp[i][j]` — largest square **ending at** `(i,j)` | `1 + min` of three neighbours | [Maximal Square](#maximal-square) |
+| **SOS / bitmask** | `F[mask]` — sum over every submask of `mask` | free one bit per round: `F[m] += F[m ^ 1<<i]` | [SOS DP](#sos-dp) |
 
 Two of those states are worth contrasting, because mixing them up is the most common DP mistake:
 
