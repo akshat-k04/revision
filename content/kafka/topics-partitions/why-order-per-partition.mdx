@@ -1,0 +1,13 @@
+---
+title: Why doesn't Kafka guarantee order across a whole topic?
+order: 3
+---
+
+<Crux label="Answer">
+Offsets are assigned by each partition's leader with a local counter — no coordination, so writes to
+different partitions proceed in parallel on different brokers. A topic-wide order would require every
+write on every broker to agree on one global sequence: a coordination step on every message, which
+would cap the whole topic at the speed of that agreement.
+
+Kafka keeps order cheap by keeping it local, and lets you choose what must be ordered via the key.
+</Crux>

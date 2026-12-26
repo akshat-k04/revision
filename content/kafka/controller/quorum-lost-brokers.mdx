@@ -1,0 +1,17 @@
+---
+title: The controller quorum is lost. Do the brokers keep working?
+order: 1
+---
+
+2 of 3 controller voters are down. What still works, and what is the real danger?
+
+<Crux label="Answer">
+The **data plane keeps running**. Produce and Fetch go straight to partition leaders, which serve with
+the last metadata they applied. Consumer groups keep committing, since the coordinator is a broker and
+offsets live in a normal partition.
+
+What stops is every metadata **change**: no leader election, no ISR shrink or expand, no topic or config
+changes, no broker registration. The danger is the *next* failure — a broker dying now leaves its
+partitions offline, and a dead follower stalls `acks=all` writes because the leader can't remove it
+from the ISR.
+</Crux>

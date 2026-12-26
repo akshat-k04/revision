@@ -1,0 +1,16 @@
+---
+title: You cut retention from 7 days to 1 day. What happens, and when?
+order: 1
+---
+
+`orders` holds 6 days of data. You change `retention.ms` to one day on the live topic.
+
+<Crux label="Answer">
+It takes effect without a restart. On the next retention check (every 5 minutes by default) each
+partition deletes the **closed segments whose newest record** is older than a day — whole files,
+oldest first. Records inside the **active** segment, or in a segment that also holds newer records,
+stay until that segment expires as a whole, so some data older than a day remains for a while.
+
+Producers and consumers aren't slowed by the change. Consumers that were reading the deleted range get
+`OFFSET_OUT_OF_RANGE`, and `auto.offset.reset` decides where they jump.
+</Crux>

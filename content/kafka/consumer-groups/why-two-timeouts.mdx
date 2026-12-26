@@ -1,0 +1,11 @@
+---
+title: Why are there two liveness timeouts?
+order: 4
+---
+
+<Crux label="Answer">
+They detect different failures. `session.timeout.ms`, fed by a background heartbeat thread, detects a
+**dead or unreachable** process. `max.poll.interval.ms`, measured between your `poll()` calls, detects a
+process that is alive but **stuck** — the heartbeat thread would keep a stuck consumer in the group
+forever, holding its partitions while nothing is processed.
+</Crux>

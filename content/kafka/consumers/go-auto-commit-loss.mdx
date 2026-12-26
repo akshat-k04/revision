@@ -1,0 +1,16 @@
+---
+title: A Go consumer with default settings crashes mid-batch. Can it lose messages?
+order: 3
+---
+
+confluent-kafka-go, `enable.auto.commit=true`, everything else default. It crashes while processing.
+
+<Crux label="Answer">
+Yes. librdkafka commits from a background thread every 5 s, and by default it marks an offset ready to
+commit as soon as the message is **delivered to your code**, not when you finish it. If a commit fires
+after delivery but before processing completes, and then the process dies, those messages are
+committed and never processed.
+
+Fix: `enable.auto.offset.store=false`, and call `StoreOffsets`/`StoreMessage` after each message is
+fully processed. Auto-commit then commits only finished work — at-least-once.
+</Crux>

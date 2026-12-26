@@ -1,0 +1,14 @@
+---
+title: How does Kafka stop a zombie producer from committing a transaction?
+order: 2
+---
+
+An instance freezes (long GC), is presumed dead, and a replacement starts with the same
+`transactional.id`. Then the old one wakes up.
+
+<Crux label="Answer">
+The replacement's `InitProducerId` made the transaction coordinator **bump the epoch** for that
+`transactional.id` (and abort any transaction the old instance left open). Every request the zombie
+sends carries the old epoch, so brokers and the coordinator reject it with a fencing error. Only the
+newest instance can write or commit.
+</Crux>

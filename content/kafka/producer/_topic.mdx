@@ -1,0 +1,163 @@
+---
+title: Producer
+slug: producer
+part: write
+order: 3
+itemsLabel: Questions
+oneLiner: "send() only queues. Batching makes it fast; acks, retries and sequence numbers make it safe."
+---
+
+## Inside the client
+
+`send()` does not talk to the network. It drops the record into memory and returns; a background
+thread does the sending. Understanding that split explains most producer behaviour.
+
+<Flow title="From send() to acknowledged">
+  <Step actor="Your thread" title="Serialize and pick a partition">
+    Key and value become bytes; the partitioner picks a partition (previous page).
+  </Step>
+  <Step actor="Your thread" title="Append to that partition's batch">
+    The client keeps one open batch **per partition** in a fixed memory pool (`buffer.memory`, 32 MB in
+    Java). `send()` returns here — nothing has left the process.
+    <Breaks>The pool is full because brokers are slow or down: `send()` blocks up to `max.block.ms`, then throws. Your service slows down with Kafka — that is the back-pressure.</Breaks>
+  </Step>
+  <Step actor="Sender thread" title="Close batches when full or old enough">
+    A batch is sent when it reaches `batch.size` (16 KB) or has waited `linger.ms` (5 ms). The whole
+    batch is compressed as one unit.
+  </Step>
+  <Step actor="Sender thread" title="One request per broker">
+    Ready batches are grouped by the broker that **leads** their partition — one Produce request can
+    carry batches for many partitions. Up to `max.in.flight.requests.per.connection` (5) requests may be
+    waiting for replies at once.
+  </Step>
+  <Step actor="Leader" title="Write and acknowledge per acks">
+    The reply carries each batch's base offset — or an error.
+    <Breaks>No reply in time, or a retriable error: the batch is retried (below). Until `delivery.timeout.ms` (2 min) runs out, then the callback reports failure.</Breaks>
+  </Step>
+  <Step actor="Your callback" title="Learn the outcome">
+    Only here do you know the record is stored. Exiting without `flush()` drops whatever is still in the
+    pool.
+  </Step>
+</Flow>
+
+## Why batching is the whole game
+
+Each request costs a round trip, a syscall, and a disk append on the broker regardless of size. Sending
+1,000 records as 1,000 requests pays that 1,000 times; as one batch, once. Batching also makes
+**compression** worthwhile: one 16 KB batch of similar JSON compresses far better than records alone.
+
+The broker **stores the batch exactly as received** — still compressed — and consumers decompress it.
+So compression saves network on the way in, disk on the broker, network on the way out, and costs the
+broker nothing.
+
+`linger.ms` is the dial: waiting a few milliseconds lets batches fill. Zero linger means lowest latency
+when idle but tiny batches — and therefore *higher* latency under load, when requests queue up.
+
+## acks: when the leader replies
+
+| `acks` | The leader replies after… | Leader dies right after replying |
+| --- | --- | --- |
+| `0` | nothing — the producer doesn't wait | anything not yet written is lost silently; no errors, no retries |
+| `1` | its **own** log append | records not yet copied to a follower are lost — though the producer was told "success" |
+| `all` (`-1`) | **every in-sync replica** has the record | not lost, as long as one of those replicas survives |
+
+`acks=all` alone is not enough: if the ISR has shrunk to just the leader, "all in-sync replicas" is the
+leader alone. `min.insync.replicas=2` makes the leader **refuse** such writes instead. The Replication
+page covers both — and your `acks=1` kill-the-leader experiment.
+
+## Retries, and why they reorder and duplicate
+
+Kafka clients retry retriable errors (leader moved, timeout, not enough replicas) automatically — in
+Java effectively forever, bounded by `delivery.timeout.ms`. Retries rescue availability but create two
+problems:
+
+- **Duplicates.** The leader wrote the batch, but the reply was lost. The producer can't tell "never
+  arrived" from "arrived, reply lost", so it resends — and the leader appends it again.
+- **Reordering.** With several requests in flight, batch 1 fails, batch 2 succeeds, batch 1 is retried
+  and lands **after** batch 2.
+
+<Sequence title="The duplicate: a lost reply (no idempotence)" actors="Producer, Leader">
+  <Msg from="Producer" to="Leader">Produce batch A</Msg>
+  <Msg from="Leader" to="Leader">append A at offset 50</Msg>
+  <Msg from="Leader" to="Producer" lost>ack</Msg>
+  <Event at="Producer">request timeout</Event>
+  <Msg from="Producer" to="Leader">retry batch A</Msg>
+  <Msg from="Leader" to="Leader">append A again at offset 51</Msg>
+  <Msg from="Leader" to="Producer" reply>ack</Msg>
+</Sequence>
+
+## Idempotence: sequence numbers
+
+The fix is to let the broker recognise a resend.
+
+- On start-up the producer gets a **producer ID (PID)** and an **epoch** from the cluster.
+- Every batch carries `(PID, epoch, sequence number)`. Sequences count **per partition** and increase
+  by the number of records: 0, 1, 2, …
+- The leader remembers, per PID per partition, the sequences of the **last 5 batches** it accepted —
+  that is why idempotence requires `max.in.flight ≤ 5`: every batch still in flight is one the leader
+  can still recognise.
+
+When a batch arrives, the leader compares its sequence with what it expects next:
+
+| Arrives | Meaning | Leader does |
+| --- | --- | --- |
+| exactly the next sequence | new batch | append it |
+| one of the last 5 it already wrote | a resend | **don't append**; reply success with the original offset (`DUPLICATE_SEQUENCE_NUMBER`, handled silently) |
+| **higher** than the next expected | a gap — something in between never arrived | refuse: `OUT_OF_ORDER_SEQUENCE_NUMBER` |
+
+<Sequence title="The same lost reply, with idempotence" actors="Producer, Leader">
+  <Msg from="Producer" to="Leader">Produce A (PID 7, seq 0)</Msg>
+  <Msg from="Leader" to="Leader">append at 50; expect seq 1 next</Msg>
+  <Msg from="Leader" to="Producer" lost>ack</Msg>
+  <Msg from="Producer" to="Leader">retry A (PID 7, seq 0)</Msg>
+  <Msg from="Leader" to="Leader">seq 0 already written → skip</Msg>
+  <Msg from="Leader" to="Producer" reply>ack: offset 50</Msg>
+</Sequence>
+
+The same check fixes reordering: if batch 1 (seq 0) failed and batch 2 (seq 10) arrives first, the
+leader refuses batch 2 as out of order, the client retries both in sequence, and order is restored.
+
+### What `OUT_OF_ORDER_SEQUENCE_NUMBER` actually means
+
+The leader expected sequence N and received something higher, and the client's own normal reordering
+handling could not explain the gap. The leader's record of this producer no longer matches what the
+producer believes it sent. Realistic causes:
+
+- **The leader changed and lost records.** With `acks=1`, the old leader accepted batches that never
+  reached the new leader. The new leader's expected sequence is behind the producer's — a gap.
+- **The broker forgot the producer.** Producer state is rebuilt from the log; if retention deleted all
+  of this producer's records, the leader no longer knows its sequences.
+- **Two producers share one identity** — e.g. the same `transactional.id` in two running instances.
+
+Because the client cannot prove nothing was lost in the gap, idempotent clients treat it as **fatal**:
+the producer must be recreated, and the records in question may be missing. librdkafka raises it as a
+fatal error. It is a symptom to investigate, not a retry to tune away.
+
+### What idempotence does not cover
+
+- **Only one producer session.** A restart gets a new PID, so a record resent by the *new* process is
+  not recognised. Crossing restarts needs `transactional.id` — see Delivery Semantics.
+- **Only the retries the client makes.** If your code calls `send()` twice for the same event, that is
+  two records.
+
+## Defaults worth knowing
+
+| Setting | Java client (3.0+) | librdkafka (Go) |
+| --- | --- | --- |
+| `acks` | `all` | `all` |
+| `enable.idempotence` | **true** | **false** — turn it on |
+| `linger.ms` | 5 (since 4.0; 0 before) | 5 |
+| `max.in.flight.requests.per.connection` | 5 | 1000000 — idempotence caps it at 5 |
+| `delivery.timeout.ms` / `message.timeout.ms` | 120 000 | 300 000 |
+
+## Failure cases
+
+| Hop | What goes wrong | You see | Protection |
+| --- | --- | --- | --- |
+| Buffer | process exits with batches unsent | records missing, no error | `flush()` on shutdown; success = callback, not `send()` |
+| Buffer | brokers slow, pool fills | `send()` blocks, then throws | back-pressure is intended — handle the exception |
+| Request | reply lost, retry | duplicate records | `enable.idempotence=true` |
+| Request | in-flight > 1 without idempotence | records reordered | idempotence, or `max.in.flight=1` |
+| Leader | `acks=1` + leader dies | acked records missing | `acks=all` + `min.insync.replicas=2` |
+| Session | sequence gap the client can't explain | `OUT_OF_ORDER_SEQUENCE_NUMBER`, fatal | find the cause: `acks`, retention, shared identity |
+| Timeout | brokers unreachable past `delivery.timeout.ms` | delivery callback error | alert on it; decide retry-or-park in your code |

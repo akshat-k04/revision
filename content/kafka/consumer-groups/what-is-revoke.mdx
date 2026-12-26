@@ -1,0 +1,15 @@
+---
+title: What does "partition revoked" mean?
+order: 1
+---
+
+Your logs show `Revoked: [orders-4]`. Was data deleted or moved?
+
+<Crux label="Answer">
+Neither. Revocation only changes **which consumer in this group may consume the partition**. The
+partition stays on the same brokers with the same data and the same committed offset.
+
+The consumer losing it gets `onPartitionsRevoked` — its chance to commit finished work — and drops
+anything fetched but unfinished from memory. The new owner resumes from the committed offset, so any
+uncommitted work is processed again, not lost.
+</Crux>

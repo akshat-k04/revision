@@ -1,0 +1,16 @@
+---
+title: Processed to 100, committed 90 — where does the next owner start?
+order: 2
+---
+
+Consumer 3 owns P4. It has processed through offset 100, but its last commit was 90. P4 is reassigned
+to Consumer 1. Where does Consumer 1 begin, and what follows from that?
+
+<Crux label="Answer">
+At **90** — the committed offset is the only thing that survives the handover; Consumer 3's position
+(101) lived in its memory. Records 90–100 are processed **twice**.
+
+That is the normal cost of at-least-once delivery, and why consumers must make processing idempotent
+(upserts, dedupe on an event ID). Committing in `onPartitionsRevoked` before giving the partition up
+narrows the window but can't close it — a crash skips the callback.
+</Crux>

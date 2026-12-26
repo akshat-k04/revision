@@ -1,0 +1,19 @@
+---
+title: Is it the producer's job to choose the partition? Where is round-robin vs hashing configured?
+order: 1
+---
+
+Your Go service produces without a key. Which component decides the partition, and how would you
+change the strategy?
+
+<Crux label="Answer">
+The **producer client library**, in your process, before the request is sent — the broker never
+chooses. The strategy is producer configuration:
+
+- librdkafka (`confluent-kafka-go`): `partitioner` in the `ConfigMap`. Default `consistent_random`:
+  crc32 of the key if there is one, a **random** partition if not. `roundrobin` gives strict rotation;
+  `murmur2_random` matches the Java client's hashing.
+- Java: `partitioner.class`; with no key it uses the **sticky** partitioner (one batch per partition,
+  then switch), not round-robin.
+- Setting an explicit partition on the record bypasses the partitioner entirely.
+</Crux>

@@ -1,0 +1,14 @@
+---
+title: Why not just "update the database, then produce to Kafka"?
+order: 3
+---
+
+<Crux label="Answer">
+It is two writes to two systems with nothing tying them together. Crash between them and the DB has
+changed but no event was published — downstream never learns. Publish first instead, and a failed DB
+write leaves an event for something that never happened.
+
+The **transactional outbox** turns it into one write: the business row and an outbox row commit in the
+same DB transaction; a relay publishes outbox rows to Kafka afterwards (retrying until done), and
+consumers dedupe on the event ID.
+</Crux>

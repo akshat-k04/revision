@@ -1,0 +1,125 @@
+---
+title: Consumers and Offsets
+slug: consumers
+part: read
+order: 7
+itemsLabel: Questions
+oneLiner: "The consumer says where to read from. Two numbers: a position in memory and a commit on the coordinator."
+---
+
+## Why consumers pull
+
+The broker never pushes records. The consumer asks.
+
+- **The consumer sets the pace.** A slow consumer simply asks less often; nothing overflows on the
+  broker, and nobody has to tune a push rate.
+- **Rewind is trivial.** Reading yesterday's data again is just asking for an older offset.
+- **Batching.** A consumer that is behind gets a large batch per request.
+
+The cost of pulling is the empty poll — asking when there is nothing new. Kafka avoids busy-looping
+with **long polling**: a fetch waits on the broker until there is at least `fetch.min.bytes` of data or
+`fetch.max.wait.ms` (500 ms) has passed.
+
+## The fetch carries the offset
+
+Every `Fetch` request names the partition **and the offset to start from**:
+
+```text
+Consumer → leader of orders-0:   Fetch(orders-0, offset = 100)
+Leader   → consumer:             records 100, 101, 102, 103, 104 …   (up to the high watermark)
+```
+
+The leader keeps **no per-consumer position**. It just reads its log from the offset it was given.
+
+Why not let the leader remember it? Because many groups read the same partition, each at its own
+place. The leader would have to store a position per group per partition, update it on every fetch,
+and replicate it so the next leader knew it too. Putting the position in the request keeps the leader
+stateless about readers — which is what lets one partition serve any number of groups cheaply.
+
+## Two numbers, two owners
+
+| | **Position** | **Committed offset** |
+| --- | --- | --- |
+| What | the next offset this consumer will fetch | the group's durable checkpoint: "next offset to process" |
+| Where | in the consumer's memory | the group coordinator, stored in `__consumer_offsets` |
+| Updated | every time records are returned to you | when you **commit** |
+| Used when | every fetch | the consumer restarts, or the partition moves to another consumer |
+| Survives a crash | no | yes — replicated like any topic data |
+
+The **position** is fast and disposable. The **committed offset** is slow and durable. Everything
+interesting about delivery guarantees happens in the gap between them.
+
+## The full flow
+
+<Sequence title="A consumer starting on orders-0" actors="Consumer, Coordinator, Leader of orders-0">
+  <Msg from="Consumer" to="Coordinator">OffsetFetch(group, orders-0)</Msg>
+  <Msg from="Coordinator" to="Consumer" reply>committed = 100</Msg>
+  <Msg from="Consumer" to="Leader of orders-0">Fetch(offset 100)</Msg>
+  <Msg from="Leader of orders-0" to="Consumer" reply>records 100–104</Msg>
+  <Msg from="Consumer" to="Consumer">position = 105; process 100–104</Msg>
+  <Msg from="Consumer" to="Leader of orders-0">Fetch(offset 105) — already in flight</Msg>
+  <Msg from="Consumer" to="Coordinator">OffsetCommit(orders-0 → 105)</Msg>
+  <Msg from="Coordinator" to="Coordinator">append to __consumer_offsets</Msg>
+</Sequence>
+
+Two independent conversations: "give me records from X" goes to the **partition leader**; "remember
+that my group has done up to Y" goes to the **coordinator**. The leader never hears about commits.
+
+Note that the commit is **105**, not 104: a committed offset is the next record to read, so a restart
+resumes exactly at the first unprocessed record.
+
+`poll()` is not one fetch. The client **prefetches**: while you process one batch, the next is already
+being fetched into an internal buffer, and `poll()` usually just hands you what is buffered.
+
+## Where a consumer starts
+
+On assignment, the consumer asks the coordinator for the committed offset. Then:
+
+- **There is one** → start there.
+- **There is none** (new group, or the commit expired) **or it is out of range** (retention deleted it)
+  → `auto.offset.reset` decides:
+  - `earliest` — the oldest record still retained. Reprocesses everything; nothing skipped.
+  - `latest` (default) — only records written from now on. **Silently skips** whatever was there.
+  - `none` — throw an error and let you decide.
+
+## Committing
+
+### Auto-commit
+
+`enable.auto.commit=true` (the default) commits the position periodically, every
+`auto.commit.interval.ms` (5 s).
+
+- **Java**: the commit happens *inside* `poll()` and commits what earlier polls returned. If you finish
+  processing a batch before calling `poll()` again, everything committed has been processed:
+  **at-least-once**. Hand records to another thread and return to `poll()` immediately, and you commit
+  work that hasn't happened.
+- **librdkafka (Go)**: a **background thread** commits every 5 s, and by default an offset is *stored*
+  for commit as soon as a message is **handed to your code** (`enable.auto.offset.store=true`). A crash
+  mid-processing can therefore commit past messages never finished. The safe pattern is
+  `enable.auto.offset.store=false` and calling `StoreOffsets` / `StoreMessage` **after** processing —
+  the background thread then commits only finished work.
+
+### Manual commit
+
+Turn auto-commit off and commit yourself after processing — synchronously (blocks; retries) or
+asynchronously (doesn't block; you handle failures; a later commit supersedes an earlier one).
+
+## Lag
+
+**Lag = the partition's high watermark − the group's committed offset.** It's the backlog: how many
+records exist that the group hasn't finished. Watch it per partition: one partition lagging while the
+others don't is a hot key or a stuck consumer, not too little capacity.
+
+The danger line is **retention**: if lag grows older than retention, the records are deleted before
+being read, the committed offset falls out of range, and `auto.offset.reset` kicks in.
+
+## Failure cases
+
+| What happens | You see | Protection |
+| --- | --- | --- |
+| Crash after processing, before commit | the next owner reprocesses from the last commit — **duplicates** | idempotent processing |
+| Commit before processing, then crash | records never processed — **loss** | commit after processing |
+| librdkafka default offset store + crash | committed past unfinished messages — **loss** | `enable.auto.offset.store=false` + store after processing |
+| No commit for the group yet | starts at the end and skips history (`latest`) | choose `auto.offset.reset` deliberately |
+| Lag older than retention | `OFFSET_OUT_OF_RANGE`; jump per `auto.offset.reset` | alert on lag; size retention for the worst outage |
+| Consumer slower than producers | lag climbs steadily | more partitions and consumers, or faster processing |

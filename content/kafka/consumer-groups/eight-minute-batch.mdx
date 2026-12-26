@@ -1,0 +1,15 @@
+---
+title: A consumer processes for 8 minutes without calling poll(). What happens?
+order: 3
+---
+
+`max.poll.interval.ms` is 5 minutes. Heartbeats are fine throughout.
+
+<Crux label="Answer">
+At 5 minutes the client decides it is not making progress and **leaves the group** — heartbeats don't
+save it, because they only prove the process is alive. Its partitions are reassigned, and the new
+owners start from the last commit, so the in-progress work is done again. When the slow consumer
+finally calls `poll()`, it rejoins and triggers another rebalance. Repeated, that is a rebalance storm.
+
+No messages are deleted and no offsets reset to zero.
+</Crux>

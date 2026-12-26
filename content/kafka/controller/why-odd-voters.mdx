@@ -1,0 +1,10 @@
+---
+title: Why run 3 controller voters and not 2 or 4?
+order: 2
+---
+
+<Crux label="Answer">
+A metadata change commits on a majority. 2 voters need both (survive 0 failures) — no better than 1. 4
+need 3 (survive 1) — no better than 3. Odd counts are the only ones where each added machine buys
+another tolerated failure: 3 survives 1, 5 survives 2.
+</Crux>

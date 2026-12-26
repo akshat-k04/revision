@@ -1,0 +1,11 @@
+---
+title: send() returned without an error. Is the record in Kafka?
+order: 2
+---
+
+<Crux label="Answer">
+No. `send()` only appended it to an in-memory batch; a background thread sends it later. The record is
+stored only when the **delivery callback / future** reports success — and only as durably as `acks`
+promises. If the process exits before that (or without `flush()`), the record is gone without any
+error.
+</Crux>

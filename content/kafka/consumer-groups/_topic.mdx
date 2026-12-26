@@ -1,0 +1,172 @@
+---
+title: Consumer Groups and Rebalancing
+slug: consumer-groups
+part: read
+order: 8
+itemsLabel: Questions
+oneLiner: "Each partition has one owner in the group. A rebalance changes owners — never data."
+---
+
+## Who does what
+
+A group needs three things decided: who is in it, who owns which partition, and where each partition
+has got to. They are split across four parties, and **none of them is the controller**:
+
+| Party | Its job in the group |
+| --- | --- |
+| **Group coordinator** — a broker | membership (joins, heartbeats, leaves), the **generation** number, relaying the assignment, storing **committed offsets** |
+| **Group leader** — one of the consumers | computes **who owns which partition**, using the assignor you configured |
+| **Every consumer** | fetches its own partitions directly from their **leaders**, processes, commits |
+| **Partition leaders** — brokers | serve `Fetch`. They know nothing about groups. |
+
+The coordinator is the broker leading the `__consumer_offsets` partition that `hash(group.id)` picks
+(see the first page). Partition metadata — how many partitions, who leads them — reaches consumers the
+normal way, from any broker; the coordinator does not hand it out.
+
+## Joining a group, request by request
+
+This is the classic protocol, still the default in most clients.
+
+<Sequence title="Three consumers join group order-svc" actors="C1, C2, C3, Coordinator, Partition leaders">
+  <Msg from="C1" to="Coordinator">FindCoordinator(order-svc)</Msg>
+  <Msg from="C1" to="Coordinator">JoinGroup(subscribes: orders)</Msg>
+  <Msg from="C2" to="Coordinator">JoinGroup</Msg>
+  <Msg from="C3" to="Coordinator">JoinGroup</Msg>
+  <Msg from="Coordinator" to="Coordinator">wait for members; generation = 5</Msg>
+  <Msg from="Coordinator" to="C1" reply>you are the leader; members = C1, C2, C3</Msg>
+  <Msg from="Coordinator" to="C2" reply>generation 5; wait</Msg>
+  <Msg from="C1" to="C1">assignor: C1→P0,P1  C2→P2,P3  C3→P4,P5</Msg>
+  <Msg from="C1" to="Coordinator">SyncGroup(full assignment)</Msg>
+  <Msg from="C2" to="Coordinator">SyncGroup(empty)</Msg>
+  <Msg from="Coordinator" to="C2" reply>yours: P2, P3</Msg>
+  <Msg from="C2" to="Coordinator">OffsetFetch(P2, P3)</Msg>
+  <Msg from="C2" to="Partition leaders">Fetch(P2 @ committed, P3 @ committed)</Msg>
+  <Msg from="C2" to="Coordinator">Heartbeat (every 3 s)</Msg>
+</Sequence>
+
+**Why a consumer computes the assignment, not the broker.** Assignment strategies live in the client
+library. Teams can plug in their own (rack-aware, weighted) without upgrading brokers, and the broker
+stays simple. The cost is the two-phase dance above: everyone must join and sync before anyone gets
+partitions.
+
+**Generations fence zombies.** Each completed rebalance increments the generation. A consumer that was
+kicked out but doesn't know it yet still commits with the old generation — and the coordinator rejects
+it (`ILLEGAL_GENERATION`). Without that, a consumer that no longer owns a partition could overwrite the
+new owner's committed offset.
+
+## What "revoke" means
+
+Revoking a partition tells a consumer: **you no longer own this — stop and hand it over.** It does
+**not** delete the partition, move it between brokers, delete messages, or delete committed offsets.
+Only the *right to consume it within this group* changes.
+
+<Flow title="P4 moves from C3 to C1">
+  <Step actor="C3" title="Told to give up P4">
+    Its rebalance listener's `onPartitionsRevoked(P4)` runs — the last chance to **commit** what it has
+    finished.
+    <Breaks>Records C3 fetched but hadn't finished are simply dropped from its memory. They are not lost — they're still in the log — but whatever wasn't committed will be processed again by C1.</Breaks>
+  </Step>
+  <Step actor="C1" title="Assigned P4">
+    `onPartitionsAssigned(P4)` runs. C1 asks the coordinator for P4's committed offset.
+  </Step>
+  <Step actor="C1" title="Fetch from the same leader">
+    C1 fetches from P4's leader — the **same broker** that served C3. The data never moved.
+  </Step>
+</Flow>
+
+## Eager vs cooperative rebalancing
+
+**Eager** (the original): at the start of a rebalance **every** consumer revokes **all** its partitions,
+then everyone gets a fresh assignment. Simple and safe — no partition can ever have two owners — but the
+whole group stops consuming for the duration, even for partitions that end up with the same owner.
+
+**Cooperative / incremental**: consumers keep their partitions while rejoining. The assignor works out
+which few must move; only those are revoked, and a **second round** hands them to their new owners.
+Everything else is consumed throughout.
+
+<RebalanceDemo />
+
+Try both: add a 4th consumer. Eager stops all six partitions even though only one changes owner; cooperative revokes just that one. Then remove a consumer and compare again.
+
+### Assignors
+
+| Assignor | How it splits | Protocol |
+| --- | --- | --- |
+| `range` | per topic, contiguous blocks — the first consumers get the extras, on **every** topic | eager |
+| `roundrobin` | partitions dealt one by one | eager |
+| `sticky` | balanced, and keeps previous owners where it can | eager |
+| `cooperative-sticky` | the same, incrementally | cooperative |
+
+Java defaults to `[range, cooperative-sticky]` (range is used until every member supports cooperative);
+librdkafka defaults to `range,roundrobin`. Moving to `cooperative-sticky` is usually the single best
+rebalance improvement.
+
+## How the coordinator decides a consumer is dead
+
+There are **two separate checks**, because a process can be alive and still useless:
+
+| Check | Proves | Mechanism | Fails when |
+| --- | --- | --- | --- |
+| **Heartbeat** | the process is alive | a background thread sends `Heartbeat` every `heartbeat.interval.ms` (3 s) | no heartbeat for `session.timeout.ms` (45 s): crash, network cut, very long GC pause |
+| **Poll interval** | the consumer is **making progress** | the client measures time between your `poll()` calls | more than `max.poll.interval.ms` (5 min) between polls: processing is too slow or stuck |
+
+The heartbeat thread keeps running while your code is busy, so the heartbeat alone cannot catch a stuck
+handler. That is what the poll interval is for: exceed it and the client **leaves the group itself**,
+so its partitions go to someone who will process them.
+
+**Static membership** (`group.instance.id`, unique per instance) makes a restart cheap: a member that
+leaves and returns with the same ID within `session.timeout.ms` gets its old partitions back **without
+a rebalance**. Ideal for rolling deploys.
+
+## The rebalance storm
+
+<Flow title="One slow batch, round and round">
+  <Step actor="C2" title="Takes 7 minutes on a batch">
+    `max.poll.interval.ms` is 5 minutes. The heartbeat thread is fine, but `poll()` isn't called.
+  </Step>
+  <Step actor="C2" title="Leaves the group">
+    At 5 minutes the client gives up its membership. Rebalance: P2, P3 go to C1 and C3, from the last
+    commit — so they **reprocess** what C2 was working on.
+  </Step>
+  <Step actor="C2" title="Finishes and rejoins">
+    Its batch completes; the next `poll()` rejoins the group. **Another rebalance.**
+  </Step>
+  <Step actor="Group" title="The same batch comes back">
+    The new owners — or C2 again — hit the same slow records and blow the same deadline.
+    <Breaks>The group spends its time rebalancing: every partition pauses (eager), lag climbs, records are processed repeatedly, local caches are rebuilt each time.</Breaks>
+  </Step>
+</Flow>
+
+The common causes are all the same shape — a consumer missing a deadline, then coming back:
+
+- **slow processing** per `poll()` — too many records, a slow downstream call;
+- **restarts** — deploys, crashes, OOM kills;
+- **long GC pauses** or CPU starvation that delay heartbeats;
+- **timeouts set too tight** for real pauses.
+
+What fixes it, in order:
+
+1. **Find the slow part** — per-batch processing time, downstream latency, GC logs.
+2. **Shrink the batch**: lower `max.poll.records` so each loop finishes well inside the interval.
+3. **Raise `max.poll.interval.ms`** only to fit real worst-case processing, not to hide a stuck handler.
+4. **`cooperative-sticky`**, so each rebalance stops only what moves.
+5. **Static membership**, so restarts don't rebalance at all.
+6. **Watch** rebalance rate, lag, poll-interval and session-timeout errors.
+
+## The newer protocol
+
+Kafka 4.0 made a new group protocol generally available (`group.protocol=consumer`, KIP-848). The
+**coordinator** computes the assignment, and each member reconciles incrementally through its
+heartbeats — no group-wide join/sync barrier, so one member joining doesn't pause the others at all. It
+needs support on both broker and client; recent Java and librdkafka clients have it.
+
+## Failure cases
+
+| What happens | You see | Protection |
+| --- | --- | --- |
+| Processing exceeds `max.poll.interval.ms` | member leaves, rebalance, reprocessing; a storm if it repeats | smaller `max.poll.records`; fix the slow path |
+| Consumer crashes | partitions idle until `session.timeout.ms`, then move | static membership for restarts; tuned session timeout |
+| Every deploy rebalances repeatedly | lag spikes on each rollout | static membership + cooperative-sticky |
+| Kicked-out consumer still commits | `ILLEGAL_GENERATION` / `REBALANCE_IN_PROGRESS` on commit | expected — it no longer owns the partition |
+| More consumers than partitions | idle members | add partitions, or accept the idle standby |
+| Uncommitted work at revoke | duplicates on the new owner | commit in `onPartitionsRevoked`; idempotent processing |

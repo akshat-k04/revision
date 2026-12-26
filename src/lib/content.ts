@@ -123,6 +123,9 @@ function loadQuestions(subjectSlug: string, topicSlug: string): Question[] {
 
 function loadTopics(subjectSlug: string): Topic[] {
   return dirsIn(path.join(CONTENT_ROOT, subjectSlug))
+    // A folder becomes a topic only once it has its _topic.mdx — an empty
+    // folder created ahead of its content must not break the whole site.
+    .filter((slug) => fs.existsSync(path.join(CONTENT_ROOT, subjectSlug, slug, TOPIC_FILE)))
     .map((slug) => {
       const { data, content } = read(path.join(CONTENT_ROOT, subjectSlug, slug, TOPIC_FILE));
       return {

@@ -1,0 +1,10 @@
+---
+title: Why is the offset index sparse instead of one entry per record?
+order: 2
+---
+
+<Crux label="Answer">
+A full index would be nearly as large as the log and couldn't stay in memory. A sparse one — an entry
+every ~4 KB of log — is tiny, memory-mapped, and binary-searchable. It finds the nearest earlier entry,
+and a scan of at most a few KB finishes the lookup. That scan is a sequential read, which is cheap.
+</Crux>

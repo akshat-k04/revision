@@ -2,6 +2,8 @@ import type { ReactNode } from "react";
 import Link from "next/link";
 import type { MDXComponents } from "mdx/types";
 import { KafkaCluster } from "@/components/kafka-cluster";
+import { PartitionerDemo } from "@/components/partitioner-demo";
+import { RebalanceDemo } from "@/components/rebalance-demo";
 import { Flow, Step, Breaks, Sequence, Msg, Event, Cluster, Broker, R } from "@/components/diagrams";
 
 /* ------------------------------------------------------------------ *
@@ -286,4 +288,6 @@ export const mdxComponents: MDXComponents = {
   Broker,
   R,
   KafkaCluster,
+  PartitionerDemo,
+  RebalanceDemo,
 };

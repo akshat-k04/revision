@@ -1,0 +1,19 @@
+---
+title: Does poll() send the offset? Then why ask the coordinator?
+order: 1
+---
+
+If every fetch carries the offset, why does a new consumer ask the group coordinator for one — and why
+doesn't the partition leader just cache each consumer's position?
+
+<Crux label="Answer">
+Yes — every `Fetch` names the offset to read from, taken from the consumer's in-memory **position**.
+
+But a **new** consumer (a restart, or a partition that just moved to it) has no position yet. It must
+learn where the *group* got to, and that is the **committed offset**, held by the coordinator in
+`__consumer_offsets`. It asks once, then keeps its own position from there.
+
+The leader doesn't cache positions because many groups read one partition at different places, and the
+cache would have to be stored, updated on every fetch, and replicated for failover. Making the consumer
+supply the offset keeps the leader stateless about readers.
+</Crux>
