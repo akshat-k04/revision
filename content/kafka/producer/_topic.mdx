@@ -123,10 +123,18 @@ The leader expected sequence N and received something higher, and the client's o
 handling could not explain the gap. The leader's record of this producer no longer matches what the
 producer believes it sent. Realistic causes:
 
-- **The leader changed and lost records.** With `acks=1`, the old leader accepted batches that never
-  reached the new leader. The new leader's expected sequence is behind the producer's — a gap.
-- **The broker forgot the producer.** Producer state is rebuilt from the log; if retention deleted all
-  of this producer's records, the leader no longer knows its sequences.
+- **The leader changed and lost acknowledged records.** Only possible with `acks=1` (or an unclean
+  election): the old leader acknowledged batches no follower had copied yet. The producer moves on to
+  the next sequence; the new leader is still expecting the missing one — a gap. With `acks=all` a
+  plain leader change can't do this: a batch isn't acknowledged until every in-sync replica has it,
+  so the new leader either has it or the producer simply retries it.
+- **The broker forgot the producer.** It drops a producer's sequence state after
+  `producer.id.expiration.ms` (1 day) of inactivity, or when retention deletes all of its records. An
+  idle worker that wakes up continues at sequence N while the broker expects 0. (Some versions report
+  this as `UNKNOWN_PRODUCER_ID` instead.)
+- **The client gave up on a batch.** A batch hit its local delivery timeout while later ones were
+  already sent, leaving a hole. Newer clients recover by bumping the epoch; older client/broker pairs
+  surface this error.
 - **Two producers share one identity** — e.g. the same `transactional.id` in two running instances.
 
 Because the client cannot prove nothing was lost in the gap, idempotent clients treat it as **fatal**:

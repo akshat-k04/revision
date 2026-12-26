@@ -14,9 +14,12 @@ it fatal — the producer must be recreated.
 Look for:
 
 - **`acks` lower than `all`**, plus a leader change around that time — the new leader never received
-  some batches the old one accepted;
-- **retention** having removed every record of this producer, so the broker forgot its sequences;
-- **two live instances sharing one `transactional.id`**, or a producer object reused across a fork.
+  batches the old one acknowledged. (With `acks=all` and no unclean election, a leader change alone
+  can't cause it.)
+- **a long idle period** before the error — the broker expires a producer's sequence state after
+  `producer.id.expiration.ms` (1 day), or when retention removes all its records;
+- **delivery timeouts** just before it — the client abandoned a batch and left a hole;
+- **two live instances sharing one `transactional.id`**.
 
 `DUPLICATE_SEQUENCE_NUMBER` is the harmless sibling: a resend of something already written, which the
 client treats as success.
