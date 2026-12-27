@@ -26,6 +26,8 @@ export interface SubjectMeta {
   /** Heading for a subject's topic list — "Topics" by default. */
   itemsLabel: string;
   parts: Part[];
+  /** Study priority — 1 is core, 2 is later. Subjects group by it, then sort by order. */
+  priority: number;
   order: number;
 }
 
@@ -155,11 +157,12 @@ export function getSubjects(): Subject[] {
         oneLiner: String(data.oneLiner ?? ""),
         itemsLabel: String(data.itemsLabel ?? "Topics"),
         parts: (data.parts as Part[]) ?? [],
+        priority: Number(data.priority ?? 1),
         order: Number(data.order ?? 999),
         topics: loadTopics(slug),
       };
     })
-    .sort((a, b) => a.order - b.order);
+    .sort((a, b) => a.priority - b.priority || a.order - b.order);
 }
 
 export function getSubject(slug: string): Subject | undefined {

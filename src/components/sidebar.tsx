@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 
 export interface NavTopic {
@@ -22,7 +22,14 @@ export interface NavPart {
 export interface NavSubject {
   slug: string;
   title: string;
+  /** 1 = core, 2 = later. Subjects arrive sorted by it. */
+  priority: number;
   parts: NavPart[];
+}
+
+/** A dashed rule wherever priority changes — subjects arrive already sorted. */
+function startsNewGroup(subjects: NavSubject[], i: number) {
+  return i > 0 && subjects[i].priority !== subjects[i - 1].priority;
 }
 
 function AnchorGroup({
@@ -76,15 +83,19 @@ function NavTree({ subjects, onNavigate }: { subjects: NavSubject[]; onNavigate?
           Subjects
         </p>
         <div className="space-y-1">
-          {subjects.map((s) => (
-            <Link
-              key={s.slug}
-              href={`/${s.slug}/`}
-              onClick={onNavigate}
-              className="block rounded-md px-2 py-1.5 text-[13px] font-medium text-fg transition-colors hover:bg-bg-raised/60"
-            >
-              {s.title}
-            </Link>
+          {subjects.map((s, i) => (
+            <Fragment key={s.slug}>
+              {startsNewGroup(subjects, i) && (
+                <hr className="my-2 border-t border-dashed border-border-strong" />
+              )}
+              <Link
+                href={`/${s.slug}/`}
+                onClick={onNavigate}
+                className="block rounded-md px-2 py-1.5 text-[13px] font-medium text-fg transition-colors hover:bg-bg-raised/60"
+              >
+                {s.title}
+              </Link>
+            </Fragment>
           ))}
         </div>
       </nav>
@@ -98,19 +109,24 @@ function NavTree({ subjects, onNavigate }: { subjects: NavSubject[]; onNavigate?
             Subject
           </p>
           <div className="flex flex-wrap gap-1">
-            {subjects.map((s) => (
-              <Link
-                key={s.slug}
-                href={`/${s.slug}/`}
-                onClick={onNavigate}
-                className={`rounded-md px-2 py-1 text-[13px] font-medium transition-colors ${
-                  s.slug === current.slug
-                    ? "bg-bg-raised text-accent shadow-sm"
-                    : "text-fg-muted hover:bg-bg-raised/60"
-                }`}
-              >
-                {s.title}
-              </Link>
+            {subjects.map((s, i) => (
+              <Fragment key={s.slug}>
+                {/* basis-full forces the rule onto its own row of the wrap */}
+                {startsNewGroup(subjects, i) && (
+                  <hr className="my-1 basis-full border-t border-dashed border-border-strong" />
+                )}
+                <Link
+                  href={`/${s.slug}/`}
+                  onClick={onNavigate}
+                  className={`rounded-md px-2 py-1 text-[13px] font-medium transition-colors ${
+                    s.slug === current.slug
+                      ? "bg-bg-raised text-accent shadow-sm"
+                      : "text-fg-muted hover:bg-bg-raised/60"
+                  }`}
+                >
+                  {s.title}
+                </Link>
+              </Fragment>
             ))}
           </div>
         </div>
