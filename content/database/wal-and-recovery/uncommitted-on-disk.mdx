@@ -1,0 +1,11 @@
+---
+title: An uncommitted change was written to the data file, then the server crashed. What does recovery do?
+order: 2
+---
+
+<Crux label="Answer">
+Redo first repeats history (the page already has the change, so that record is skipped). Then undo finds
+the transaction has no COMMIT record and rolls it back using the before-image, logging a compensation
+record. The WAL rule guaranteed the log describing the change was on disk before the page was, so this
+is always possible.
+</Crux>

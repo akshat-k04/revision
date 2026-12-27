@@ -1,0 +1,12 @@
+---
+title: Why is a random UUID a bad primary key in InnoDB?
+order: 2
+---
+
+<Crux label="Answer">
+The primary key decides where each row physically lives. Random keys land in random leaves: every
+insert touches a different page (likely not cached), pages split in the middle and end up half empty,
+and the table is larger and fragmented. Every secondary index also stores the 16-byte key in each
+entry. Time-ordered keys (AUTO_INCREMENT, UUIDv7) append at the right edge instead: tight pages, one hot
+cached page, cheap splits.
+</Crux>

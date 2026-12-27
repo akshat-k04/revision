@@ -1,0 +1,627 @@
+---
+title: How Isolation Works
+slug: isolation-internals
+part: transactions
+order: 2.6
+itemsLabel: Questions
+oneLiner: "Locks make others wait; MVCC lets readers skip the wait. How Postgres keeps row versions, decides which one you see, and builds each isolation level on top."
+---
+
+## What are read and write locks?
+
+- A **read lock** (shared, **S**) says "I'm reading this row; nobody may change it until I'm done."
+- A **write lock** (exclusive, **X**) says "I'm changing this row; nobody else may lock it."
+
+## How do read and write locks handle two transactions on the same row?
+
+Every row lock request is checked against the locks other transactions already hold on that row:
+
+| Already held by another transaction → / requested ↓ | Read (S) | Write (X) |
+| --- | --- | --- |
+| **Read (S)** | ✅ granted: any number of readers can share a row | ⏳ waits |
+| **Write (X)** | ⏳ waits | ⏳ waits |
+
+Readers share. A writer needs the row to itself, so it waits for every reader, and every reader waits for
+it. A request that can't be granted joins a **queue** on that row and is granted, in order, when the
+holder finishes.
+
+Locks are held until the transaction **ends** (COMMIT or ROLLBACK), not just until the statement
+finishes. If T1 released its write lock as soon as its UPDATE finished, T2 could read or overwrite a
+value T1 might still roll back.
+
+An example. T1 updates Asha's row; T2 then wants to read it, and T3 wants to update it:
+
+| Time | T1 | T2 | T3 |
+| --- | --- | --- | --- |
+| 1 | `UPDATE … id = 1` → **X lock** granted | | |
+| 2 | | `SELECT … id = 1` → needs S → **waits** for T1 | |
+| 3 | | | `UPDATE … id = 1` → needs X → **waits** (queued behind T2) |
+| 4 | `COMMIT` → X released | S granted, reads the new value | still waiting: T2 now holds S |
+| 5 | | `COMMIT` → S released | X granted |
+
+If two transactions each wait for a lock the other holds, neither can continue: a **deadlock**. The
+database detects the cycle and rolls one of them back.
+
+## What is a table lock, and when is it taken?
+
+A table lock covers the **whole table**. It exists for operations that care about the table as a whole,
+such as dropping it or changing its columns. Those must not run while any query is using the table. And
+checking a million row locks one by one would be far too slow.
+
+So **every statement takes a table lock too**, usually a very weak one. In Postgres:
+
+| Statement | Table lock mode | Conflicts with |
+| --- | --- | --- |
+| `SELECT` | ACCESS SHARE | only ACCESS EXCLUSIVE |
+| `SELECT … FOR UPDATE / FOR SHARE` | ROW SHARE | EXCLUSIVE, ACCESS EXCLUSIVE |
+| `INSERT`, `UPDATE`, `DELETE` | ROW EXCLUSIVE | SHARE and stronger (e.g. `CREATE INDEX` without `CONCURRENTLY`) |
+| `CREATE INDEX` | SHARE | writes (ROW EXCLUSIVE) and stronger |
+| `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `VACUUM FULL` | **ACCESS EXCLUSIVE** | **everything**, even a plain SELECT |
+| `LOCK TABLE t IN … MODE` | whatever you ask for | per the mode |
+
+The everyday modes (ACCESS SHARE, ROW SHARE, ROW EXCLUSIVE) don't conflict with each other. Normal reads
+and writes never block each other at the table level; they meet only at **row** locks. The table lock
+matters when schema changes are involved.
+
+The classic outage comes from exactly this. An `ALTER TABLE` waits for ACCESS EXCLUSIVE behind one
+long-running query. Every new `SELECT` on the table now queues **behind the ALTER**, and the table looks
+dead. Set `lock_timeout` before running DDL on a busy table.
+
+(MySQL does the same with **intention locks**, IS and IX, on the table before row locks, plus
+**metadata locks** for schema changes.)
+
+## If we have locks, why do we need MVCC?
+
+Look at the lock table above again: of its three waits, **two are a reader and a writer waiting for each
+other**. That's what makes locking alone expensive:
+
+- **A writer blocks readers.** Step 2 of the example: T2 only wanted to *read* Asha's row, and it waited
+  for T1's whole transaction to finish.
+- **A reader blocks writers.** A monthly report runs `SELECT SUM(balance) FROM accounts` and holds a read
+  lock on every row until it ends. For the minutes it runs, no payment can update any account.
+
+Most applications read far more than they write. So one slow writer or one long report stalls everything
+around it, and the database spends its time waiting instead of working.
+
+MVCC fixes this by **removing the read lock**: a plain `SELECT` takes no row lock at all. The **write
+lock stays**. Two transactions changing the same row still can't both win, so a second writer still
+waits for the first. (A `SELECT … FOR SHARE / FOR UPDATE` still takes row locks, on purpose.) How the
+write lock works alongside versions comes later on this page.
+
+## What is MVCC, and how does it remove that bottleneck?
+
+**Multi-version concurrency control**: instead of overwriting a row, **keep the old version as well**.
+
+- A writer creates a **new version** and works on it, holding its write lock as before.
+- A reader is handed the **version that was committed when it looked**. That may be the old one. It takes
+  **no read lock**, so it never waits and never blocks anybody.
+
+| Who waits for whom | Locks only | With MVCC |
+| --- | --- | --- |
+| reader ↔ reader | no | no |
+| reader → writer | **waits** | **no**: reads an older version |
+| writer → reader | **waits** | **no**: readers hold no locks |
+| writer ↔ writer | waits | **still waits**: two writes to one row can't both win |
+
+## How does Postgres store rows?
+
+### Where does a row physically live?
+
+A Postgres table (the *heap*) is stored as a file cut into **8 KB pages**, numbered 0, 1, 2, … Each page
+holds several **tuples**. A tuple is one stored version of a row: a header, then the column values.
+
+Inside a page, the tuples aren't found by scanning. The page starts with a small **array of slots**
+(*line pointers*), numbered 1, 2, 3, … Each slot holds the position of one tuple within the page:
+
+```
+page 0 (8 KB)
+┌──────────────────────────────────────────────────────────┐
+│ page header                                              │
+│ slot 1 → ─┐   slot 2 → ─┐   slot 3 → ─┐    (slot array)  │
+│           │             │             │                  │
+│              … free space …                              │
+│           │             │             │                  │
+│           │             │             └─► tuple: Ravi    │
+│           │             └─► tuple: Meera                 │
+│           └─► tuple: Asha, ₹500                          │
+└──────────────────────────────────────────────────────────┘
+```
+
+So any tuple can be found with two numbers: **which page**, and **which slot on that page**. That pair is
+the tuple's **ctid** (*tuple id*), its physical address. Asha's tuple above is `(0,1)`: page 0, slot 1.
+Ravi's is `(0,3)`. Think of it as a building and a room number.
+
+Why it matters:
+
+- **Indexes point to rows by ctid.** An index on `id` stores "id 1 → `(0,1)`". Looking up `id = 1` walks
+  the index, gets `(0,1)`, and jumps straight to page 0, slot 1.
+- **Each version has its own ctid.** An UPDATE writes a new tuple, which lands in a free slot (here `(0,4)`, the next one on page 0)
+  or on another page. The old tuple's header records the new one's ctid, so the versions of a row form a
+  chain: `(0,1) → (0,4)`.
+- **So a ctid is not a stable row id.** It changes on every UPDATE, and VACUUM can reuse a freed slot.
+  Use the primary key to identify a row, never the ctid.
+
+### What does every tuple carry besides the columns?
+
+A header of about 24 bytes. The two fields that matter here:
+
+- **`xmin`**: the id of the transaction that **created** this version;
+- **`xmax`**: the id of the transaction that **deleted or replaced** it, or 0 if nobody has.
+
+Every transaction that writes gets a **transaction id (xid)**, a number from one increasing counter:
+100, 101, 102, … A transaction that only reads never needs one.
+
+You can see these hidden columns yourself: `SELECT xmin, xmax, ctid, * FROM accounts;`
+
+### What happens on INSERT, UPDATE and DELETE?
+
+| Statement | What Postgres does |
+| --- | --- |
+| `INSERT` | writes a new tuple with `xmin = my xid`, `xmax = 0` |
+| `DELETE` | sets `xmax = my xid` on the current tuple. **Nothing is removed** |
+| `UPDATE` | sets `xmax = my xid` on the current tuple, **and** writes a new tuple with `xmin = my xid`. An update is a delete plus an insert; the row now exists twice |
+
+Follow one row through three transactions:
+
+**1. xid 100 inserts Asha with ₹500, and commits.**
+
+| ctid | balance | xmin | xmax |
+| --- | --- | --- | --- |
+| (0,1) | ₹500 | 100 | 0 |
+
+**2. xid 101 updates the balance to ₹600 (not committed yet).**
+
+| ctid | balance | xmin | xmax |
+| --- | --- | --- | --- |
+| (0,1) | ₹500 | 100 | **101** |
+| (0,4) | **₹600** | **101** | 0 |
+
+Both versions are in the table now. Which one a reader gets depends on who's asking; the next sections
+cover that.
+
+**3. 101 commits. Later, xid 102 deletes the row.**
+
+| ctid | balance | xmin | xmax |
+| --- | --- | --- | --- |
+| (0,1) | ₹500 | 100 | 101 |
+| (0,4) | ₹600 | 101 | **102** |
+
+Still two tuples. The DELETE only stamped `xmax`.
+
+The UPDATE also takes the **write lock** on the row, and the same `xmax` field doubles as that lock. A
+second transaction that wants to update or delete the row sees `xmax = 101`, sees that 101 is still
+running, and **waits for 101 to finish**.
+
+### How does Postgres know whether xid 101 committed?
+
+The tuple only says *who* wrote it, not *what happened* to that transaction. Postgres can't write the
+outcome into the tuples at COMMIT. A transaction may have touched millions of rows, some already written
+to disk, and revisiting all of them would make every commit slow.
+
+So the outcome of each transaction is recorded **once**, in the **commit log**, the `pg_xact` folder in
+the data directory:
+
+- it's an array indexed by xid, with **2 bits per transaction**: *in progress*, *committed* or *aborted*;
+- **COMMIT** = write a commit record to the WAL, then set the transaction's bits to *committed*. Every
+  tuple it wrote becomes committed at once, without being touched;
+- **ROLLBACK** = set the bits to *aborted*. That's why rollback is instant in Postgres: the aborted
+  transaction's tuples are left in place and simply never counted.
+
+The first reader that looks a transaction up in pg_xact also stores the answer in the tuple's **hint
+bits**, so later readers don't have to look again.
+
+### What happens to the old versions?
+
+A tuple whose `xmax` committed long enough ago that **no running transaction could still need it** is
+**dead**. So is a tuple whose creator aborted. **VACUUM** (usually autovacuum, in the background) removes
+dead tuples and makes their space reusable. Until then they take up room in the table and its indexes.
+That's why one transaction left open for hours makes tables **bloat**: nothing created after it started
+can be removed.
+
+## How does Postgres decide which version a reader sees?
+
+### Why isn't "committed" enough?
+
+pg_xact says what has happened **by now**. A reader needs to know what had happened **by the moment it
+started looking**. A report that began at 10:00 must not suddenly include a transfer committed at 10:05,
+halfway through its scan, or its totals won't add up. So each reader works from a **snapshot**.
+
+### What is a snapshot, and how does a transaction use it?
+
+A snapshot is a note, written at one instant, saying **which transactions had finished at that
+instant**. It's a photo of the server's "who is running right now" board.
+
+**Taking one** is cheap. Postgres keeps a list of every running transaction in shared memory, one entry
+per connection, plus the counter that hands out the next xid. A snapshot copies the xids on that list and
+reads the counter. No rows are touched and nothing is locked.
+
+**Using it:** the transaction keeps the snapshot and consults it for **every tuple it reads**, asking:
+"does the transaction that **created** this version count for me? Does the one that **replaced** it
+count?" The snapshot never changes after it's taken. So the answers never change either, and the
+transaction sees one consistent moment, however long it runs and whatever other transactions commit in
+the meantime.
+
+*When* a snapshot is taken (once per statement, or once per transaction) is what separates the
+isolation levels. That's the last section.
+
+### What do a snapshot's xmin, xmax and xip mean?
+
+**First, a naming trap:** a snapshot has fields called `xmin` and `xmax`, and so does every tuple, but
+they mean different things:
+
+- a **tuple's** `xmin` / `xmax` = *who created / who replaced this version*;
+- a **snapshot's** `xmin` / `xmax` = *the boundaries of the snapshot*, described below.
+
+Take a snapshot at 10:00, when transactions look like this:
+
+| xid | At 10:00 |
+| --- | --- |
+| 98 | rolled back long ago |
+| 100 | committed |
+| 101 | **running** |
+| 102 | committed |
+| 103 | **running** |
+| (104) | not handed out yet: it's the next xid |
+
+The snapshot records:
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| **`xip`** | `[101, 103]` | the transactions **in progress** at that instant |
+| **`xmax`** | `104` | the next xid to be handed out. **Every xid ≥ 104 started after the snapshot** |
+| **`xmin`** | `101` | the oldest xid in `xip`. **Every xid below 101 had already finished** |
+
+(`SELECT pg_current_snapshot();` shows your own, as `xmin:xmax:xip`, e.g. `101:104:101,103`.)
+
+### Why do we need xip?
+
+Without it, the reader could only ask pg_xact, which tells the status **now**. Say 101 commits at 10:02.
+At 10:03, pg_xact says "101 committed", so the reader would start seeing 101's changes halfway through
+its own transaction: exactly the inconsistency a snapshot exists to prevent.
+
+`xip` freezes the answer. Whoever was **still running** when the snapshot was taken **never counts** for
+it, even after they commit.
+
+### Couldn't we just count everything below xmin, and skip xip?
+
+That would be repeatable, but **wrong**. Xids are handed out in the order transactions **start**, not
+the order they **finish**. Above `xmin` there's a mix: 102 committed at 9:30, while 101 (a batch job
+started at 9:00) is still running. "Only below `xmin`" would hide 102:
+
+- **committed data goes missing.** The customer whose payment was 102 refreshes and doesn't see it,
+  which breaks even READ COMMITTED's promise;
+- **one slow transaction freezes everyone.** While 101 runs for three hours, every new snapshot hides
+  everything committed since 9:00;
+- **it can show a state that never existed.** A transaction below 101 that committed later, after
+  reading 102's change, would be visible, while the change it relied on wouldn't.
+
+So the snapshot has to say exactly which xids between `xmin` and `xmax` were still running. That's `xip`.
+Everything else in that range had finished, and counts if pg_xact says it committed.
+
+### Why do we need xmax?
+
+`xip` lists only the transactions running at 10:00. Now xid 104 starts at 10:01 and commits at 10:02.
+It's **not in `xip`**, because it wasn't running at 10:00, and pg_xact says committed. Without another
+rule, the reader would see 104's changes, even though 104 started *after* the snapshot.
+
+The snapshot can't list every future transaction. But xids are handed out in increasing order, so one
+number is enough: **anything ≥ `xmax` (104) started after the snapshot and doesn't count.**
+
+### Why do we need xmin, if it's just the smallest xid in xip?
+
+It adds no information: `xmin` is simply `min(xip)`, or equal to `xmax` when `xip` is empty. It's stored
+because that one precomputed number gets used constantly:
+
+- **Speed.** The visibility check runs for every tuple a query reads, and most tuples were written long
+  ago. "Is this xid below `xmin`?" is one comparison. If it is, the transaction finished before the
+  snapshot and can't be in `xip`, so the search through `xip` (which can hold hundreds of xids on a busy
+  server) is skipped.
+- **VACUUM.** Each connection publishes its snapshot's `xmin`. The oldest one across the server is the
+  line below which dead tuples can be removed. VACUUM reads one number per connection, not every
+  connection's whole `xip` list.
+
+### So what is the rule?
+
+A transaction's work **counts** for a snapshot only if **all three** hold:
+
+1. its xid is **below `xmax`**: it had started;
+2. it is **not in `xip`**: it wasn't still running;
+3. pg_xact says **committed**: it didn't roll back.
+
+For the snapshot above, checked at 10:05:
+
+| xid | Status at 10:05 | Decided by | Counts? |
+| --- | --- | --- | --- |
+| 98 | aborted | below `xmin` → finished; pg_xact: aborted | no |
+| 100 | committed | below `xmin` → finished; pg_xact: committed | **yes** |
+| 101 | committed at 10:02 | in `xip` | no |
+| 102 | committed | not in `xip`, below `xmax`; pg_xact: committed | **yes** |
+| 103 | rolled back at 10:04 | in `xip` | no |
+| 104 | started 10:01, committed 10:02 | ≥ `xmax` | no |
+
+And a **tuple is visible** when its creator counts and its replacer doesn't:
+
+```
+visible  =  counts(tuple's xmin)  AND NOT  counts(tuple's xmax)
+```
+
+### What if a transaction in xip changed a row we need?
+
+Nothing breaks, and the reader doesn't wait. When 101 updated Asha's row, it didn't overwrite anything.
+It stamped `xmax = 101` on the old tuple and wrote a new one. **Both are still in the table**:
+
+| ctid | balance | tuple xmin | tuple xmax | For our snapshot (101 in `xip`) |
+| --- | --- | --- | --- | --- |
+| (0,1) | ₹500 | 100 | 101 | creator 100 counts; replacer 101 doesn't → **visible** |
+| (0,4) | ₹600 | 101 | 0 | creator 101 doesn't count → not visible |
+
+The reader gets **₹500**: the version from before 101's change. The same logic covers every kind of
+change by a transaction the snapshot doesn't count:
+
+| It… | Its effect | The reader sees |
+| --- | --- | --- |
+| updated a row | old tuple's `xmax` = its xid; new tuple's `xmin` = its xid | the **old** version |
+| deleted a row | old tuple's `xmax` = its xid | the row, **still there** |
+| inserted a row | new tuple's `xmin` = its xid | **nothing**: the row doesn't exist yet |
+
+The same row read by different snapshots gives different answers, and each answer is consistent:
+
+| The reader's snapshot | ₹500 tuple (xmin 100, xmax 101) | ₹600 tuple (xmin 101) | Sees |
+| --- | --- | --- | --- |
+| taken while 101 was running | 100 counts, 101 doesn't → **visible** | 101 doesn't count | **₹500** |
+| taken after 101 committed | 101 counts → replaced | 101 counts → **visible** | **₹600** |
+| any snapshot, if 101 rolled back | 101 aborted → replacement doesn't count → **visible** | creator aborted | **₹500** |
+
+For any snapshot, exactly one version of the row passes the test. The reader takes it, holds no lock,
+and never waits for 101.
+
+## When does Postgres take a row lock, and when does it release it?
+
+### When is the lock taken?
+
+**While the statement runs, at the moment it reaches each row**, not up front. An
+`UPDATE accounts SET … WHERE city = 'Pune'` locks the Pune rows one by one as it finds them.
+
+| Statement | Row lock |
+| --- | --- |
+| plain `SELECT` | **none** |
+| `UPDATE` | an exclusive row lock on each row it changes |
+| `DELETE` | an exclusive row lock on each row it deletes |
+| `SELECT … FOR UPDATE` | the same exclusive lock, without changing the row |
+| `SELECT … FOR SHARE` | a shared row lock: others may also share-lock it, nobody may change it |
+| `INSERT` | **none needed**: the new row is invisible to everyone else until commit, so nobody can touch it. (If two transactions insert the same unique key, the second waits to see whether the first commits) |
+
+(Postgres has four row-lock strengths. Besides `FOR UPDATE` and `FOR SHARE` there are the weaker
+`FOR NO KEY UPDATE` and `FOR KEY SHARE`. An UPDATE that doesn't change a key column takes the weaker one,
+so foreign-key checks on child tables don't have to wait for it.)
+
+### Where is the lock stored?
+
+**In the row itself.** Locking a row means writing your xid into the tuple's `xmax` (the same field an
+UPDATE stamps), plus a few flag bits saying which lock strength it is. For `FOR UPDATE` / `FOR SHARE`, a
+flag also says "this xmax is only a lock, not a delete". When several transactions share-lock one row,
+`xmax` holds a *MultiXact id* that stands for the whole group.
+
+There's no lock table holding one entry per row. So Postgres can lock millions of rows without running
+out of lock memory.
+
+### What happens to a transaction that wants a locked row?
+
+It reads the tuple's `xmax`, finds xid 201 there, and checks whether 201 is still running. If it is, the
+transaction **waits for transaction 201 to end**. Every transaction holds a lock on its own xid in the
+lock manager for its whole life. Waiting for "the row" really means waiting on that xid lock, which is
+why `pg_locks` shows the waiter on a `transactionid`, not on a row.
+
+If waits form a circle (T1 waits for T2, T2 waits for T1), Postgres notices after `deadlock_timeout`
+(1 s by default) and aborts one of them with a deadlock error.
+
+### When is it released?
+
+**Only when the transaction ends**, at COMMIT or ROLLBACK. Never when the statement finishes, and there's
+no way to release one row's lock early.
+
+Releasing is also **free**. Nothing goes back to the rows to erase the `xmax` stamps. When the
+transaction ends:
+
+- its **xid lock is released**, so every transaction waiting on it wakes up;
+- its xid is **no longer running**, so its `xmax` stamps stop meaning "locked".
+  - **COMMIT** → pg_xact says committed → the stamps now mean "replaced / deleted by 201" (for an
+    UPDATE or DELETE), or just a finished lock (for FOR UPDATE / FOR SHARE).
+  - **ROLLBACK** → pg_xact says aborted → the stamps are ignored. The old version is live and unlocked
+    again, as if 201 had never touched it.
+
+One exception: `ROLLBACK TO SAVEPOINT` releases the row locks taken **after** that savepoint, because
+that part of the work is undone.
+
+### Why hold every lock until the end?
+
+If T1 released its lock right after its UPDATE statement, T2 could change the same row while T1 might
+still roll back. T1's rollback would then wipe out T2's change, or T2 would build on a value that never
+became real. Holding all locks until the end (*strict two-phase locking*) means nobody can touch what
+you changed until it's final.
+
+### Example
+
+| # | T1 (xid 201) | T2 (xid 202) | Asha's tuples |
+| --- | --- | --- | --- |
+| 1 | `UPDATE … SET balance = 600 WHERE id = 1` → **lock taken**: old tuple's `xmax` = 201 | | (₹500, xmax **201**) + (₹600, xmin 201) |
+| 2 | | `UPDATE … WHERE id = 1` → sees `xmax = 201`, 201 is running → **waits** on xid 201 | same |
+| 3 | `COMMIT` → pg_xact[201] = committed, **xid lock released** | **wakes up** | same, now committed |
+| 4 | | what T2 does now depends on its **isolation level** (next section) | |
+
+If T1 had run `ROLLBACK` at step 3, T2 would wake up, see that 201 aborted, and update the ₹500 version
+as if nothing had happened.
+
+## How does each isolation level work in Postgres?
+
+Every level uses the same machinery from above: tuples with `xmin` / `xmax`, snapshots, and row locks
+held until the end. The levels differ in only three choices:
+
+1. **When the snapshot is taken**: per statement, or once per transaction?
+2. **What a writer does after waiting** for a row lock, once the other transaction commits: re-check, or
+   fail?
+3. **Whether reads are tracked** to catch conflicts no row lock can see.
+
+The examples below share one table and one row: `accounts`, Asha, ₹500, created long ago by xid 100.
+
+### READ UNCOMMITTED
+
+**Postgres doesn't have it.** Asking for READ UNCOMMITTED gives you READ COMMITTED. Reading uncommitted
+data would save nothing: handing a reader the committed version from its snapshot costs the same as
+handing it the newest one.
+
+### READ COMMITTED *(the default)*
+
+| Choice | READ COMMITTED |
+| --- | --- |
+| Snapshot | a **new one at the start of every statement** |
+| Row locks | UPDATE / DELETE / FOR UPDATE lock rows until the transaction ends; plain SELECT locks nothing |
+| After waiting for a locked row | follow the row to its **newest version**, **re-check the WHERE clause** on it, and update that |
+| Reads tracked? | no |
+
+**Example 1: two reads in one transaction can disagree.**
+
+| # | T1 (reader) | T2 (writer, becomes xid 201) | Asha's tuples |
+| --- | --- | --- | --- |
+| 1 | `BEGIN` | | (₹500, xmin 100) |
+| 2 | `SELECT balance` → new snapshot, 201 not started → **₹500** | | same |
+| 3 | | `UPDATE … SET balance = 600` | (₹500, xmax 201) + (₹600, xmin 201) |
+| 4 | `SELECT balance` → new snapshot, `xip = [201]` → **₹500**, no waiting | | same |
+| 5 | | `COMMIT` | same, 201 committed |
+| 6 | `SELECT balance` → new snapshot, 201 finished and committed → **₹600** | | same |
+
+Step 4 shows MVCC at work: T1 read a row T2 had locked and didn't wait. Step 6 shows the cost of a new
+snapshot per statement: the same SELECT in the same transaction returned a different value, a
+*non-repeatable read*. Had T2 inserted a new matching row, it would likewise appear at step 6: a
+*phantom*.
+
+**Example 2: two writers on the same row.**
+
+| # | T1 (xid 201) | T2 (xid 202) | Result |
+| --- | --- | --- | --- |
+| 1 | `UPDATE … SET balance = balance + 100` → locks the row, writes ₹600 | | |
+| 2 | | `UPDATE … SET balance = balance + 200` → row locked by 201 → **waits** | |
+| 3 | `COMMIT` | wakes; follows the row to its newest version (₹600), re-checks `WHERE id = 1`: still matches → writes **₹800** | ₹800 ✓ |
+
+Because the UPDATE re-reads the **newest** version after waiting, `balance = balance + 200` is applied to
+₹600. Nothing is lost. But if the application had computed the value itself (read ₹500 earlier, then
+`SET balance = 700`), step 3 would write ₹700 over T1's ₹600: a **lost update**. READ COMMITTED protects
+the row, not the decision your code made from an earlier read.
+
+### REPEATABLE READ
+
+| Choice | REPEATABLE READ |
+| --- | --- |
+| Snapshot | **one**, taken at the transaction's **first statement** (not at BEGIN), used for every statement after |
+| Row locks | the same as READ COMMITTED |
+| After waiting for a locked row | if the other transaction **committed** a change to the row: **ERROR 40001**, the transaction is aborted |
+| Reads tracked? | no |
+
+**Example 1: reads never change.** The same timeline as READ COMMITTED example 1, but T1's snapshot from
+step 2 is kept. At step 6, 201 is in that snapshot's `xip`, so it never counts: T1 reads **₹500** again.
+New rows inserted by others are invisible for the same reason. So Postgres's REPEATABLE READ also stops
+phantoms, which the SQL standard doesn't require. The technique is called *snapshot isolation*.
+
+**Example 2: the second writer fails.**
+
+| # | T1 | T2 | Asha's tuples |
+| --- | --- | --- | --- |
+| 1 | `SELECT balance` → snapshot: next xid 201, nothing running → ₹500 | | (₹500, xmin 100) |
+| 2 | | `SELECT balance` → snapshot: next xid 201 → ₹500 | same |
+| 3 | `UPDATE … SET balance = 600` → becomes **xid 201**, locks the row | | (₹500, xmax 201) + (₹600, xmin 201) |
+| 4 | | `UPDATE … SET balance = 700` → row locked by 201 → **waits** | same |
+| 5 | `COMMIT` | wakes | same, 201 committed |
+| 6 | | **ERROR 40001: could not serialize access due to concurrent update** | unchanged; T2 aborted |
+
+Why step 6 must fail: T2's snapshot says 201 doesn't count (201 ≥ the snapshot's `xmax`), so the only
+version T2 can see is ₹500. But that version has been **replaced**. Writing over the newest one (₹600)
+would mean building on a change T2's snapshot says doesn't exist. That's exactly a lost update, and it
+breaks the frozen view REPEATABLE READ promised. So the second writer fails (**first updater wins**), and
+the application must **retry** the whole transaction. The retry gets a fresh snapshot and sees ₹600.
+
+Two details:
+
+- The **row lock** only made T2 wait. The **error** came from the snapshot check after the wait. If T1
+  had rolled back, T2 would have updated ₹500 normally.
+- The check also fires without any waiting. If 201 had already committed before T2's UPDATE (but after
+  T2's snapshot), T2 fails at once.
+
+**What REPEATABLE READ still allows: write skew.** Alice and Bob are both on call; the rule is that at
+least one must stay. T1 checks ("2 on call, Alice can leave") and updates Alice's row. T2 checks the same
+and updates Bob's row. They changed **different rows**, so no row lock collides and no 40001 fires. Both
+commit, and nobody is on call.
+
+### SERIALIZABLE
+
+| Choice | SERIALIZABLE |
+| --- | --- |
+| Snapshot | the same as REPEATABLE READ: one per transaction |
+| Row locks | the same as REPEATABLE READ |
+| After waiting for a locked row | the same: 40001 if the other committed |
+| Reads tracked? | **yes**: every read leaves an **SIREAD lock**, a marker saying "this transaction read this row / page / table" |
+
+SIREAD locks are called locks, but they **never block anyone**. They're bookkeeping. Postgres uses them
+to notice when one transaction **writes something another concurrent transaction read**, and records that
+as a dependency between the two. If the dependencies form a pattern that no one-after-the-other order
+could produce, one transaction is aborted with **40001** (*"… due to read/write dependencies among
+transactions"*). Unlike row locks, SIREAD locks can outlive the transaction's commit: they're kept until
+every transaction that overlapped with it has finished.
+
+**Example: write skew is caught.**
+
+| # | T1 | T2 |
+| --- | --- | --- |
+| 1 | `SELECT … WHERE on_call` → 2 rows; SIREAD on Alice and Bob | |
+| 2 | | `SELECT … WHERE on_call` → 2 rows; SIREAD on Alice and Bob |
+| 3 | `UPDATE … Alice off` → T2 had read Alice: dependency T2 → T1 | |
+| 4 | | `UPDATE … Bob off` → T1 had read Bob: dependency T1 → T2 |
+| 5 | `COMMIT` ✓ | |
+| 6 | | `COMMIT` → the dependencies form a cycle → **ERROR 40001** |
+
+Bob stays on call. On retry, T2 sees only one doctor on call and doesn't leave.
+
+### Do both transactions need SERIALIZABLE?
+
+**Yes.** Postgres records reads (SIREAD locks) and checks writes against them **only for SERIALIZABLE
+transactions**. If one side runs at a lower level, its half of the dependencies is never seen.
+
+The doctors again, with T2 at READ COMMITTED:
+
+| # | T1 (SERIALIZABLE) | T2 (READ COMMITTED) |
+| --- | --- | --- |
+| 1 | reads on-call doctors → SIREAD on Alice, Bob | |
+| 2 | | reads on-call doctors → **no SIREAD recorded** |
+| 3 | updates Alice | |
+| 4 | | updates Bob → **not checked** against T1's read |
+| 5 | `COMMIT` ✓ | `COMMIT` ✓ → nobody on call |
+
+So every transaction that reads data to make a decision about the rule must run at SERIALIZABLE.
+
+### Can SSI abort a transaction that was actually fine?
+
+**Yes.** To stay cheap, SSI doesn't build the full dependency graph. It aborts when one transaction has
+a dependency coming **in** and one going **out**, with the last transaction already committed. Every
+real anomaly has that shape, but not every such shape is an anomaly:
+
+| # | T1 | T2 | T3 |
+| --- | --- | --- | --- |
+| 1 | reads row A | reads row B | |
+| 2 | | | writes row B, **commits** → T2 → T3 |
+| 3 | writes row C | writes row A → T1 → T2 | |
+| 4 | | `COMMIT` → **ERROR 40001** | |
+
+Running them one after another as **T1, T2, T3** gives exactly the same results (T1 saw A before T2
+changed it; T2 saw B before T3 changed it). So nothing was wrong, but T2 is aborted anyway.
+
+Coarse markers cause the same thing. A sequential scan marks the whole **table** as read, so a write to
+any row in it counts as a conflict, even a row the scan didn't care about. That's why every SERIALIZABLE
+transaction must be **retried** on 40001.
+
+### All four levels side by side
+
+| | Snapshot | Row locks | Writer finds the row changed by a committed transaction | Reads tracked | Still possible |
+| --- | --- | --- | --- | --- | --- |
+| READ UNCOMMITTED | = READ COMMITTED | | | | |
+| **READ COMMITTED** | per statement | writes, until end | re-check newest version, update it | no | non-repeatable reads, phantoms, lost updates (app-computed values), write skew |
+| **REPEATABLE READ** | per transaction | writes, until end | **40001** | no | write skew |
+| **SERIALIZABLE** | per transaction | writes, until end | **40001** | **SIREAD** | nothing; some false-alarm 40001s |

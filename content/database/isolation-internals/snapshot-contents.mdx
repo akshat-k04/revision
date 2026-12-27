@@ -1,0 +1,17 @@
+---
+title: What exactly is in a Postgres snapshot, and how does it decide whether a row version is visible?
+order: 2
+---
+
+<Crux label="Answer">
+Three values captured at one instant:
+
+- **`xmax`**: the next transaction id to be handed out. Anything ≥ it started later;
+- **`xip`**: the transactions **in progress** right then;
+- **`xmin`**: the oldest of those. Everything below it had finished.
+
+A transaction's work **counts** if its id is below `xmax`, not in `xip`, and `pg_xact` says committed.
+Every tuple stores `xmin` (creator) and `xmax` (deleter or updater). It's visible when the creator counts
+and the updater doesn't. InnoDB's read view is the same idea: `low_limit_id`, `m_ids`, `up_limit_id`,
+applied while walking the undo chain from the newest version back.
+</Crux>

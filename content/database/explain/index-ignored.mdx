@@ -1,0 +1,11 @@
+---
+title: There's an index on city, but SELECT * … WHERE city = 'Delhi' does a full scan. Bug?
+order: 1
+---
+
+<Crux label="Answer">
+Usually not. Delhi matches a large share of rows. Through the secondary index, each match needs its own
+random lookup into the clustered index; past a few percent of the table, reading every page once in order
+is cheaper. If the query only needed indexed columns (a covering index), the index would win at any
+selectivity.
+</Crux>

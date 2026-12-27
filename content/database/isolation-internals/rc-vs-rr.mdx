@@ -1,0 +1,11 @@
+---
+title: What is the only difference between READ COMMITTED and REPEATABLE READ for plain SELECTs in InnoDB?
+order: 7
+---
+
+<Crux label="Answer">
+**When the read view is made.** RC makes a new one for every statement, so each statement sees
+everything committed before it started. RR makes one at the transaction's first read and reuses it, so
+every SELECT in the transaction sees the same snapshot. (For locking reads they also differ in gap
+locks: RR takes them, RC doesn't.)
+</Crux>

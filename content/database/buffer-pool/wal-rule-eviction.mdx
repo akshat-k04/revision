@@ -1,0 +1,10 @@
+---
+title: A dirty page from an uncommitted transaction must be evicted. What has to happen first?
+order: 1
+---
+
+<Crux label="Answer">
+The redo log must be flushed up to that page's LSN. Then the page may be written (and the frame reused).
+Writing the page is allowed even though the transaction hasn't committed ("steal") — but only because the
+log on disk now describes the change, so recovery can undo it if the transaction never commits.
+</Crux>

@@ -1,0 +1,10 @@
+---
+title: T1 has updated a row and not committed. Does T2's plain SELECT of that row wait?
+order: 6
+---
+
+<Crux label="Answer">
+No. T2 takes no lock: it reads through its read view. T1's trx id is in T2's active list, so the newest
+version is invisible; T2 follows `DB_ROLL_PTR` into the undo log and returns the previous, committed
+version. Only a **locking** read (`FOR UPDATE` / `FOR SHARE`) would wait for T1's X lock.
+</Crux>

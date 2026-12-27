@@ -1,0 +1,16 @@
+---
+title: Your app sent COMMIT and got a connection reset. Did the transaction commit?
+order: 3
+---
+
+<Crux label="Answer">
+**You can't tell.** If the server crashed before the commit record was fsync'd, it rolled back. If it
+crashed after the fsync but before the OK reached you, it **is** committed and survives the restart. No
+protocol can close that window.
+
+So a blind retry can apply the change twice. Make retries safe:
+
+- an **idempotency key**, inserted in the same transaction under a unique constraint, so a duplicate fails;
+- in Postgres, save `pg_current_xact_id()` before COMMIT and check `pg_xact_status()` after reconnecting;
+- **read before retrying**: is the order already `PAID`?
+</Crux>

@@ -1,0 +1,34 @@
+---
+title: The Lab
+slug: lab
+part: planning
+order: 2
+itemsLabel: Questions
+oneLiner: "Pick a query, set its parameters, step through what the engine does — page by page, lock by lock."
+---
+
+## How to use it
+
+Choose a scenario on the left, adjust its parameters, then **step ▸** (or use ← →). The narration says
+what happened and why; every panel the step touched is outlined. Everything is computed by a small
+real engine modelled on InnoDB, so changing a parameter changes what actually happens — a different
+key can split a page, a different isolation level can let a phantom in.
+
+The engine is deliberately tiny so you can see all of it: **leaves hold 3 rows and internal pages 2
+separators** (a real 16 KB page holds hundreds), and the buffer pool has a handful of frames.
+
+<DbLab />
+
+## What each panel is
+
+| Panel | Shows |
+| --- | --- |
+| **Sessions** | each transaction's statements, results, isolation level, and whether it's waiting |
+| **Query pipeline** | parse → optimize → execute → return, with the plans the optimizer costed |
+| **PRIMARY / idx_city** | the two B+trees: pages (p1, s3…), keys, latches held right now (🔒), delete-marked records (struck) |
+| **Buffer pool** | frames in LRU order, pins, dirty pages (●) and their page LSN, hit/miss counters |
+| **Redo log** | every record with its LSN, what is fsync'd ("on disk") vs still in the log buffer |
+| **Lock manager** | record, gap, next-key and insert-intention locks — granted or waiting — and the wait-for graph |
+| **MVCC** | each row's version chain through the undo log, and which transaction can see which version |
+| **Postgres** | the same rows as Postgres heap tuples with xmin / xmax |
+| **Disk vs memory** | for the crash scenario: what the data file holds vs the buffer pool |

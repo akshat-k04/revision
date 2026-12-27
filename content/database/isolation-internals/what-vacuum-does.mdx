@@ -1,0 +1,28 @@
+---
+title: What does VACUUM do in Postgres, and why does it need to exist?
+order: 9
+---
+
+<Crux label="Answer">
+**Why it exists:** Postgres never overwrites or removes a row in place. An UPDATE leaves the old tuple
+behind (with `xmax` set), a DELETE only stamps `xmax`, and a rolled-back transaction leaves its tuples in
+the table. Without cleanup, tables would grow forever.
+
+**What it does:**
+
+- **Removes dead tuples.** A tuple is dead when the transaction that replaced or deleted it committed
+  before the oldest running snapshot (so no reader can still need it), or when its creator aborted. Their
+  index entries are removed too.
+- **Makes the space reusable.** Freed space is recorded in the *free space map*, so new tuples fill those
+  holes. Plain VACUUM does **not** shrink the file. Only `VACUUM FULL` rewrites the table smaller, and it
+  locks the table against everything while it runs.
+- **Updates the visibility map.** Pages whose tuples are all visible to everyone get marked, so later
+  vacuums skip them and index-only scans needn't visit the table.
+- **Freezes old tuples.** Xids are 32-bit and wrap around after about 4 billion transactions. VACUUM
+  marks very old tuples *frozen*, meaning "visible to everyone, forever", so a wrapped-around xid can't
+  make them look like they're from the future.
+
+It runs **alongside** normal reads and writes (it doesn't take a blocking table lock), usually as
+**autovacuum** in the background. It can't remove anything newer than the oldest open snapshot. So one
+long or idle-in-transaction session stops it, and tables bloat.
+</Crux>

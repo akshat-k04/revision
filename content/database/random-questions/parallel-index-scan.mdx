@@ -1,0 +1,28 @@
+---
+title: What is a parallel index scan?
+order: 6
+---
+
+<Crux label="Answer">
+An index scan split across **several worker processes**, so one large query uses several CPU cores.
+
+**In Postgres** (since v10): for a large index range, the leader starts workers (`Gather` in EXPLAIN). The
+workers take turns claiming the **next leaf page** of the index range. Each reads the matching entries on
+its page and fetches their rows from the heap, and `Gather` merges their output. The same idea gives
+**parallel index-only scans** and **parallel bitmap heap scans** (the leader builds the bitmap; workers
+split the heap pages).
+
+```
+Gather  (workers planned: 4)
+  ->  Parallel Index Scan using orders_created_at_idx on orders
+        Index Cond: (created_at >= '2026-01-01')
+```
+
+It's worth it only for **big** scans, because starting workers and merging results has a fixed cost.
+`min_parallel_index_scan_size` (default 512 kB of index) and `max_parallel_workers_per_gather` control
+when it's used. For a lookup of a few rows it's never chosen.
+
+**MySQL** has no general parallel query. InnoDB can read the clustered index in parallel only for a few
+operations, such as `SELECT COUNT(*)` without a WHERE clause and `CHECK TABLE`
+(`innodb_parallel_read_threads`, 8.0.14+).
+</Crux>

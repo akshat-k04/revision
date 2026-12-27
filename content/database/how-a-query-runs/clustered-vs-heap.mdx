@@ -1,0 +1,14 @@
+---
+title: Why does a secondary index in InnoDB store the primary key instead of a row pointer?
+order: 2
+---
+
+<Crux label="Answer">
+Rows in InnoDB live inside the clustered B+tree, and they **move** when pages split or merge. If
+secondary indexes stored physical locations, every split would have to update every secondary index.
+Storing the primary key keeps them stable — at the cost of a second tree walk per lookup, and of
+copying the PK into every secondary entry (which is why long primary keys make every index bigger).
+
+Postgres stores a physical location (ctid) instead, because its heap rows don't move — but an UPDATE
+creates a new tuple at a new location, so indexes need a new entry unless the update is HOT.
+</Crux>

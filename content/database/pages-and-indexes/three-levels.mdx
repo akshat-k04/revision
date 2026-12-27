@@ -1,0 +1,11 @@
+---
+title: How many disk reads does a primary-key lookup on a billion-row table take?
+order: 1
+---
+
+<Crux label="Answer">
+About **one**. With ~1,000 children per internal page, 3 levels cover ~10⁹ rows (4 levels if rows are
+wide). The root and the second level are a few MB at most and stay in the buffer pool on any busy
+server, so only the leaf may need a disk read. That is why B+trees stay fast as tables grow: depth grows
+with log₁₀₀₀ of the row count.
+</Crux>

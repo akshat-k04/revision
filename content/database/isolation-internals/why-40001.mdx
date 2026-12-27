@@ -1,0 +1,21 @@
+---
+title: In Postgres REPEATABLE READ, why does an UPDATE fail with "could not serialize access due to concurrent update"?
+order: 1
+---
+
+<Crux label="Answer">
+Your snapshot was taken **before** another transaction changed this row and committed. So:
+
+- the version **you can see** has been replaced: its `xmax` holds the other transaction's id, and that
+  transaction committed;
+- the version that **replaced it** is invisible to you: its xid was in your snapshot's `xip`, or ≥ its
+  `xmax`.
+
+An UPDATE must change the **newest** version, but doing that would write on top of a change your snapshot
+says doesn't exist. That's a lost update, and it breaks REPEATABLE READ's frozen view. So Postgres
+aborts you instead (**first updater wins**).
+
+If the other transaction was still running, you first **wait** on its row lock, then get the error when it
+commits. If it rolls back, your UPDATE goes through. Fix: retry the whole transaction. READ COMMITTED
+would instead re-read the newest version and update it.
+</Crux>

@@ -1,0 +1,11 @@
+---
+title: Why does an INSERT of id 45 wait when nobody holds a lock on row 45?
+order: 1
+---
+
+<Crux label="Answer">
+Another transaction holds a **next-key or gap lock** on the gap 45 falls into — for example from
+`SELECT … WHERE id BETWEEN 30 AND 60 FOR UPDATE` under REPEATABLE READ, which locks the next-key of 50
+(the gap 40–50 included). The insert needs an insert-intention lock on that gap and must wait. This is
+how InnoDB keeps phantoms out of locked ranges.
+</Crux>

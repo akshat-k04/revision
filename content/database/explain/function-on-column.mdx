@@ -1,0 +1,10 @@
+---
+title: Why does WHERE DATE(created_at) = '2026-01-01' ignore the index on created_at?
+order: 3
+---
+
+<Crux label="Answer">
+The index is sorted by `created_at`, not by `DATE(created_at)`, so the engine can't seek to a computed
+value — it would have to compute it for every row. Rewrite as a range on the raw column:
+`created_at >= '2026-01-01' AND created_at < '2026-01-02'`, which is a single index range scan.
+</Crux>

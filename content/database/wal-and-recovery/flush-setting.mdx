@@ -1,0 +1,10 @@
+---
+title: What do you trade by setting innodb_flush_log_at_trx_commit = 2?
+order: 3
+---
+
+<Crux label="Answer">
+Commits write the log to the OS but fsync only about once a second. A MySQL crash loses nothing (the OS
+still has the data), but a power or OS crash can lose up to ~1 second of committed transactions. You get
+much higher commit throughput on slow-fsync storage in exchange.
+</Crux>

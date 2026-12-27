@@ -1,0 +1,9 @@
+---
+title: A transaction committed, but its page was never written. The server loses power. Is the change lost?
+order: 1
+---
+
+<Crux label="Answer">
+No. The commit returned only after the redo log was fsync'd past the COMMIT record. On restart, redo
+finds the record, sees the page on disk is older (page LSN < record LSN), and reapplies the change.
+</Crux>

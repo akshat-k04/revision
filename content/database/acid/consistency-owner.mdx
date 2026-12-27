@@ -1,0 +1,15 @@
+---
+title: Who is responsible for the C in ACID — the database or the application?
+order: 4
+---
+
+<Crux label="Answer">
+**Both.** The database enforces only the rules you **declare**: types, NOT NULL, keys, foreign keys, CHECK.
+Atomicity makes sure a failed transaction doesn't half-apply them. Every other invariant ("debits equal
+credits") holds only if the application's transactions are correct, and the isolation level stops
+concurrent transactions from combining into an invalid state.
+
+That makes C different from A, I and D, which the database provides on its own. Declare as many rules as
+you can as constraints. On MySQL, also check that `CHECK` is enforced (8.0.16+) and that strict
+`sql_mode` is on.
+</Crux>

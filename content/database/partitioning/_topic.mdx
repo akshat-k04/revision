@@ -1,0 +1,151 @@
+---
+title: Partitioning
+slug: partitioning
+part: scaling
+order: 9
+itemsLabel: Questions
+oneLiner: "Splitting one table into pieces on the same server: rows (horizontal) or columns (vertical), what you gain, and what it costs."
+---
+
+## What is partitioning?
+
+Partitioning splits one big table into smaller pieces that live on the **same database server**. The
+application still sees one logical table (or, for vertical splits, a pair of tables joined by key).
+
+There are two directions to cut:
+
+| Kind | Splits by | Example |
+| --- | --- | --- |
+| **Horizontal** | rows | `orders` from January in one piece, February in another |
+| **Vertical** | columns | `users(id, name, email)` in one table, `bio` and `avatar` in another |
+
+Spreading pieces across **different servers** is sharding, not partitioning: see [Sharding](/database/sharding/).
+
+## What is horizontal partitioning?
+
+Every partition has the same columns but holds a different subset of rows, chosen by a **partition key**.
+Say `orders` gets 5 million rows a month and you keep two years. Partition it by month on `created_at`:
+24 partitions of 5 million rows each instead of one table of 120 million.
+
+### What do you gain?
+
+**1. Queries that filter on the key touch only the matching partitions (partition pruning).**
+A report on last month's orders:
+
+```sql
+SELECT sum(amount) FROM orders
+WHERE created_at >= '2026-11-01' AND created_at < '2026-12-01';
+```
+
+The planner sees the range and reads only the November partition: 5 million rows and one small index,
+not 120 million rows and one huge index. `EXPLAIN` shows only `orders_2026_11` in the plan.
+
+**2. Deleting old data becomes a metadata operation.** Retention says "keep two years". Without
+partitions you run:
+
+```sql
+DELETE FROM orders WHERE created_at < '2025-01-01';  -- 5M rows: hours of undo/WAL, locks, bloat
+```
+
+With partitions you drop the whole piece in milliseconds:
+
+```sql
+ALTER TABLE orders DROP PARTITION p2024_12;          -- MySQL
+DROP TABLE orders_2024_12;                           -- Postgres (or DETACH PARTITION first)
+```
+
+No row-by-row work, no dead rows for vacuum to clean up, no replication lag spike.
+
+### What does it cost?
+
+**1. Queries without the partition key hit every partition.** The order page looks up by id:
+
+```sql
+SELECT * FROM orders WHERE id = 98213377;
+```
+
+`id` says nothing about the month, so the database probes all 24 partitions' indexes: 24 lookups instead
+of one. Same for "all orders of customer 42". Partition by the column most queries filter on.
+
+**2. Uniqueness must include the partition key.** Each partition has its own indexes and there is no
+global index, so the database can only enforce a unique constraint that contains the key. The primary key
+becomes `(id, created_at)`, and "order number is unique across the table" is now the application's job.
+
+**3. Engine restrictions.** Partitioned InnoDB tables in MySQL cannot have foreign keys in either
+direction: `order_items` can no longer reference `orders`.
+
+## What is a partitioned table?
+
+It is the engine's built-in horizontal partitioning: you declare a parent table and its partitions, and
+the engine routes inserts and prunes queries for you.
+
+```sql
+-- PostgreSQL: the parent holds no rows; each partition is a real table
+CREATE TABLE orders (
+  id bigint, amount numeric, created_at timestamptz NOT NULL,
+  PRIMARY KEY (id, created_at)
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE orders_2026_11 PARTITION OF orders
+  FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');
+```
+
+MySQL declares the partitions inline in `CREATE TABLE`, for example
+`PARTITION BY RANGE (TO_DAYS(created_at)) (PARTITION p2026_11 VALUES LESS THAN (TO_DAYS('2026-12-01')), ...)`.
+
+Where the two engines differ:
+
+| | PostgreSQL | MySQL (InnoDB) |
+| --- | --- | --- |
+| Methods | RANGE, LIST, HASH | RANGE, LIST, HASH, KEY (plus RANGE/LIST COLUMNS) |
+| PK / unique keys | must include the partition key | must include every column used by the partition expression |
+| Foreign keys | supported (both directions since v12) | not supported on partitioned tables |
+| Row with no matching partition | error, unless a `DEFAULT` partition exists | error, unless a catch-all like `VALUES LESS THAN MAXVALUE` exists |
+| Remove old data | `DETACH PARTITION` (can be `CONCURRENTLY`) then `DROP TABLE` | `DROP PARTITION`, or `EXCHANGE PARTITION` to archive |
+
+In both, someone has to create next month's partition ahead of time (a cron job or a tool like
+`pg_partman`), or inserts for the new month fail.
+
+## What is vertical partitioning?
+
+You move some columns into a second table with the same primary key, a 1:1 split. Neither engine does this
+for you; it is a schema design choice.
+
+```sql
+users         (id PK, name, email, status, last_login_at)   -- read on every request
+user_profiles (user_id PK -> users.id, bio TEXT, avatar_url, preferences JSON)  -- read on the profile page
+```
+
+### What do you gain?
+
+**1. The hot table gets narrower, so more rows fit in memory.** If `bio` and `preferences` average 1.5 KB
+and the rest of the row is 100 bytes, an 8 KB page holds about 5 full rows but about 70 narrow ones. The
+login check, the admin user list and every join on `users` now read 14 times fewer pages, and far more of
+the table stays in the [buffer pool](/database/buffer-pool/).
+
+**2. Frequent updates get cheaper.** `last_login_at` changes on every login. In Postgres an update writes
+a new copy of the row; with `bio` moved out, that copy is 100 bytes, not 1.6 KB.
+
+Both engines already store very large values out of line (Postgres TOAST, InnoDB off-page columns), so the
+win is biggest with many medium columns that most queries never read.
+
+### What does it cost?
+
+**1. Reading the whole row needs a join.** The profile page now runs
+`SELECT ... FROM users u JOIN user_profiles p ON p.user_id = u.id WHERE u.id = 42`: two index lookups
+instead of one. If most queries need both halves, you made things slower.
+
+**2. Writes touch two tables.** Creating a user is two inserts that must share a transaction, and nothing
+in the database forces every `users` row to have its `user_profiles` row. Code has to handle a missing one.
+
+## When should you partition, and when not?
+
+Partition **horizontally** when the table is large (tens of millions of rows), most queries filter on one
+column such as a date or tenant, and old data is removed in bulk: orders, events, logs. Partition
+**vertically** when a few columns are read constantly and many wide ones rarely.
+
+Do not partition when a good index already makes queries fast, when your main queries do not filter on
+one column (pruning never kicks in), or when you need global unique constraints, or foreign keys in MySQL.
+
+If one server is running out of disk, CPU or write throughput, partitioning will not help, since every
+partition still lives on that server. That is when you look at [Sharding](/database/sharding/).

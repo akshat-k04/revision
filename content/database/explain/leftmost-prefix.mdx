@@ -1,0 +1,10 @@
+---
+title: Index (city, status). Which of these can use it — WHERE city = ?, WHERE status = ?, WHERE city = ? ORDER BY status?
+order: 2
+---
+
+<Crux label="Answer">
+`city = ?` — yes (leftmost column). `city = ? ORDER BY status` — yes, and the sort is free: within one
+city the entries are already ordered by status. `status = ?` alone — no: entries are sorted by city
+first, so rows with one status are scattered across the whole index (at best a full index scan).
+</Crux>

@@ -1,0 +1,10 @@
+---
+title: idx_status(status) exists. Why is SELECT id FROM orders WHERE status = 'NEW' faster than SELECT *?
+order: 3
+---
+
+<Crux label="Answer">
+Every idx_status entry is (status, id) — the primary key rides along in each secondary entry. `SELECT id`
+needs nothing else, so it's answered from the index alone. `SELECT *` must go back to the clustered index
+for every matching row: one extra B+tree walk per row.
+</Crux>

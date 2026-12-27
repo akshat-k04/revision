@@ -1,0 +1,18 @@
+---
+title: Why doesn't REPEATABLE READ prevent write skew, and how do you stop it?
+order: 4
+---
+
+<Crux label="Answer">
+In write skew, both transactions read the same rows but **update different ones**. No row is written by
+both, so there is no lock conflict and no first-updater-wins error. Each transaction was correct on its
+snapshot; only the combination breaks the rule ("at least one doctor on call").
+
+Stop it by making the conflict visible:
+
+- **lock what you checked**: `SELECT … WHERE on_call FOR UPDATE`, so the second transaction waits, then
+  re-checks;
+- **materialize the conflict**: have both transactions update one shared row (e.g. a per-shift counter);
+- **SERIALIZABLE + retry**: Postgres SSI aborts one of the pair with 40001; InnoDB's shared locks turn it
+  into a deadlock (1213) instead.
+</Crux>

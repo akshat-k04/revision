@@ -1,0 +1,16 @@
+---
+title: A statement fails with a duplicate-key error halfway through a transaction. What happens next in MySQL, and in Postgres?
+order: 2
+---
+
+<Crux label="Answer">
+**MySQL** rolls back just that statement; the transaction stays open. If the application carries on and
+COMMITs, the statements before and after the error are committed: half a transaction.
+
+**Postgres** marks the whole transaction **aborted**. Every later statement fails with *current
+transaction is aborted, commands ignored until end of transaction block*, and COMMIT replies ROLLBACK.
+
+Either way: on any error, ROLLBACK (or `ROLLBACK TO SAVEPOINT`) and decide deliberately. One related MySQL
+trap: a **lock wait timeout (1205)** also rolls back only the statement, leaving the transaction open and
+holding its locks.
+</Crux>

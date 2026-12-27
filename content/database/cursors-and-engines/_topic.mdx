@@ -1,0 +1,76 @@
+---
+title: Cursors, DBMS and Storage Engines
+slug: cursors-and-engines
+part: planning
+order: 1.5
+itemsLabel: Questions
+oneLiner: "The DBMS is the whole server; the storage engine is the part that keeps rows on disk; a cursor lets you read a result a few rows at a time."
+---
+
+## What is a DBMS?
+
+The **database management system** is the whole server program: everything between your connection and
+the bytes on disk.
+
+| Layer | Does |
+| --- | --- |
+| Connections | network protocol, authentication, one session per client |
+| Parser | SQL text → a syntax tree; checks tables and columns exist |
+| Planner / optimizer | picks the cheapest way to run the query ([EXPLAIN](/database/explain/) shows its choice) |
+| Executor | runs the plan, step by step |
+| Transaction manager | BEGIN / COMMIT / ROLLBACK, isolation |
+| **Storage engine** | stores and finds rows on disk (next question) |
+| Around it | replication, backup, users and permissions, monitoring |
+
+## What is a storage engine, and how is it different from the DBMS?
+
+The **storage engine** is the part of the DBMS that actually **keeps the data**: page layout, indexes,
+the buffer pool, row locks and MVCC, the redo log, crash recovery. The upper layers decide *what* to
+read; the engine decides *how* it's stored and fetched.
+
+| | MySQL | PostgreSQL |
+| --- | --- | --- |
+| Design | **pluggable**: one server layer (SQL, optimizer, binlog, metadata locks) on top of interchangeable engines, chosen **per table** | **one built-in engine**, tightly integrated (a table access-method API exists since v12, rarely used) |
+| Engines | **InnoDB** (default: transactions, row locks, MVCC, crash-safe); MyISAM (no transactions, table-level locks, not crash-safe); MEMORY; others | heap tables + its index types (B-tree, hash, GIN, GiST, BRIN, …) |
+| `CREATE TABLE … ENGINE=InnoDB` | yes | no such option |
+
+Everything about MVCC, locks, the buffer pool and recovery on these pages describes **InnoDB**, not
+"MySQL" as a whole. A MyISAM table has none of it. Other systems follow the same split: MongoDB's engine
+is **WiredTiger**; many databases use **RocksDB** as theirs.
+
+## What is a cursor?
+
+A **pointer into a query's result** that lets you fetch rows **a batch at a time**, instead of receiving
+the whole result at once. It's useful for reading millions of rows without holding them all in memory.
+
+**Server-side cursor (Postgres):**
+
+```sql
+BEGIN;
+DECLARE big CURSOR FOR SELECT * FROM orders WHERE created_at < '2026-01-01';
+FETCH 1000 FROM big;    -- first 1,000 rows
+FETCH 1000 FROM big;    -- next 1,000
+CLOSE big;
+COMMIT;
+```
+
+The server keeps the query's position and state between `FETCH`es. A cursor lives inside its
+transaction, unless it's declared `WITH HOLD`.
+
+**MySQL** has server-side `DECLARE … CURSOR` only **inside stored procedures**. From an application, you
+get streaming through the driver instead: an unbuffered result set (e.g. Python's `SSCursor`, or JDBC
+with `useCursorFetch=true` and a fetch size).
+
+**The "cursor" in your driver** (`conn.cursor()` in Python) is usually just a handle for running
+statements. By default many drivers **load the whole result into client memory** when you execute.
+Check the driver's streaming option before looping over a huge table.
+
+## What does a cursor cost?
+
+- **It keeps a transaction open** for as long as you're fetching. That holds a snapshot, which stops
+  VACUUM / purge from cleaning up old versions, and holds any locks the transaction took.
+- **It holds server resources** (memory, sometimes a temporary copy of the result) until it's closed.
+
+For paging through results in an API, don't keep a cursor open between requests. Use **keyset
+pagination**: `WHERE id > :last_seen_id ORDER BY id LIMIT 100`. Each page is an index range scan, and
+nothing stays open between requests.

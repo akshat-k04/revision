@@ -1,0 +1,14 @@
+---
+title: For each letter of ACID, what mechanism actually provides it?
+order: 1
+---
+
+<Crux label="Answer">
+- **Atomicity**: undo information. InnoDB copies old values to the **undo log** before changing a row in
+  place; Postgres writes **new row versions** and marks an aborted transaction's id in `pg_xact`, so
+  readers skip its versions.
+- **Consistency**: declared constraints (keys, FKs, CHECK, types), enforced on every write. Business rules
+  rely on your code being correct, with A and I keeping concurrent transactions from interleaving badly.
+- **Isolation**: row locks plus **MVCC snapshots**, at the chosen isolation level.
+- **Durability**: the **write-ahead log**, fsync'd up to the commit record before COMMIT returns.
+</Crux>

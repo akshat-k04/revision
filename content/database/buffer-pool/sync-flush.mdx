@@ -1,0 +1,11 @@
+---
+title: Writes stall for a second every few minutes under heavy load. What's a likely cause?
+order: 2
+---
+
+<Crux label="Answer">
+The redo log is a fixed-size ring, and its space can only be reused once the pages changed by the oldest
+records are on disk. If page cleaners can't keep up with the write rate, the log fills and InnoDB
+blocks writers to flush dirty pages synchronously. Larger redo capacity and faster/more page cleaning
+(or less write volume) fix it.
+</Crux>

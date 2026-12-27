@@ -1,0 +1,101 @@
+---
+title: Latches
+slug: latches
+part: transactions
+order: 2.7
+itemsLabel: Questions
+oneLiner: "Short-lived locks a thread holds on in-memory structures for microseconds, so concurrent threads don't corrupt a page. Not the same thing as row locks."
+---
+
+## What is a latch?
+
+A **latch** is a very short-lived lock that protects a **data structure in memory** while a thread reads
+or changes its bytes. It's held for **microseconds**, never for a whole transaction.
+
+## Why is a latch needed?
+
+All work happens on pages in the **buffer pool** (memory). Say two threads touch the **same page** at
+the same instant:
+
+- Thread A (running T1) **inserts** a row. It has to shift the page's slot array and write the row into
+  free space.
+- Thread B (running T2) **reads** Ravi's row from the same page, walking that slot array.
+
+If B reads while A is halfway through shifting the slots, B follows a half-updated pointer and reads
+garbage, or crashes. If two threads insert at once, both may write into the same free space and corrupt
+the page.
+
+**Row locks don't help here.** T1 locked Asha's row and T2 wants Ravi's row: different rows, no row-lock
+conflict. Yet both are physically working on the **same 8 KB of memory**. Something has to make the
+threads take turns on the page's bytes. That's the latch.
+
+## How does a latch work?
+
+```
+Thread A (T1: insert)                 Thread B (T2: read Ravi)
+─────────────────────                 ────────────────────────
+X-latch page 7                        wants S-latch on page 7 → waits (microseconds)
+  shift slots, write the row
+release latch ───────────────────────► S-latch granted
+                                        read Ravi's row
+                                      release latch
+```
+
+- **S (shared) latch**: for reading the bytes. Many readers at once.
+- **X (exclusive) latch**: for changing the bytes. One thread only.
+- It's taken **just before** touching the structure and released **immediately after**. The thread then
+  moves on, still holding its **row lock** until commit, but not the latch.
+
+## How is a latch different from a lock?
+
+| | **Lock** | **Latch** |
+| --- | --- | --- |
+| Protects | logical data: "Asha's row", "the range 30–50" | physical memory: a page's bytes, a list, a hash table |
+| Owner | a **transaction** | a **thread**, while it runs a few instructions |
+| Held for | until COMMIT / ROLLBACK: milliseconds to hours | **microseconds** |
+| Purpose | **isolation**: transactions don't see or overwrite each other's work | **memory safety**: concurrent threads don't corrupt shared structures |
+| Deadlocks | can happen; **detected**, and a victim rolled back | **avoided by discipline**: latched in a fixed order, so no detector is needed |
+| Visible in | `pg_locks`, `performance_schema.data_locks` | only engine internals and contention stats |
+
+**An analogy:** a lock is **booking a meeting room** for the afternoon. Nobody else can book it until
+you're done. A latch is **holding the door handle** for the second it takes to walk through, so two
+people don't jam the doorway.
+
+## What gets latched?
+
+Every shared structure in memory has one:
+
+- **each buffer pool page**: reading or changing its rows;
+- **the buffer pool's lookup table and LRU list**: finding a page, or evicting one;
+- **the lock table itself**: adding or removing a row lock;
+- **the WAL / redo log buffer**: appending a log record;
+- **B+tree pages during a descent or split**: a split changes a leaf, its new sibling and the parent, so
+  all of them must be latched together.
+
+## What rules do engines follow with latches?
+
+1. **Always latch in the same order**: top-down in a B+tree, parent before child. Two threads can then
+   never wait for each other in a circle, so latches need no deadlock detection. Walking down a tree, a
+   thread latches the child **before** releasing the parent (*latch crabbing*), so no one can split the
+   child in between.
+2. **Never wait for a lock while holding a latch.** If T2 must wait seconds for T1's row lock, its thread
+   first releases the page latch. Otherwise one slow transaction would freeze the whole page, and every
+   row on it, for everyone.
+
+## What are latches called in Postgres and MySQL?
+
+- **Postgres:** *LWLocks* (lightweight locks), such as each buffer's **content lock**, plus even
+  simpler *spinlocks*. They show up as wait events in `pg_stat_activity`, e.g. `LWLock: BufferContent`.
+- **MySQL InnoDB:** *mutexes* and *rw-locks*: page latches, `buf_pool` mutexes, the lock-system mutex.
+  Visible via `SHOW ENGINE INNODB MUTEX` and `performance_schema`.
+
+## When do latches become a problem?
+
+A latch never blocks for seconds. The problem is **contention**: many threads fighting over one very hot
+structure. Examples:
+
+- a single counter row updated thousands of times a second;
+- every insert landing on the **last page** of an auto-increment index.
+
+The symptom is high CPU and low throughput, with nothing visibly "locked". The fix is to **spread the hot
+spot**: shard the counter, or use a different key pattern.
