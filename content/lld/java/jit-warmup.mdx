@@ -1,0 +1,18 @@
+---
+title: A freshly deployed Java service is slow for its first minute, then fast. Why, and what can you do?
+order: 3
+---
+
+<Crux label="Answer">
+**Warm-up.** The first requests run in the **interpreter**. Hot methods are compiled by C1, then
+recompiled by C2 once enough profile data exists. On top of that, classes load lazily and caches and
+connection pools start empty.
+
+Fixes:
+- Send **warm-up traffic** before the pod reports ready (the readiness probe passes only after it).
+- Start faster with **CDS / the Leyden AOT cache**, restore a warmed JVM with **CRaC**, or ship a
+  **GraalVM native image**.
+- Give the JIT enough CPU at start-up; a tight CPU limit starves the compiler threads.
+
+Also never benchmark cold code: use JMH, which runs warm-up iterations first.
+</Crux>

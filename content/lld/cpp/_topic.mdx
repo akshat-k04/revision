@@ -1,0 +1,129 @@
+---
+title: C++
+slug: cpp
+part: lang
+order: 3
+itemsLabel: Questions
+oneLiner: "Compiled ahead of time to machine code: the process memory layout, RAII and smart pointers, and how vptr/vtable make virtual calls work."
+---
+
+## From source to machine code
+
+C++ compiles **straight to machine code** for one OS and CPU, ahead of time. Nothing sits between your
+program and the hardware at runtime: no VM, no JIT, no garbage collector, no verifier.
+
+```mermaid
+flowchart LR
+src["order.cpp + headers"] -->|"preprocessor: #include, macros"| tu["Translation unit"]
+tu -->|"compiler: -O2, target CPU"| obj["order.o: machine code"]
+obj -->|"linker + libraries"| exe["Executable for one platform"]
+```
+
+| | C++ (AOT) | Java (bytecode + JIT) |
+| --- | --- | --- |
+| When it is optimised | Once, at build time | While running, from a live profile |
+| Start-up | Instant, full speed | Interpreted first, fast after warm-up |
+| Portability | Rebuild per OS and CPU | One JAR everywhere |
+| Virtual calls | Inlined only if the compiler can prove the type | Speculatively inlined from the profile |
+| Safety | Bugs become undefined behaviour | Bytecode verified; errors become exceptions |
+
+Profile-guided optimisation (`-fprofile-generate`, then a training run, then `-fprofile-use`) gives C++ some
+of the JIT's knowledge, but it is fixed at build time.
+
+## Memory layout
+
+```mermaid
+flowchart TB
+K["Kernel space"]
+ST["Stack: locals, call frames. Grows DOWN. ~8MB per thread on Linux"]
+MM["mmap region: shared libs, large allocations, thread stacks"]
+HP["Heap: new / malloc. Grows UP"]
+BSS[".bss: uninitialised globals and statics (zeroed)"]
+DATA[".data: initialised globals and statics"]
+RO[".rodata: string literals, constants, vtables"]
+TX[".text: machine code"]
+K --- ST --- MM --- HP --- BSS --- DATA --- RO --- TX
+```
+
+| Segment | Example | Lifetime |
+| --- | --- | --- |
+| Stack | `int x = 5;` `Dog d;` `Dog* p` (the pointer itself) | Until the scope ends |
+| Heap | `new Dog()`, `malloc`, a `vector`'s buffer | Until `delete` / `free` (or a smart pointer does it) |
+| .data / .bss | `static int count;`, globals | Whole program |
+| .rodata | `"hello"`, vtables | Whole program |
+
+```cpp
+void f() {
+    int a = 10;              // stack
+    Dog d;                   // object on the stack; destructor runs at scope end
+    Dog* p = new Dog();      // pointer on the stack, Dog on the heap
+    vector<int> v(1000);     // vector header on the stack, 1000 ints on the heap
+    delete p;                // YOU free it (or use unique_ptr)
+}
+```
+
+- **RAII** — tie a resource's lifetime to an object's scope: the constructor acquires, the destructor releases.
+- **Smart pointers** — `unique_ptr` (sole owner), `shared_ptr` (ref-counted), `weak_ptr` (non-owning, breaks cycles).
+- **Pass by value copies the whole object** (copy constructor). Pass `&` or `*` to avoid the copy or to mutate.
+- Bugs the language lets you write: leak, dangling pointer, double free, buffer overflow.
+
+## virtual, vptr and vtable
+
+```cpp
+class Animal {
+public:
+    virtual void speak() { cout << "..."; }   // virtual = opt-in dynamic dispatch
+    virtual ~Animal() {}                       // ALWAYS virtual in a polymorphic base
+};
+class Dog : public Animal {
+public:
+    void speak() override { cout << "Woof"; } // override: compiler checks the signature
+};
+
+Animal* a = new Dog();
+a->speak();   // Woof
+```
+
+Without `virtual`, `a->speak()` prints `...`: the compiler binds the call from the pointer's declared type.
+
+```mermaid
+flowchart LR
+subgraph STACK["Stack"]
+  p["Animal* a"]
+end
+subgraph HEAP["Heap"]
+  obj["Dog object<br/>vptr (8 bytes) | fields"]
+end
+subgraph RO[".rodata (one per class)"]
+  vt["Dog vtable<br/>[0] Dog destructor<br/>[1] Dog::speak"]
+end
+p --> obj
+obj -->|"vptr"| vt
+vt --> fn["Dog::speak() machine code"]
+```
+
+- A class with any virtual function gets a **vtable** — one array of function pointers per class, in read-only data.
+- Each **object** carries a hidden **vptr** (usually the first 8 bytes) to its class's vtable. The constructor sets it.
+- `a->speak()` compiles to roughly `a->vptr[slot](a)`: load vptr, index, indirect call.
+- Cost: 8 bytes per object, one indirection, and no inlining unless the compiler can devirtualise.
+- Multiple inheritance gives an object **one vptr per polymorphic base**.
+- **The vptr is set during construction**, base first. A virtual call inside a base constructor runs the *base* version.
+
+| C++ trap | What happens | Fix |
+| --- | --- | --- |
+| Object slicing | `void f(Animal a)` given a Dog copies only the Animal part; the vptr is Animal's | Pass by pointer or reference |
+| Non-virtual destructor | `delete basePtr` skips `~Dog()` — leak or UB | `virtual ~Base()` |
+| Forgot `override` | A signature typo silently declares a new function | Always write `override` |
+| Pure virtual | `virtual void f() = 0;` makes the class abstract (the interface equivalent) | — |
+
+## JVM vs C++
+
+| | Java (JVM) | C++ |
+| --- | --- | --- |
+| Where objects live | Always the heap (the JIT may optimise it away) | Stack, heap or static — your choice |
+| Freeing | Garbage collector | Manual, or RAII / smart pointers |
+| Object header | 12 bytes (mark + klass) | None (plus a vptr only if virtual) |
+| Passing an object | Copy of the reference | Full copy unless `&` or `*` |
+| Layout complexity | Generations, Metaspace, code cache, native | Simple segments |
+| Typical bug | Leak via lingering references, GC pauses, OOM | Dangling pointer, double free, leak, UB |
+| Fragmentation | GC compacts the heap | Allocator fragmentation possible |
