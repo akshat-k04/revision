@@ -1,0 +1,601 @@
+---
+title: Behavioural Patterns
+slug: behavioural
+part: patterns
+order: 9
+itemsLabel: Questions
+oneLiner: "How objects interact and divide responsibility at runtime — Strategy, Observer and State carry most LLD rounds."
+---
+
+## Strategy ⭐⭐⭐
+
+**Idea:** a family of interchangeable algorithms behind one interface, chosen at runtime. It removes the
+`if/else` on type. **Example:** payment methods; the same shape fits parking fee, ride fare, bill split.
+
+```mermaid
+classDiagram
+class PaymentStrategy {
+  <<interface>>
+  +pay(amount)
+}
+class UpiPayment {
+  +pay(amount)
+}
+class CardPayment {
+  +pay(amount)
+}
+class WalletPayment {
+  +pay(amount)
+}
+class Checkout {
+  -PaymentStrategy strategy
+  +setStrategy(s)
+  +checkout(amount)
+}
+PaymentStrategy <|.. UpiPayment
+PaymentStrategy <|.. CardPayment
+PaymentStrategy <|.. WalletPayment
+Checkout o-- PaymentStrategy
+```
+
+```java
+checkout.setStrategy(new UpiPayment("user@upi"));
+checkout.checkout(499);
+```
+
+## Observer ⭐⭐⭐
+
+**Idea:** a **subject** keeps a list of **observers** and notifies them when its state changes —
+one-to-many, loosely coupled. **Example:** an order's status change notifies Email, SMS and Push.
+
+Think of a YouTube channel (subject) and its subscribers (observers): the channel doesn't know or care
+what each subscriber does with the notification; it just tells everyone on its list.
+
+```mermaid
+classDiagram
+class Subject {
+  <<interface>>
+  +subscribe(o)
+  +unsubscribe(o)
+  +notifyObservers()
+}
+class Observer {
+  <<interface>>
+  +update(event)
+}
+class Order {
+  -List observers
+  -Status status
+  +setStatus(s)
+}
+Subject <|.. Order
+Observer <|.. EmailObserver
+Observer <|.. SmsObserver
+Observer <|.. PushObserver
+Order o-- Observer : notifies
+```
+
+| Element | Role |
+| --- | --- |
+| `Subject` (interface) | The contract for anything watchable: subscribe, unsubscribe, notify |
+| `Order` | **Concrete subject**: holds `status` and the observer list; `setStatus` loops over the list calling `update` |
+| `Observer` (interface) | One method, `update(event)`, which the subject calls |
+| `EmailObserver`, `SmsObserver`, … | **Concrete observers**, each reacting its own way |
+| `Order o-- Observer` | Aggregation: the order holds references but doesn't own them, and knows them only as `Observer` — that's the loose coupling |
+
+`Subject` is an interface so any class (a `StockTicker`, a `Cart`) can become watchable with the same
+contract. Many implementations skip it and keep the list directly in `Order`; behaviour is the same.
+Adding `WhatsAppObserver` never touches `Order` — write the class and subscribe it.
+
+<Code>
+
+```java
+enum Status { PLACED, SHIPPED, DELIVERED }
+
+interface Observer { void update(String orderId, Status status); }   // push model
+
+interface Subject {
+    void subscribe(Observer o);
+    void unsubscribe(Observer o);
+    void notifyObservers();
+}
+
+class Order implements Subject {
+    private final String id;
+    private Status status = Status.PLACED;
+    private final List<Observer> observers = new CopyOnWriteArrayList<>();
+
+    Order(String id) { this.id = id; }
+
+    public void subscribe(Observer o)   { observers.add(o); }
+    public void unsubscribe(Observer o) { observers.remove(o); }
+    public void notifyObservers()       { for (Observer o : observers) o.update(id, status); }
+
+    public void setStatus(Status s) {
+        this.status = s;
+        notifyObservers();                       // state changed: tell everyone
+    }
+}
+
+class EmailObserver implements Observer {
+    public void update(String id, Status s) { System.out.println("Email: order " + id + " is " + s); }
+}
+class SmsObserver implements Observer {
+    public void update(String id, Status s) { System.out.println("SMS: order " + id + " is " + s); }
+}
+
+Order order = new Order("A101");
+Observer sms = new SmsObserver();
+order.subscribe(new EmailObserver());
+order.subscribe(sms);
+order.setStatus(Status.SHIPPED);      // Email + SMS
+order.unsubscribe(sms);
+order.setStatus(Status.DELIVERED);    // Email only
+```
+
+</Code>
+
+**Don't name it `notifyAll()`.** `Object.notifyAll()` already exists on every Java object, is `final`, and
+is for thread signalling. Use `notifyObservers()` or `publish()`.
+
+| Model | How | Trade-off |
+| --- | --- | --- |
+| **Push** | The subject sends the data: `update(orderId, status)` | Simple; every observer gets the same fixed data |
+| **Pull** | The subject sends itself: `update(Subject s)`; the observer calls the getters it needs | Flexible; observers now depend on the subject's getters |
+
+- `java.util.Observable` is deprecated (Java 9). Write your own interface, or use a reactive library.
+- Do slow work (real emails) asynchronously, so one slow observer doesn't stall the rest.
+- **Lapsed listener leak:** a forgotten subscription keeps the observer reachable forever. Unsubscribe.
+- Store observers in a `CopyOnWriteArrayList`, so subscribing during a notification doesn't throw.
+- Observer is a **one-to-many broadcast**. For two-way peer interaction, see Mediator.
+
+## State ⭐⭐⭐
+
+**Idea:** an object changes behaviour when its internal state changes. Each state is a class, and the
+transitions live inside the states. **Example:** a vending machine.
+
+```mermaid
+stateDiagram-v2
+[*] --> Idle
+Idle --> HasMoney : insertCoin
+HasMoney --> HasMoney : insertCoin
+HasMoney --> Dispensing : selectProduct (enough money)
+HasMoney --> Idle : cancel (refund)
+Dispensing --> Idle : delivered
+Dispensing --> OutOfStock : stock is zero
+OutOfStock --> Idle : refill
+```
+
+Without the pattern, every method is a pile of `if (state == IDLE) … else if (state == HAS_MONEY) …`,
+and every new state edits every method. With it:
+
+| Role | Class | Job |
+| --- | --- | --- |
+| **Context** | `VendingMachine` | Holds the current `State` and the shared data (balance, stock, price); forwards every action to the current state |
+| **State** (interface) | `State` | One method per action: `insertCoin`, `selectProduct`, `dispense`, `cancel`, `refill` |
+| **Concrete states** | `IdleState`, `HasMoneyState`, `DispensingState`, `OutOfStockState` | Implement each action for that state and call `machine.setState(...)` to move on |
+
+```mermaid
+classDiagram
+class VendingMachine {
+  -State state
+  +setState(s)
+  +insertCoin()
+  +selectProduct()
+  +dispense()
+}
+class State {
+  <<interface>>
+  +insertCoin(m)
+  +selectProduct(m)
+  +dispense(m)
+}
+VendingMachine o-- State
+State <|.. IdleState
+State <|.. HasMoneyState
+State <|.. DispensingState
+State <|.. OutOfStockState
+```
+
+Try it — the buttons are the machine's public methods; each one is forwarded to whichever state object
+is current:
+
+<VendingMachineDemo />
+
+<Code>
+
+```java
+interface State {
+    void insertCoin(int amount);
+    void selectProduct();
+    void dispense();
+    void cancel();
+    void refill(int count);
+}
+
+class VendingMachine {                                    // Context
+    final State idle, hasMoney, dispensing, outOfStock;   // one object per state, reused
+    private State state;
+    int balance = 0, stock;
+    final int price = 20;
+
+    VendingMachine(int stock) {
+        this.stock = stock;
+        idle = new IdleState(this);  hasMoney = new HasMoneyState(this);
+        dispensing = new DispensingState(this);  outOfStock = new OutOfStockState(this);
+        state = stock > 0 ? idle : outOfStock;
+    }
+    void setState(State s) { state = s; }
+
+    // No if/else anywhere: forward to the current state
+    public void insertCoin(int a) { state.insertCoin(a); }
+    public void selectProduct()   { state.selectProduct(); }
+    public void dispense()        { state.dispense(); }
+    public void cancel()          { state.cancel(); }
+    public void refill(int c)     { state.refill(c); }
+}
+
+class IdleState implements State {
+    private final VendingMachine m;
+    IdleState(VendingMachine m) { this.m = m; }
+    public void insertCoin(int a) { m.balance += a; m.setState(m.hasMoney); }   // Idle -> HasMoney
+    public void selectProduct()   { System.out.println("Insert money first."); }
+    public void dispense()        { System.out.println("Pay first."); }
+    public void cancel()          { System.out.println("Nothing to cancel."); }
+    public void refill(int c)     { m.stock += c; }
+}
+
+class HasMoneyState implements State {
+    private final VendingMachine m;
+    HasMoneyState(VendingMachine m) { this.m = m; }
+    public void insertCoin(int a) { m.balance += a; }
+    public void selectProduct() {
+        if (m.balance < m.price) { System.out.println("Need " + (m.price - m.balance) + " more."); return; }
+        m.setState(m.dispensing);                                   // HasMoney -> Dispensing
+        m.dispense();
+    }
+    public void dispense()    { System.out.println("Select a product first."); }
+    public void cancel()      { System.out.println("Refunded " + m.balance); m.balance = 0; m.setState(m.idle); }
+    public void refill(int c) { m.stock += c; }
+}
+
+class DispensingState implements State {
+    private final VendingMachine m;
+    DispensingState(VendingMachine m) { this.m = m; }
+    public void dispense() {
+        m.stock--;
+        System.out.println("Dispensed. Change " + (m.balance - m.price));
+        m.balance = 0;
+        m.setState(m.stock == 0 ? m.outOfStock : m.idle);           // -> OutOfStock or Idle
+    }
+    public void insertCoin(int a) { System.out.println("Please wait."); }
+    public void selectProduct()   { System.out.println("Please wait."); }
+    public void cancel()          { System.out.println("Too late to cancel."); }
+    public void refill(int c)     { m.stock += c; }
+}
+
+class OutOfStockState implements State {
+    private final VendingMachine m;
+    OutOfStockState(VendingMachine m) { this.m = m; }
+    public void insertCoin(int a) { System.out.println("Sold out. Coin " + a + " returned."); }
+    public void selectProduct()   { System.out.println("Sold out."); }
+    public void dispense()        { System.out.println("Sold out."); }
+    public void cancel()          { System.out.println("Nothing to cancel."); }
+    public void refill(int c)     { m.stock += c; m.setState(m.idle); }  // OutOfStock -> Idle
+}
+```
+
+</Code>
+
+- The **same call** does different things depending on the current state object — polymorphism
+  replacing `if/else`.
+- **Transitions live in the states**, so adding `MaintenanceState` is one new class plus the transitions
+  into it; the other states and the machine stay as they are.
+- The states hold no data of their own, so one instance each is created once and reused; shared data
+  lives in the context.
+- For 2–3 simple states an `enum` + `switch` is fine. Reach for the pattern when each state has many
+  actions or real logic.
+
+**State vs Strategy:** the same class shape. In State the object's own state drives the switch and states
+know about each other; in Strategy the *client* picks the algorithm and strategies are independent.
+Other uses: elevator, order lifecycle, traffic light, ATM.
+
+## Command ⭐⭐
+
+**Idea:** wrap a request in an object, so it can be queued, logged or **undone**.
+**Example:** a text editor with undo/redo.
+
+```mermaid
+classDiagram
+class Command {
+  <<interface>>
+  +execute()
+  +undo()
+}
+class TypeTextCommand {
+  -Editor editor
+  -String text
+  +execute()
+  +undo()
+}
+class DeleteCommand {
+  -Editor editor
+  -String deleted
+  +execute()
+  +undo()
+}
+class Editor {
+  +insert(text)
+  +delete(n)
+}
+class History {
+  -Deque undoStack
+  -Deque redoStack
+  +run(cmd)
+  +undo()
+  +redo()
+}
+Command <|.. TypeTextCommand
+Command <|.. DeleteCommand
+TypeTextCommand --> Editor : receiver
+DeleteCommand --> Editor : receiver
+History o-- Command
+```
+
+`History.run(cmd)` executes it, pushes it on the undo stack and clears the redo stack; `undo()` pops,
+calls `cmd.undo()` and pushes onto redo. The invoker (`History`) never knows what a command does. Same
+idea: job queues, remote-control buttons, transaction logs, macro recording.
+
+## Chain of Responsibility ⭐⭐
+
+**Idea:** pass a request along a chain of handlers; each one handles it or forwards it.
+**Example:** an ATM dispensing 2600 as 2000 + 500 + 100.
+
+```mermaid
+flowchart LR
+req["withdraw 2600"] --> H2000["2000 handler: 1 note, 600 left"]
+H2000 --> H500["500 handler: 1 note, 100 left"]
+H500 --> H100["100 handler: 1 note, 0 left"]
+```
+
+| Role | Class | Job |
+| --- | --- | --- |
+| **Handler** (abstract) | `DispenseHandler` | Holds `next` and the common logic: do my part, pass the rest on |
+| **Concrete handlers** | `Note2000Handler`, `Note500Handler`, `Note100Handler` | Each knows only its own denomination |
+| **Client** | — | Builds the chain once and sends every request to the **first** handler |
+
+<Code>
+
+```java
+abstract class DispenseHandler {
+    private DispenseHandler next;
+    private final int denomination;
+    DispenseHandler(int denomination) { this.denomination = denomination; }
+
+    DispenseHandler setNext(DispenseHandler next) { this.next = next; return next; }  // chainable
+
+    public void handle(int amount) {
+        int notes = amount / denomination, remaining = amount % denomination;
+        if (notes > 0) System.out.println("Dispensing " + notes + " x " + denomination);
+        if (remaining > 0) {
+            if (next != null) next.handle(remaining);
+            else System.out.println("Cannot dispense remaining " + remaining);
+        }
+    }
+}
+class Note2000Handler extends DispenseHandler { Note2000Handler() { super(2000); } }
+class Note500Handler  extends DispenseHandler { Note500Handler()  { super(500);  } }
+class Note100Handler  extends DispenseHandler { Note100Handler()  { super(100);  } }
+
+DispenseHandler chain = new Note2000Handler();
+chain.setNext(new Note500Handler()).setNext(new Note100Handler());
+chain.handle(2600);   // 1 x 2000, 1 x 500, 1 x 100
+chain.handle(4750);   // 2 x 2000, 1 x 500, 2 x 100, "Cannot dispense remaining 50"
+
+// The classic flavour: the first handler that CAN handle it does, the rest are skipped
+class Approver {
+    private final String role; private final int limit; private Approver next;
+    Approver(String role, int limit) { this.role = role; this.limit = limit; }
+    Approver setNext(Approver n) { next = n; return n; }
+    void approve(int amount) {
+        if (amount <= limit) System.out.println(role + " approved " + amount);
+        else if (next != null) next.approve(amount);           // escalate
+        else System.out.println("No one can approve " + amount);
+    }
+}
+```
+
+</Code>
+
+The 4750 case shows a flaw: notes were already "given" before the chain discovered it can't finish. A
+real ATM validates (`amount % 100 == 0`) **before** starting the chain.
+
+| Flavour | Behaviour | Examples |
+| --- | --- | --- |
+| **One handler handles** | The first capable handler stops the chain | Approvals, L1 → L2 → L3 support, `catch` blocks |
+| **Every handler contributes** | Each does its part and passes on | ATM notes, servlet filters, middleware |
+
+Order matters (largest note first). The chain is assembled at runtime, so handlers can be reordered
+without touching the client. Decide what happens when a request falls off the end. (The three note
+classes differ only by a number — one `NoteHandler(int)` class is enough in real code.)
+
+## Template Method ⭐⭐
+
+**Idea:** the base class fixes the **order of steps** in a `final` method; subclasses override individual
+steps. **Example:** a data importer (`read`, `parse`, `validate`, `save`).
+
+```mermaid
+classDiagram
+class DataImporter {
+  <<abstract>>
+  +importData() final
+  #read()*
+  #parse()*
+  #validate()
+  #save()
+}
+class CsvImporter {
+  #read()
+  #parse()
+}
+class JsonImporter {
+  #read()
+  #parse()
+}
+DataImporter <|-- CsvImporter
+DataImporter <|-- JsonImporter
+```
+
+`importData()` always runs `read(); parse(); validate(); save();`. Template Method varies steps through
+**inheritance**; Strategy varies the whole algorithm through **composition**. Seen in
+`HttpServlet.service()` and JUnit's `setUp → test → tearDown`.
+
+## Iterator ⭐
+
+**Idea:** traverse a collection without exposing its internals. Java's for-each *is* this pattern
+(`Iterable` + `Iterator`) — the Collections page builds one from scratch.
+
+```mermaid
+classDiagram
+class Iterable {
+  <<interface>>
+  +iterator() Iterator
+}
+class Iterator {
+  <<interface>>
+  +hasNext() boolean
+  +next() Object
+}
+class Playlist {
+  -List songs
+  +iterator() Iterator
+}
+class PlaylistIterator {
+  -int index
+  +hasNext() boolean
+  +next() Song
+}
+Iterable <|.. Playlist
+Iterator <|.. PlaylistIterator
+Playlist ..> PlaylistIterator : creates
+```
+
+## Mediator ⭐
+
+**Idea:** peers talk to one central mediator instead of to each other — many-to-many becomes
+many-to-one. **Example:** a chat room.
+
+```mermaid
+classDiagram
+class ChatRoom {
+  <<interface>>
+  +send(msg, from)
+  +join(user)
+}
+class ChatRoomImpl {
+  -List users
+  +send(msg, from)
+}
+class User {
+  -ChatRoom room
+  +send(msg)
+  +receive(msg)
+}
+ChatRoom <|.. ChatRoomImpl
+User --> ChatRoom : talks only to the mediator
+ChatRoomImpl o-- User
+```
+
+Also: an air-traffic control tower, a dialog coordinating its widgets. Observer broadcasts one-to-many;
+Mediator coordinates two-way interaction.
+
+## Memento ⭐
+
+**Idea:** capture an object's state in an opaque snapshot to restore later, without exposing its
+internals. **Example:** editor snapshots for undo.
+
+```mermaid
+classDiagram
+class Editor {
+  -String content
+  +save() Snapshot
+  +restore(s)
+}
+class Snapshot {
+  -String content
+}
+class History {
+  -Deque snapshots
+  +push(s)
+  +pop() Snapshot
+}
+Editor ..> Snapshot : creates (originator)
+History o-- Snapshot : caretaker stores
+```
+
+Command's undo stores an **inverse operation**; Memento stores a **copy of the state**. Games use it for
+save points.
+
+## Visitor ⭐
+
+**Idea:** add new operations to a class hierarchy **without modifying** it, using double dispatch:
+`item.accept(visitor)` calls `visitor.visit(this)`, so both the item's type and the visitor's type pick
+the code. **Example:** tax and discount computed per cart item type.
+
+```mermaid
+classDiagram
+class Item {
+  <<interface>>
+  +accept(v)
+}
+class Book {
+  +accept(v)
+}
+class Electronics {
+  +accept(v)
+}
+class ItemVisitor {
+  <<interface>>
+  +visit(book)
+  +visit(electronics)
+}
+Item <|.. Book
+Item <|.. Electronics
+ItemVisitor <|.. TaxVisitor
+ItemVisitor <|.. DiscountVisitor
+Item ..> ItemVisitor : accept(v) calls v.visit(this)
+```
+
+Good when the hierarchy is stable and operations keep growing; bad when new element types are added
+often (every visitor must change). Compilers walk ASTs this way.
+
+## Interpreter ⭐
+
+**Idea:** represent a grammar as a class hierarchy and evaluate a sentence by interpreting its tree.
+**Example:** `(5 + 3) - 2` as `Sub(Add(Num 5, Num 3), Num 2)`.
+
+```mermaid
+classDiagram
+class Expression {
+  <<interface>>
+  +interpret() int
+}
+class NumberExpr {
+  -int value
+}
+class AddExpr {
+  -Expression left
+  -Expression right
+}
+class SubExpr {
+  -Expression left
+  -Expression right
+}
+Expression <|.. NumberExpr
+Expression <|.. AddExpr
+Expression <|.. SubExpr
+AddExpr o-- Expression
+SubExpr o-- Expression
+```
+
+Rare in interviews — know the one-liner. Real: regex engines, SQL parsers, rule engines.

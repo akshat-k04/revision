@@ -1,0 +1,10 @@
+---
+title: "List<Integer> list = [10, 20, 30]; list.remove(1) — what is left?"
+order: 2
+---
+
+<Crux label="Answer">
+`[10, 30]`. `remove(int)` (by index) is an exact match for an `int` argument, so it wins over
+`remove(Object)` — overload resolution picks the one needing no boxing. To remove the value 1, call
+`list.remove(Integer.valueOf(1))`.
+</Crux>

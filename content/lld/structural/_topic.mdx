@@ -1,0 +1,234 @@
+---
+title: Structural Patterns
+slug: structural
+part: patterns
+order: 8
+itemsLabel: Questions
+oneLiner: "How classes and objects are composed: wrapping, adapting, simplifying and sharing."
+---
+
+## Decorator ⭐⭐⭐
+
+**Idea:** add responsibilities at runtime by **wrapping** an object in another with the same interface.
+**Example:** coffee add-ons — `new Mocha(new Milk(new Espresso()))` costs 50 + 10 + 20.
+
+```mermaid
+classDiagram
+class Coffee {
+  <<interface>>
+  +cost() double
+  +description() String
+}
+class Espresso {
+  +cost() double
+}
+class CoffeeDecorator {
+  <<abstract>>
+  -Coffee wrapped
+  +cost() double
+}
+class Milk {
+  +cost() double
+}
+class Mocha {
+  +cost() double
+}
+Coffee <|.. Espresso
+Coffee <|.. CoffeeDecorator
+CoffeeDecorator o-- Coffee : wraps
+CoffeeDecorator <|-- Milk
+CoffeeDecorator <|-- Mocha
+```
+
+```java
+Coffee c = new Mocha(new Milk(new Espresso()));
+c.cost();   // Mocha: wrapped.cost() + 20 → Milk: wrapped.cost() + 10 → Espresso: 50
+```
+
+The alternative is a subclass per combination (`MilkMochaEspresso`…), which explodes. JDK:
+`new BufferedReader(new InputStreamReader(new FileInputStream(f)))`.
+
+## Adapter ⭐⭐
+
+**Idea:** convert one interface into the one the client expects. **Example:** the app expects
+`PaymentGateway.pay(amount)`; the legacy SDK has `makeTransaction(cents, currency)`.
+
+```mermaid
+classDiagram
+class PaymentGateway {
+  <<interface>>
+  +pay(amount)
+}
+class Checkout
+class LegacyPaypalSdk {
+  +makeTransaction(cents, currency)
+}
+class PaypalAdapter {
+  -LegacyPaypalSdk sdk
+  +pay(amount)
+}
+class StripeGateway {
+  +pay(amount)
+}
+Checkout --> PaymentGateway : uses
+PaymentGateway <|.. PaypalAdapter
+PaymentGateway <|.. StripeGateway
+PaypalAdapter --> LegacyPaypalSdk : delegates and converts
+```
+
+JDK: `Arrays.asList` (array → List), `InputStreamReader` (bytes → chars).
+
+## Facade ⭐⭐
+
+**Idea:** one simple entry point in front of a complicated subsystem. **Example:**
+`OrderFacade.placeOrder()` hides the inventory, payment, shipping and notification calls.
+
+```mermaid
+classDiagram
+class OrderFacade {
+  +placeOrder(cart, user)
+}
+class InventoryService {
+  +reserve(items)
+}
+class PaymentService {
+  +charge(user, amount)
+}
+class ShippingService {
+  +schedule(address)
+}
+class NotificationService {
+  +sendConfirmation(user)
+}
+Client --> OrderFacade
+OrderFacade --> InventoryService
+OrderFacade --> PaymentService
+OrderFacade --> ShippingService
+OrderFacade --> NotificationService
+```
+
+Adapter **changes** one interface; Facade **simplifies** many into one. The subsystems stay reachable
+directly for callers who need more.
+
+## Proxy ⭐⭐
+
+**Idea:** a stand-in with the **same interface** that controls access to the real object.
+**Example:** a `ReportService` proxy that checks permissions and caches results.
+
+```mermaid
+classDiagram
+class ReportService {
+  <<interface>>
+  +generate(id) Report
+}
+class RealReportService {
+  +generate(id) Report
+}
+class ReportServiceProxy {
+  -RealReportService real
+  -Map cache
+  +generate(id) Report
+}
+ReportService <|.. RealReportService
+ReportService <|.. ReportServiceProxy
+ReportServiceProxy --> RealReportService : lazily creates and calls
+Client --> ReportService
+```
+
+| Proxy type | Purpose |
+| --- | --- |
+| Virtual | Lazy-load an expensive object |
+| Protection | Permission check before the call |
+| Caching | Return stored results |
+| Remote | Local stand-in for a remote service (RPC stub) |
+
+Spring AOP (`@Transactional`), Hibernate lazy loading and `java.lang.reflect.Proxy` are all proxies.
+Decorator has the same shape; the difference is intent — Decorator *adds* behaviour the client asks for
+by stacking wrappers, Proxy *controls access* and usually manages the real object's lifecycle itself.
+
+## Composite ⭐⭐
+
+**Idea:** treat a single object and a group of objects through **one interface** (a tree).
+**Example:** a file system, where `size()` on a folder sums its children.
+
+```mermaid
+classDiagram
+class FileSystemItem {
+  <<interface>>
+  +size() long
+  +print()
+}
+class File {
+  -long bytes
+  +size() long
+}
+class Folder {
+  -List children
+  +add(item)
+  +size() long
+}
+FileSystemItem <|.. File
+FileSystemItem <|.. Folder
+Folder o-- FileSystemItem : contains 0..*
+```
+
+`Folder.size()` calls `size()` on each child and never asks whether a child is a file or a folder. Also:
+UI component trees, org charts, menus.
+
+## Bridge ⭐
+
+**Idea:** split a class into an **abstraction** hierarchy and an **implementation** hierarchy so each
+varies independently — M + N classes instead of M × N. **Example:** remote types × device types.
+
+```mermaid
+classDiagram
+class Remote {
+  -Device device
+  +togglePower()
+  +volumeUp()
+}
+class AdvancedRemote {
+  +mute()
+}
+class Device {
+  <<interface>>
+  +on()
+  +off()
+  +setVolume(v)
+}
+Remote <|-- AdvancedRemote
+Remote o-- Device : bridge
+Device <|.. Tv
+Device <|.. Radio
+```
+
+Adding a `Projector` touches no remote. Strategy has the same shape but is behavioural (swap an
+algorithm at runtime); Bridge is a structural decision made up front.
+
+## Flyweight ⭐
+
+**Idea:** share the **intrinsic** (common, immutable) state across many objects and pass the
+**extrinsic** (per-use) state in from outside. **Example:** a text editor with a million characters —
+glyph and font data shared, only the position per use.
+
+```mermaid
+classDiagram
+class GlyphFactory {
+  -Map pool
+  +get(char, font) Glyph
+}
+class Glyph {
+  -char symbol
+  -String font
+  +draw(x, y)
+}
+class Document {
+  -List positions
+}
+GlyphFactory o-- Glyph : shared pool
+Document --> GlyphFactory : requests glyphs
+Document ..> Glyph : passes x, y at draw time
+```
+
+JDK: the `Integer.valueOf` cache (−128..127) and the String pool. Games: one `TreeType` (mesh, texture)
+shared by a million tree positions.

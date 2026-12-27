@@ -1,0 +1,205 @@
+---
+title: Creational Patterns
+slug: creational
+part: patterns
+order: 7
+itemsLabel: Questions
+oneLiner: "How objects get created: hide `new`, control how many instances exist, and keep construction readable."
+---
+
+## Singleton ⭐⭐⭐
+
+**Idea:** one instance per JVM with a global access point. **Example:** a `Logger` shared by every service.
+
+```mermaid
+classDiagram
+class Logger {
+  -Logger instance$
+  -Logger()
+  +getInstance()$ Logger
+  +log(msg)
+}
+class OrderService
+class PaymentService
+class AuthService
+OrderService ..> Logger : uses
+PaymentService ..> Logger : uses
+AuthService ..> Logger : uses
+```
+
+```java
+// Best: enum — thread-safe, serialization-safe, reflection-safe
+enum Logger { INSTANCE; void log(String m) { System.out.println(m); } }
+
+// Bill Pugh holder: lazy and thread-safe without locks.
+// Holder is loaded (and I created) only on the first getInstance(); class init is thread-safe.
+class Logger {
+    private Logger() {}
+    private static class Holder { static final Logger I = new Logger(); }
+    static Logger getInstance() { return Holder.I; }
+}
+
+// Double-checked locking: needs volatile (see the volatile page)
+class Logger {
+    private static volatile Logger instance;
+    private Logger() {}
+    static Logger getInstance() {
+        if (instance == null)
+            synchronized (Logger.class) { if (instance == null) instance = new Logger(); }
+        return instance;
+    }
+}
+```
+
+**Drawbacks:** hidden global state, hard to unit-test (you can't swap in a fake), and a non-enum
+singleton breaks under reflection (`setAccessible` on the constructor) or deserialization (which creates
+a new instance unless you add `readResolve`). In application code, a DI container's single bean is
+usually the better "singleton".
+
+## Factory Method ⭐⭐⭐
+
+**Idea:** a factory decides which concrete class to instantiate; callers depend only on the interface.
+**Example:** the notification channel chosen from the user's preference.
+
+```mermaid
+classDiagram
+class Notification {
+  <<interface>>
+  +send(msg)
+}
+class EmailNotification {
+  +send(msg)
+}
+class SmsNotification {
+  +send(msg)
+}
+class PushNotification {
+  +send(msg)
+}
+class NotificationFactory {
+  +create(type) Notification
+}
+Notification <|.. EmailNotification
+Notification <|.. SmsNotification
+Notification <|.. PushNotification
+NotificationFactory ..> Notification : creates
+class Client
+Client --> NotificationFactory : asks
+Client --> Notification : uses
+```
+
+```java
+Notification n = NotificationFactory.create("SMS");   // the client never writes new SmsNotification()
+n.send("OTP 4821");
+```
+
+Adding `WhatsAppNotification` is one new class plus one line in the factory; client code is unchanged
+(Open/Closed). Strictly, the GoF *Factory Method* lets a **subclass** override `create()`; the static
+version above is the "simple factory" most LLD code actually uses.
+
+## Builder ⭐⭐⭐
+
+**Idea:** build a complex object step by step instead of a telescoping constructor.
+**Example:** `HttpRequest`.
+
+```mermaid
+classDiagram
+class HttpRequest {
+  -String url
+  -String method
+  -Map headers
+  -String body
+  -int timeout
+  -HttpRequest(builder)
+}
+class Builder {
+  +url(u) Builder
+  +method(m) Builder
+  +header(k, v) Builder
+  +body(b) Builder
+  +timeout(t) Builder
+  +build() HttpRequest
+}
+HttpRequest *-- Builder : nested static class
+Builder ..> HttpRequest : builds
+```
+
+```java
+HttpRequest req = new HttpRequest.Builder()
+        .url("https://api.x.com/pay")
+        .method("POST")
+        .header("Auth", "token")
+        .timeout(30)
+        .build();            // validates required fields, returns an immutable object
+```
+
+Readable, optional parameters by name, an immutable result, and one place for validation (`build()`).
+Seen as Lombok `@Builder`, `StringBuilder`, `Stream.builder()`.
+
+## Abstract Factory ⭐⭐
+
+**Idea:** a factory of factories — create a **family** of related objects that must match.
+**Example:** a Light or Dark theme producing a matching Button and Checkbox.
+
+```mermaid
+classDiagram
+class UIFactory {
+  <<interface>>
+  +createButton() Button
+  +createCheckbox() Checkbox
+}
+class LightFactory
+class DarkFactory
+class Button {
+  <<interface>>
+}
+class Checkbox {
+  <<interface>>
+}
+UIFactory <|.. LightFactory
+UIFactory <|.. DarkFactory
+Button <|.. LightButton
+Button <|.. DarkButton
+Checkbox <|.. LightCheckbox
+Checkbox <|.. DarkCheckbox
+LightFactory ..> LightButton
+LightFactory ..> LightCheckbox
+DarkFactory ..> DarkButton
+DarkFactory ..> DarkCheckbox
+```
+
+**Factory Method vs Abstract Factory:** Factory Method creates **one** product. Abstract Factory creates a
+**family** of products guaranteed to be compatible — you can't end up with a light button on a dark
+checkbox, because you only ever hold one factory.
+
+## Prototype ⭐
+
+**Idea:** create a new object by **cloning** an existing one, when building from scratch is expensive.
+**Example:** spawn 100 enemies from a pre-configured template.
+
+```mermaid
+classDiagram
+class Enemy {
+  <<interface>>
+  +copy() Enemy
+}
+class Zombie {
+  -int health
+  -String texture
+  +copy() Enemy
+}
+class Archer {
+  -int arrows
+  +copy() Enemy
+}
+class SpawnManager {
+  -Map registry
+  +spawn(type) Enemy
+}
+Enemy <|.. Zombie
+Enemy <|.. Archer
+SpawnManager o-- Enemy : prototypes
+```
+
+Watch for **shallow vs deep copy**: a shallow copy shares nested objects, so changing one clone's list
+changes them all. Prefer a copy constructor or an explicit `copy()` over `Object.clone()`.

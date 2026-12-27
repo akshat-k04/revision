@@ -1,0 +1,15 @@
+---
+title: The pod is OOMKilled, but heap usage was only 60% of -Xmx. How?
+order: 1
+---
+
+<Crux label="Answer">
+The kernel kills on the container's **working set**, which counts everything the process touched — not
+just the heap. Usual culprits, in order: thread stacks (hundreds of threads × up to 1 MB), direct
+ByteBuffers (Netty), Metaspace (lots of classes, or a class-loader leak), GC structures, glibc malloc
+arenas, and active file cache.
+
+Check with Native Memory Tracking (`jcmd <pid> VM.native_memory summary`). Fix by leaving headroom:
+`-XX:MaxRAMPercentage` around 65–75 instead of `-Xmx` ≈ limit, and cap the native parts
+(`MaxDirectMemorySize`, `MaxMetaspaceSize`, thread-pool sizes).
+</Crux>

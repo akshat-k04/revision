@@ -1,0 +1,268 @@
+---
+title: "Go: Memory, Values vs Pointers, OOP"
+slug: go
+part: lang
+order: 4
+itemsLabel: Questions
+oneLiner: "Everything is passed by value, the compiler picks stack or heap, and OOP is structs + embedding + implicit interfaces."
+---
+
+## The short version
+
+Go is **pass by value for everything** — like C++, unlike Java's object references. A struct is a real
+value: passing it to a function **copies it**, and changes inside don't reach the original unless you
+pass a pointer. There is no "`new` means heap" rule either: the **compiler** decides stack or heap
+(escape analysis).
+
+## Memory: stacks, heap, GC
+
+```mermaid
+flowchart TB
+subgraph RT["Go runtime"]
+  subgraph G1["Goroutine 1 stack (starts ~2KB, grows)"]
+    a["locals, call frames"]
+  end
+  subgraph G2["Goroutine 2 stack"]
+    b["locals, call frames"]
+  end
+  subgraph HP["Heap: shared by all goroutines, garbage collected"]
+    o["values that escape"]
+  end
+  GC["Concurrent tri-colour mark and sweep"]
+end
+G1 -.->|"pointer to escaped value"| HP
+G2 -.-> HP
+GC --> HP
+```
+
+| | Go | Java | C++ |
+| --- | --- | --- | --- |
+| Thread stack | **Goroutine stack starts ~2KB, grows and shrinks** (max 1GB on 64-bit) | Fixed (`-Xss`, 1MB) | Fixed (8MB on Linux) |
+| Who picks stack vs heap | **Compiler (escape analysis)** | Objects on heap (JIT may optimise) | **You** (`new` vs local) |
+| GC | Concurrent mark-sweep, **non-generational, non-moving**. `GOGC`, `GOMEMLIMIT` | Generational, compacting | None |
+| Object header | **None** — a struct is just its fields, laid out like C | 12 bytes | None (vptr if virtual) |
+| Allocator | Per-P caches (`mcache`), size classes, spans (TCMalloc-like) | TLABs in Eden | `malloc` |
+
+- **Stack growth:** when a goroutine runs out of stack, the runtime allocates one about 2× larger and
+  **copies** it, fixing up pointers into it. That's why goroutines are cheap (hundreds of thousands are
+  fine) — and why nothing outside a goroutine may point into its stack.
+- **GC trigger:** with `GOGC=100` the next cycle starts when the heap reaches ~**2× the live heap** after
+  the last one. `GOMEMLIMIT` (Go 1.19+) adds a soft total ceiling — set it in containers.
+
+### Escape analysis
+
+```go
+func a() int {
+    x := 10          // stays on the stack: never leaves a()
+    return x         // the value is copied out
+}
+
+func b() *int {
+    y := 20
+    return &y        // y ESCAPES to the heap: its address outlives the call
+}
+
+func c() {
+    p := new(int)    // new does NOT force the heap. p doesn't escape, so it's on the stack
+    *p = 5
+}
+```
+
+A value **escapes** when its address is returned, it is stored in an interface (often), captured by a
+closure that outlives the call, sent as a pointer over a channel, stored in a long-lived structure, or is
+too large / of unknown size. See for yourself: `go build -gcflags="-m"`.
+
+## Creating variables
+
+```go
+var a int            // zero value 0 — Go has no uninitialised variables
+var p *int           // nil
+b := 5               // short declaration, inside functions only
+
+type User struct { Name string; Age int }
+u1 := User{"A", 20}            // a value
+u2 := &User{"B", 30}           // *User
+u3 := new(User)                // *User, zeroed
+
+s := make([]int, 3, 10)        // slice: len 3, cap 10
+m := make(map[string]int)
+ch := make(chan int, 5)
+```
+
+| Form | Returns | Use |
+| --- | --- | --- |
+| `T{...}` | value `T` | Normal struct creation |
+| `&T{...}` | `*T` | A struct you'll share or mutate through a pointer |
+| `new(T)` | `*T`, zeroed | Rare; `&T{}` is more common |
+| `make(...)` | an **initialised** slice, map or channel (not a pointer) | Only those three |
+
+Zero values: `0`, `false`, `""`, and `nil` for pointer/slice/map/chan/func/interface. Good Go types work
+at their zero value (`sync.Mutex`, `bytes.Buffer`).
+
+## Value vs reference: what gets copied
+
+Everything is passed by value. The question is what "the value" is:
+
+| Type | A copy contains | Mutating through the copy affects the original? |
+| --- | --- | --- |
+| `int`, `float64`, `bool` | The number | No |
+| `struct` | **The entire struct** | **No** |
+| array `[3]int` | **The entire array** (unlike C/Java) | **No** |
+| pointer `*T` | The address | **Yes**, through `*p` |
+| slice | Header `{ptr, len, cap}` | **Elements yes** (shared array); `append`/length change no |
+| map, chan | A pointer to the runtime structure | **Yes** |
+| string | `{ptr, len}`, immutable | Can't mutate |
+| interface | `{itab, data pointer}` | Depends on what's inside |
+| func | Pointer to the closure | Shares captured variables |
+
+```go
+func rename(u User)   { u.Name = "X" }    // changes a COPY
+func renameP(u *User) { u.Name = "X" }    // changes the ORIGINAL
+
+u := User{Name: "A"}
+rename(u);   fmt.Println(u.Name)   // A
+renameP(&u); fmt.Println(u.Name)   // X
+```
+
+Mental model: Go behaves like **C++** (copy by default, pointer to share). Java behaves like "always a
+pointer to a heap object". Go makes you choose.
+
+### The slice header gotcha
+
+```mermaid
+flowchart LR
+subgraph S["slice variable (header, 24 bytes)"]
+  ptr["ptr"]
+  len["len = 3"]
+  cap["cap = 5"]
+end
+subgraph ARR["backing array"]
+  e["1 | 2 | 3 | _ | _"]
+end
+ptr --> e
+```
+
+```go
+func add(s []int) { s = append(s, 99) }   // caller's len unchanged: the header was copied
+func set(s []int) { s[0] = 99 }           // caller sees it: same backing array
+```
+
+If `append` exceeds capacity, Go allocates a **new** array and the two slices stop sharing. Return the
+slice: `s = add(s)`.
+
+Range loops copy the element: `for _, u := range users { u.Name = "X" }` changes nothing. Use
+`users[i].Name = "X"` or a slice of pointers. (Since Go 1.22, each iteration also gets its own loop
+variable, so capturing it in a closure is safe.)
+
+## Methods: value vs pointer receiver
+
+```go
+type Counter struct{ n int }
+
+func (c Counter)  Get() int { return c.n }   // value receiver: works on a COPY
+func (c *Counter) Inc()     { c.n++ }        // pointer receiver: works on the ORIGINAL
+
+c := Counter{}
+c.Inc()            // OK: Go rewrites to (&c).Inc() because c is addressable
+p := &Counter{}
+p.Get()            // OK: Go rewrites to (*p).Get()
+
+m := map[string]Counter{"a": {}}
+m["a"].Inc()       // COMPILE ERROR: map elements aren't addressable
+Counter{}.Inc()    // COMPILE ERROR: a temporary has no address
+s := []Counter{{}}
+s[0].Inc()         // OK: slice elements are addressable
+```
+
+### Method sets and interfaces
+
+| Type | Method set |
+| --- | --- |
+| `T` | Methods with receiver `T` only |
+| `*T` | Methods with receiver `T` **and** `*T` |
+
+```go
+type Incer interface{ Inc() }
+
+var i Incer = &Counter{}   // OK
+var j Incer = Counter{}    // COMPILE ERROR: Inc has a pointer receiver
+```
+
+Use a **pointer receiver** when the method mutates, the struct is large, or it contains a `sync.Mutex`
+(**copying a mutex is a bug** — `go vet` copylocks). Be consistent: if one method needs a pointer, make
+them all pointers. Use a value receiver for small immutable types (`Point`, `time.Time`, `Money`).
+
+## Interfaces and the nil trap
+
+```mermaid
+flowchart LR
+subgraph I["interface value (2 words)"]
+  t["itab: type + method table"]
+  d["data pointer"]
+end
+t --> m["method table for (Shape, Circle): Area, Perimeter"]
+d --> v["Circle value"]
+```
+
+- An interface value is `{itab, data pointer}`. A call **through an interface** is dynamic dispatch via
+  the itab — Go's vtable, but carried in a **fat pointer**, so your struct holds no vptr.
+- A call on a **concrete type** is a direct static call and can be inlined. There's no `virtual` keyword.
+
+```go
+var p *MyErr = nil
+var e error = p
+fmt.Println(e == nil)   // FALSE: e holds (type=*MyErr, value=nil)
+```
+
+An interface is `nil` only when **both** type and value are nil. Return a literal `nil` from a function
+returning `error`, never a typed nil pointer.
+
+## OOP in Go
+
+| OOP idea | Java / C++ | Go |
+| --- | --- | --- |
+| Class | `class` | `struct` + methods with receivers |
+| Encapsulation | `private` / `public` | **Capitalisation**: `Name` exported, `name` package-private. The boundary is the **package**, not the type |
+| Inheritance | `extends` | **None** — use **embedding** |
+| Polymorphism | virtual / interfaces | **Interfaces satisfied implicitly** (no `implements`) |
+| Constructor | `new Foo()` | Convention: `func NewFoo(...) *Foo` |
+| Generics | templates / generics | Type parameters (Go 1.18+) |
+| Exceptions | `try/catch` | Return `error`; `panic/recover` only for the exceptional |
+| Destructor / finally | `~Foo()` / `finally` | `defer` |
+
+```go
+type Animal interface{ Speak() string }
+
+type Dog struct{ Name string }
+func (d Dog) Speak() string { return "Woof" }   // Dog satisfies Animal implicitly
+
+type Base struct{ ID int }
+func (b Base) Describe() string { return fmt.Sprint("id=", b.ID) }
+
+type Admin struct {
+    Base          // EMBEDDING: Describe() is promoted — not inheritance
+    Role string
+}
+
+var a Animal = Dog{"Rex"}
+fmt.Println(Admin{Base{1}, "root"}.Describe())
+```
+
+Embedding is **has-a with method promotion**. An `Admin` is **not** a `Base` — you can't pass it where a
+`Base` is expected — but it satisfies any interface that `Base`'s methods satisfy. Go style: **accept
+interfaces, return structs**, and keep interfaces small (`io.Reader` has one method).
+
+## Java vs C++ vs Go
+
+| Question | Java | C++ | Go |
+| --- | --- | --- | --- |
+| Pass an object to a function | Copy of the **reference** | **Full copy** (unless `&`/`*`) | **Full copy** (unless pointer) |
+| `b = a` for a struct/object | Both point to one object | Independent copy | Independent copy |
+| Mutate the caller's object | Yes, via the shared reference | Only via pointer/reference | Only via pointer |
+| Where objects live | Heap | Wherever you put them | **Compiler decides** |
+| Null | `null` | `nullptr` | `nil` |
+| Pointer arithmetic | No | Yes | No (only `unsafe`) |
+| Inheritance | Single class + interfaces | Multiple | **None** (embedding) |
+| Dynamic dispatch | Default for instance methods | Opt-in `virtual` | Only through interfaces |
+| Freeing memory | GC (generational) | Manual / RAII | GC (concurrent, non-generational) |
+| Concurrency unit | Threads (virtual threads since 21) | Threads | **Goroutines** + channels |

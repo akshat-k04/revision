@@ -1,0 +1,11 @@
+---
+title: In Go, if I pass a struct to a function and change a field, does the caller see it?
+order: 1
+---
+
+<Crux label="Answer">
+No. Go passes **everything by value**, and a struct's value is all its fields — the function gets a
+copy. To share, pass a pointer (`*User`) or use a pointer receiver. The exceptions only *look* like
+references: slices, maps and channels are small headers holding a pointer, so the copy still reaches
+the same underlying data (but `append` on a copied slice header won't change the caller's length).
+</Crux>
