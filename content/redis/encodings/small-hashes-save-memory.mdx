@@ -1,0 +1,23 @@
+---
+title: Why can 1M small hashes use far less memory than 1M plain string keys?
+order: 1
+---
+
+You store a 3-field object per user. Version A: three string keys per user (`user:42:name`, …).
+Version B: one hash per user. Version C: bucket users 100 to a hash (`users:{id / 100}`, field = id).
+Why does memory drop at each step?
+
+<Crux label="Answer">
+Every **key** in the keyspace pays fixed overhead: a dict entry in the keyspace table, a `redisObject`
+header, the key string itself, and an expiry entry if it has a TTL — dozens of bytes before any data.
+
+- **A → B** cuts the number of keys by 3×, and the three fields sit in one **listpack**: a flat block with
+  a couple of bytes of overhead per entry instead of a hash-table entry per field.
+- **B → C** cuts keys by another 100×. A 100-field hash is still under the 128-entry listpack threshold,
+  so it stays flat.
+
+The trick only works while each bucket stays **under the listpack thresholds** (128 fields, 64-byte
+values). Cross them and the bucket converts to a real hashtable, losing most of the saving. The trade-off:
+you can only expire the whole bucket (or, since 7.4, per field with `HEXPIRE`), and you can't use the
+bucket key in normal key-level commands per user.
+</Crux>

@@ -1,0 +1,20 @@
+---
+title: When is a Redis lock fine, and when should it be etcd/ZooKeeper?
+order: 3
+---
+
+Two use cases: (a) make sure only one pod runs the nightly report; (b) make sure a payout for an
+account is never issued twice.
+
+<Crux label="Answer">
+Ask what overlap costs.
+
+- **(a) Efficiency lock** — if two pods occasionally both generate the report, you waste some CPU.
+  A single Redis `SET NX PX` lock is fine; even Redlock is overkill.
+- **(b) Correctness lock** — overlap means money paid twice. Redis loses locks on failover (asynchronous
+  replication) and every lease is broken by long pauses. Use a consensus system (etcd lease, ZooKeeper
+  ephemeral node) whose revision/zxid can serve as a fencing token, **and** enforce correctness at the
+  resource: a unique constraint on the payout ID, or a conditional update that rejects stale tokens.
+
+For (b) the database constraint is the real guarantee; the lock just reduces how often it has to say no.
+</Crux>

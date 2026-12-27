@@ -1,0 +1,27 @@
+---
+title: Redis was killed with kill -9. With RDB only, AOF everysec, or AOF always — what's lost in each case?
+order: 1
+---
+
+Same workload, three configs, the process is killed with `kill -9` (the machine stays up). Then
+repeat with the power cord pulled instead. What survives?
+
+<Crux label="Answer">
+The trick is separating **process death** from **machine death**.
+
+**Process killed, machine up:**
+
+- **RDB only** — everything since the last completed snapshot. RDB isn't written continuously at all.
+- **AOF `everysec` or `always`** — **nothing** acknowledged. The AOF buffer is written to the file
+  before replies are sent, so every acknowledged write is at least in the OS page cache, and the kernel
+  will flush it to disk even though Redis died.
+
+**Power lost:**
+
+- **RDB only** — everything since the last snapshot.
+- **AOF `everysec`** — up to about a second of writes (up to ~2 s if fsync was stalling).
+- **AOF `always`** — nothing acknowledged; replies are only sent after fsync.
+- **AOF `no`** — whatever the OS hadn't flushed, often tens of seconds.
+
+So `everysec`'s loss window only exists for machine-level failures — which is why it's the default.
+</Crux>

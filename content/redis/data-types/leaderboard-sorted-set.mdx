@@ -1,0 +1,23 @@
+---
+title: Why is a leaderboard a sorted set and not a list you keep sorted?
+order: 1
+---
+
+You need the top 10 players and "what rank am I?" for any player, with scores changing constantly. A
+list sorted by score, or a hash of player → score sorted on read — why not?
+
+<Crux label="Answer">
+Look at the cost of the three operations on each:
+
+| | update one score | top 10 | rank of one player |
+| --- | --- | --- | --- |
+| list kept sorted | find it O(N), remove O(N), re-insert at position O(N) | `LRANGE 0 9` | scan O(N) |
+| hash, sort on read | `HSET` O(1) | `HGETALL` + sort: O(N log N) on every read | same |
+| sorted set | `ZINCRBY` O(log N) | `ZRANGE 0 9 REV` O(log N + 10) | `ZREVRANK` O(log N) |
+
+A list has no idea about scores — "keep it sorted" is work your service does, in several commands that
+race with each other. A hash is cheap to write and expensive to read.
+
+A sorted set keeps the order **as part of every write**, inside one atomic command, so reads never sort.
+Ties are broken by member name, so two players on 500 points always appear in the same order.
+</Crux>

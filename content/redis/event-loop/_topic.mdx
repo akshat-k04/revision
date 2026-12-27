@@ -1,0 +1,185 @@
+---
+title: Single-Threaded Event Loop
+slug: event-loop
+part: server
+order: 4
+itemsLabel: Questions
+oneLiner: "One thread runs every command, one at a time. That is why it is fast, why it is atomic, and why one slow command stalls everyone."
+---
+
+## Why one thread is enough
+
+The natural assumption is that a server handling 100k requests a second must use every core. Redis
+runs every command on **one main thread**, and that is a deliberate choice, not a limitation it never
+got round to fixing.
+
+- **The data is in RAM.** A `GET` or `INCR` is a hash lookup and a few pointer moves — well under a
+  microsecond. The CPU is rarely the bottleneck.
+- **The bottleneck is the network.** Reading a request from a socket and writing the reply cost far
+  more than executing it. More threads running commands would mostly wait on the same NIC.
+- **No locks.** Every data structure is touched by one thread only, so nothing needs a mutex. No lock
+  contention, no deadlocks, no lock-free trickery inside the sorted set.
+- **No context switches.** One thread spinning through ready sockets keeps caches hot and avoids
+  the scheduler.
+- **Atomic for free.** A command runs from start to finish before the next one begins. `INCR` from two
+  clients can never interleave halfway.
+
+The price is just as simple: **while one command runs, every other client waits.** Everything on this
+page is either how Redis keeps that thread busy with useful work, or what happens when one command
+holds it too long.
+
+## The event loop: one thread, thousands of sockets
+
+One thread cannot block on one socket's `read()` while 5,000 other clients are waiting. Redis uses
+**I/O multiplexing**: it hands the kernel the whole set of sockets and asks "tell me which ones are
+ready". On Linux that is `epoll`, on macOS/BSD `kqueue`. Redis wraps both in its own tiny library,
+**`ae`** (the "a simple event library").
+
+The loop handles two kinds of event:
+
+| Event | What it is | Examples |
+| --- | --- | --- |
+| **File events** | a socket is readable or writable | a new connection; a client sent a command; a client's socket can take more reply bytes |
+| **Time events** | a timer has fired | `serverCron` — the housekeeping function |
+
+`serverCron` runs `hz` times a second (`hz 10` by default). It does the periodic work: sampling keys
+for [active expiry](/redis/expiry-eviction), checking whether a snapshot or AOF rewrite is due
+([persistence](/redis/persistence)), closing idle clients, updating stats, resizing hash tables a
+step at a time. Raising `hz` makes this work more responsive at the cost of more idle CPU.
+
+Each turn of the loop is: wait in `epoll_wait` until something is ready (or the next timer is due) →
+run **`beforeSleep`** → handle the ready file events → run any due time events. `beforeSleep` is where
+deferred work happens: the fast expiry cycle, flushing the AOF buffer, and writing pending replies.
+
+## One command, start to finish
+
+<Flow title="Client sends SET user:1 alice">
+  <Step actor="Kernel → Loop" title="Accept the connection">
+    The listening socket becomes readable. Redis accepts, sets the new socket non-blocking, and registers
+    it for read events. A client object is created with an empty query buffer and reply buffer.
+    <Breaks>`maxclients` reached (default 10 000, also capped by the process's open-file limit): the new connection gets `ERR max number of clients reached` and is closed.</Breaks>
+  </Step>
+  <Step actor="Main thread" title="Read into the query buffer">
+    The socket is readable; Redis reads whatever bytes have arrived into that client's **query buffer**.
+    A command can arrive in pieces — Redis just waits for the next readable event.
+    <Breaks>A client streams a huge or never-ending request: the buffer is capped by `client-query-buffer-limit` (1 GB) and the client is closed past it.</Breaks>
+  </Step>
+  <Step actor="Main thread" title="Parse RESP">
+    The bytes are in RESP, Redis's protocol: `*3\r\n$3\r\nSET\r\n$6\r\nuser:1\r\n$5\r\nalice\r\n`. Length
+    prefixes mean Redis never scans for delimiters inside values. When a full command is present, it is
+    split into arguments.
+  </Step>
+  <Step actor="Main thread" title="Look up and execute">
+    Find `SET` in the command table, check arity, ACL permissions, `maxmemory` (may
+    [evict](/redis/expiry-eviction) first), cluster slot ownership. Then run it against the in-memory
+    dictionary. Nothing else executes while this happens.
+    <Breaks>This is the step that blocks the world. A `KEYS *` over 20 million keys runs here, start to finish, while every other client's request sits in its socket.</Breaks>
+  </Step>
+  <Step actor="Main thread" title="Propagate">
+    The write is appended to the AOF buffer and to the replication stream for replicas. Neither is
+    written to disk or network yet.
+  </Step>
+  <Step actor="Main thread" title="Queue the reply">
+    `+OK\r\n` goes into the client's **reply buffer** (a small fixed buffer, then a list of blocks for big
+    replies). The client is added to the "pending write" list.
+  </Step>
+  <Step actor="beforeSleep" title="Flush AOF, then write replies">
+    Before the loop sleeps again, Redis writes the AOF buffer (and fsyncs, if `appendfsync always`),
+    *then* writes each pending reply straight to its socket. Only if the socket can't take it all does
+    Redis register a writable event and finish later.
+    <Breaks>The client reads replies slower than it asks for them (or a pub/sub subscriber can't keep up): its reply buffer grows in Redis's memory until `client-output-buffer-limit` closes it.</Breaks>
+  </Step>
+</Flow>
+
+Writing replies *after* the AOF flush is what makes `appendfsync always` honest: a client is never told
+"OK" for a write that is not yet in the log.
+
+## Atomic per command, without a lock
+
+<Sequence title="Two clients, one counter" actors="Client A, Main thread, Client B">
+  <Msg from="Client A" to="Main thread">INCR views</Msg>
+  <Msg from="Client B" to="Main thread">INCR views</Msg>
+  <Event at="Main thread" tone="info">both sockets readable in the same epoll_wait</Event>
+  <Msg from="Main thread" to="Main thread">run A's INCR: 41 → 42</Msg>
+  <Msg from="Main thread" to="Main thread">run B's INCR: 42 → 43</Msg>
+  <Msg from="Main thread" to="Client A" reply>42</Msg>
+  <Msg from="Main thread" to="Client B" reply>43</Msg>
+</Sequence>
+
+The requests arrived "at the same time", but there is only one thread to run them, so one goes first
+and finishes. That is the whole concurrency story for a **single** command.
+
+It does **not** extend across commands. `GET views` then `SET views 43` from Client A can have Client
+B's `INCR` land in between. Grouping several commands atomically is what `MULTI`, `WATCH` and Lua are
+for — see [transactions and Lua](/redis/transactions-lua).
+
+## What is actually multithreaded
+
+"Single-threaded" is about **command execution**. Several other threads and processes exist:
+
+| Who | Does what | Why it's safe off the main thread |
+| --- | --- | --- |
+| **I/O threads** (`io-threads`, 6.0+) | read and parse requests, write replies, in parallel across clients | they only move bytes; commands still execute on the main thread, one at a time |
+| **BIO threads** | close files, `fsync` the AOF, free large values | work that is slow but doesn't need the keyspace |
+| **Lazy free** | `UNLINK`, `FLUSHALL ASYNC`, and `lazyfree-lazy-eviction` / `-expire` / `-server-del` / `-user-del` | the key is unlinked from the dict instantly (O(1)); freeing its millions of elements happens on a BIO thread |
+| **Fork children** | `BGSAVE`, `BGREWRITEAOF`, full-sync snapshots for replicas | a separate process with a copy-on-write view of memory — see [persistence](/redis/persistence) |
+
+I/O threads are off by default (`io-threads 1`). In 6.x/7.x they always help with writes and help with
+reads only if `io-threads-do-reads yes`; Redis 8 replaced the implementation so reads are offloaded too without a separate switch. They pay off
+when a box is spending its time on socket syscalls with many connections — typically on 4+ cores, and
+`io-threads` should stay below the core count.
+
+## What blocks everything
+
+Anything slow on the main thread is an outage for every client, not just the one that sent it.
+
+| Culprit | Why it's slow | Instead |
+| --- | --- | --- |
+| `KEYS pattern` | walks the entire keyspace | `SCAN` with a cursor, in small batches |
+| `DEL` on a huge key | freeing 10M elements one by one | `UNLINK`, or `lazyfree-lazy-user-del yes` |
+| `SMEMBERS`, `HGETALL`, `LRANGE 0 -1` on huge keys | O(N) work plus an enormous reply | `SSCAN` / `HSCAN`; keep collections bounded |
+| `FLUSHALL` / `FLUSHDB` | frees everything synchronously | `FLUSHALL ASYNC` |
+| Long Lua script or function | runs atomically, nothing else may interleave | keep scripts short; `busy-reply-threshold` (5 s) only starts returning `BUSY` to others — it doesn't stop the script |
+| `appendfsync always` on a slow disk | the loop waits on `fsync` every iteration | `everysec` |
+| `fork()` on a large dataset | copying page tables: on the order of 10 ms per GB on bare metal, much worse on some VMs | smaller instances; schedule snapshots; watch `latest_fork_usec` |
+| Expiring or evicting huge keys | same as a big `DEL` | `lazyfree-lazy-expire` / `lazyfree-lazy-eviction` |
+
+Pipelining is the opposite case: it doesn't make the server faster, it cuts **round trips** by sending
+many commands before waiting for replies. Details live in [transactions and Lua](/redis/transactions-lua).
+
+## Finding the slow command
+
+- **`SLOWLOG GET`** — commands whose **execution** time exceeded `slowlog-log-slower-than` (10 000 µs).
+  It excludes network and queueing time, so a client can see 200 ms latency while the slowlog is empty:
+  the time was spent waiting behind someone else's command.
+- **Latency monitor** — `latency-monitor-threshold 100` (off by default, 0), then `LATENCY LATEST` and
+  `LATENCY DOCTOR`. It records events the slowlog misses: `fork`, `aof-fsync-always`, expire cycles,
+  eviction cycles.
+- **`INFO`** — `latest_fork_usec`, `connected_clients`, `blocked_clients`, `mem_fragmentation_ratio`.
+- **`redis-cli --bigkeys` / `--memkeys`** — find the huge collections before someone `DEL`s one.
+
+## Client output buffers
+
+A reply goes into a buffer in **Redis's** memory until the client reads it. A slow reader therefore
+costs the server memory. `client-output-buffer-limit` caps it per client class with a hard limit and a
+soft limit held for N seconds:
+
+| Class | Default | Who gets hit |
+| --- | --- | --- |
+| `normal` | `0 0 0` (no limit) | regular clients — usually fine, since they wait for replies |
+| `replica` | `256mb 64mb 60` | a replica during full sync: the write backlog piles up while it loads the snapshot — see [replication](/redis/replication) |
+| `pubsub` | `32mb 8mb 60` | a subscriber that can't keep up with publishers — see [pub/sub and streams](/redis/pubsub-streams) |
+
+Past the limit the client is **disconnected**, not slowed down. For a replica that means a new full sync,
+which can loop forever if the buffer is too small for the write rate.
+
+## Failure cases
+
+| What happens | Why | You see | Protection |
+| --- | --- | --- | --- |
+| **Latency spike for everyone** | one O(N) command on a big key | p99 jumps; slowlog shows `KEYS`/`DEL`/`HGETALL` | `SCAN`, `UNLINK`, bounded collections, rename `KEYS` with ACLs |
+| **Periodic freezes** | `fork()` for a snapshot or rewrite | `latest_fork_usec` high; spikes line up with `BGSAVE` | smaller shards; disable THP; persistence on replicas only |
+| **One CPU core at 100%, others idle** | command execution is single-threaded | `used_cpu_user` at a core's limit | shard with [Cluster](/redis/cluster); I/O threads only help if it's socket I/O |
+| **Clients time out but slowlog is empty** | queueing behind other commands, or network | client-side latency ≫ server execution time | latency monitor; look for big replies and many slow clients |
+| **Subscriber or replica keeps getting dropped** | output buffer limit hit | `client ... scheduled to be closed ASAP for overcoming of output buffer limits` in logs | faster consumer; raise the limit; streams instead of pub/sub |
+| **`BUSY` errors** | Lua script past `busy-reply-threshold` | every other command refused | `SCRIPT KILL` (only if it hasn't written); `SHUTDOWN NOSAVE` otherwise |

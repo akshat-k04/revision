@@ -1,0 +1,188 @@
+---
+title: Caching Patterns
+slug: caching-patterns
+part: patterns
+order: 12
+itemsLabel: Questions
+oneLiner: "A cache is a second copy of the truth. Every pattern here is about when that copy is wrong, and how many requests hit the database when it's missing."
+---
+
+## Why caching is hard
+
+Putting Redis in front of a database works because most reads repeat. But the moment you have two
+copies of data — the database (the truth) and the cache — you inherit two problems that every pattern
+on this page is answering:
+
+- **Staleness.** The cache says one thing, the database another. How long can that last, and how do
+  you bound it?
+- **Load when the cache misses.** The database is sized for the traffic the cache *doesn't* absorb.
+  Anything that makes many requests miss at once — a popular key expiring, keys that never exist, Redis
+  itself going down — sends that traffic to a database that can't take it.
+
+## Cache-aside: the default
+
+The application owns both copies. Redis knows nothing about the database.
+
+<Flow title="Read path">
+  <Step actor="App" title="GET product:42">
+    Hit → return it. Done.
+    <Breaks>Redis is down or slow. If every request falls through to the database, the database melts. Use short timeouts and a circuit breaker around the cache, and decide whether to serve errors or degrade.</Breaks>
+  </Step>
+  <Step actor="App" title="Miss → read from the database">
+    `SELECT … WHERE id = 42`.
+    <Breaks>A thousand requests miss the same hot key in the same millisecond: a thousand identical queries. That's a **stampede** — below.</Breaks>
+  </Step>
+  <Step actor="App" title="SET product:42 … EX 3600">
+    Populate with a TTL so the copy can't live forever.
+    <Breaks>A slow reader can write an **old** value here, after a writer has already invalidated — the race below.</Breaks>
+  </Step>
+</Flow>
+
+<Flow title="Write path">
+  <Step actor="App" title="Update the database">
+    The truth changes first.
+  </Step>
+  <Step actor="App" title="DEL product:42">
+    Invalidate. The next read repopulates from the new truth.
+    <Breaks>The app crashes between the two steps, or the `DEL` fails: the cache serves the old value until its TTL. TTL is your upper bound on staleness — never cache without one.</Breaks>
+  </Step>
+</Flow>
+
+### Why delete, not set?
+
+Setting the new value from the write path looks fresher, but two concurrent writers break it: writer A
+updates the DB to 1, writer B updates it to 2, B sets the cache to 2, **A sets the cache to 1**. The
+database says 2, the cache says 1, and nothing will fix it until the TTL. Deleting is idempotent —
+two deletes in any order give the same result — and it doesn't waste work computing values nobody
+reads.
+
+### Why database first, then cache?
+
+Delete first and a reader can slip in between: it misses, reads the **old** row (the update hasn't
+happened), and writes that old value back. Now the cache is stale for a full TTL. Database-first
+shrinks the window to the race below.
+
+### The race that's left
+
+Even DB-then-delete can go stale. It needs a reader that is slow at exactly the wrong moment:
+
+<Sequence title="Stale value after a correct write" actors="Reader, Redis, Database, Writer">
+  <Msg from="Reader" to="Redis">GET product:42</Msg>
+  <Msg from="Redis" to="Reader" reply>miss</Msg>
+  <Msg from="Reader" to="Database">SELECT → price 100</Msg>
+  <Event at="Reader" tone="bad">pauses (GC, slow network) holding 100</Event>
+  <Msg from="Writer" to="Database">UPDATE price = 120</Msg>
+  <Msg from="Writer" to="Redis">DEL product:42</Msg>
+  <Msg from="Reader" to="Redis">SET product:42 100 EX 3600</Msg>
+  <Event tone="bad">cache says 100, database says 120 — until the TTL expires</Event>
+</Sequence>
+
+It's rare — the read must start before the write and finish after the delete — and the TTL bounds it.
+When that's not good enough:
+
+- **Delayed double delete.** The writer deletes again a short while later (longer than a typical read
+  takes), wiping any value a slow reader put back.
+- **Versioned writes.** Store a version with the value and only overwrite with a newer one (a small Lua
+  script compares and sets).
+- **Invalidate from the database's change log.** A CDC pipeline (binlog/WAL → a consumer) deletes keys
+  for every committed change, with retries. The app no longer has to remember to invalidate, and a
+  crash between "update DB" and "delete key" can't skip it.
+
+## The other write strategies
+
+| Pattern | Who writes the cache | Good at | Cost |
+| --- | --- | --- | --- |
+| **Cache-aside** | the app, on read misses | simple; cache holds only what's read | first read is slow; stale-write race |
+| **Read-through** | a cache layer/library loads on miss | app code only talks to the cache | same races, hidden inside the library |
+| **Write-through** | every write goes to cache and DB together | cache always warm for recent writes | write latency of both; caches data nobody reads |
+| **Write-behind** | write to cache; flushed to DB later, batched | very fast writes, absorbs bursts | **data loss** if the cache dies before flushing; the DB lags |
+
+Write-behind turns Redis into the primary store for a window of time. Only use it when losing that
+window is acceptable — and know your [persistence](/redis/persistence) settings.
+
+## TTLs and jitter
+
+- A TTL is the **maximum staleness** you accept, and also how quickly memory for cold keys is
+  reclaimed (see [expiry and eviction](/redis/expiry-eviction)).
+- **Add jitter.** If a batch job warms 1 million keys with `EX 3600`, all of them expire in the same
+  second an hour later, and the database takes 1 million misses at once. `EX 3600 + random(0..300)`
+  spreads them out.
+
+## When many requests miss at once
+
+These four are commonly confused; the cause decides the fix.
+
+| Name | What happens | Fix |
+| --- | --- | --- |
+| **Stampede** (thundering herd, dog-pile) | **one hot key** expires; every concurrent request misses and recomputes it | single-flight; early refresh; stale-while-revalidate |
+| **Avalanche** | **many keys** expire together, or **Redis itself** goes down | TTL jitter; replicas/HA; circuit breaker and rate-limit to the DB |
+| **Penetration** | requests for keys that **don't exist** in the DB, so there's never anything to cache | cache the "not found" with a short TTL; Bloom filter of valid IDs |
+| **Breakdown** (term used in some texts) | same as stampede, for a single very hot key | same as stampede |
+
+### Stampede fixes
+
+- **Single-flight with a lock.** The first miss does `SET lock:product:42 <token> NX PX 5000`; only the
+  winner queries the database and fills the cache. Losers wait briefly and re-read the cache, or serve a
+  stale copy. (Lock details in [distributed locks](/redis/distributed-locks).)
+- **Probabilistic early expiration.** Each reader near the expiry recomputes with a small probability
+  that rises as expiry approaches. One request refreshes the value **before** it expires, so the herd
+  never sees a miss.
+- **Stale-while-revalidate.** Store a soft expiry inside the value and a longer real TTL. Past the soft
+  expiry, serve the stale value and refresh in the background.
+
+### Penetration fixes
+
+- **Cache negatives.** `SET product:999999 <not-found marker> EX 60`. Short TTL so that an item created
+  later appears soon.
+- **Bloom filter** of existing IDs in front of the cache (Redis 8 ships one: `BF.ADD`/`BF.EXISTS`; earlier, via the RedisBloom module). "Definitely
+  not present" → reject without touching Redis keys or the database. False positives just fall through.
+  Attackers sending random IDs can't fill your cache with negatives this way.
+
+## Hot keys and big keys
+
+A **hot key** is one key taking a big share of all traffic — a celebrity profile, a flash-sale SKU. In
+[Cluster](/redis/cluster) a key lives on exactly one shard, so one key's traffic can saturate one node
+while others idle. Fixes:
+
+- **Local (L1) cache** in each app instance for a second or two. Thousands of reads become one per
+  instance per second.
+- **Key replication.** Write `product:42:0` … `product:42:7` (different names, so different slots), read a random one.
+  Writes must update all copies.
+- Find them with `redis-cli --hotkeys` (needs an LFU `maxmemory-policy`) or `MONITOR` sampling (briefly
+  — it's expensive).
+
+A **big key** is one huge value — a hash with millions of fields, a 50 MB string. Every command on it
+blocks the single thread for longer, it moves slowly in resharding, and deleting it with `DEL` frees it
+synchronously. Split it, find it with `redis-cli --bigkeys` / `--memkeys`, and remove it with `UNLINK`
+(frees memory in a background thread).
+
+## Client-side caching (Redis 6.0)
+
+The fastest cache read is the one that doesn't leave the process. The hard part of a local cache is
+invalidation, and Redis can do it for you with **`CLIENT TRACKING`**:
+
+- **Default mode:** the server remembers which keys each client has read. When one changes, it sends
+  that client an **invalidation message** (a RESP3 push, or via a redirect to the
+  `__redis__:invalidate` channel in RESP2). The client drops its local copy.
+- **Broadcast mode (`BCAST PREFIX user:`):** the server remembers nothing per client; it broadcasts
+  invalidations for every change under the prefixes. Less server memory, more messages.
+- **`OPTIN`/`OPTOUT`** let the client choose which reads are tracked.
+
+The server's memory for this is capped (`tracking-table-max-keys`); when it forgets a key it sends an
+invalidation for it, so clients drop rather than keep possibly-stale copies. If the invalidation
+connection drops, the client must flush its whole local cache — it can't know what it missed.
+
+## Failure cases
+
+| What happens | Why | You see | Protection |
+| --- | --- | --- | --- |
+| Stale value for a full TTL | slow reader wrote an old value after the writer's `DEL` | users see old data after a successful update | delayed double delete; versions; CDC invalidation |
+| Stale value after a write | app crashed between DB update and `DEL` | same | CDC invalidation; short TTLs |
+| Two writers leave the wrong value | write path does `SET` instead of `DEL` | cache disagrees with DB indefinitely | delete, don't set |
+| DB CPU spikes every hour | keys warmed together expire together | periodic miss storms | TTL jitter |
+| DB falls over when one key expires | stampede on a hot key | spike of identical queries | single-flight, early refresh |
+| Random IDs bypass the cache | penetration | DB load with 0% hit rate on those keys | negative caching; Bloom filter |
+| Redis down takes the DB down | avalanche: all traffic falls through | DB overload, cascading timeouts | HA ([Sentinel](/redis/sentinel)/Cluster); breaker; rate-limit DB fallback |
+| One shard at 100% CPU | hot key | high latency only for keys on that shard | L1 cache; key replication |
+| Latency spike on `DEL` | big key freed synchronously | single-thread stall | `UNLINK`; split big keys |
+| Lost writes | write-behind and Redis died before flushing | DB missing recent changes | don't use write-behind for data you can't lose |

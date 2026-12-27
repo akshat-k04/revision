@@ -1,0 +1,149 @@
+---
+title: Redis in One Picture
+slug: overview
+part: map
+order: 1
+itemsLabel: Questions
+oneLiner: "A single-threaded server holding data structures in RAM. Everything else exists to keep it fast, keep it safe, or make it bigger."
+---
+
+## Why Redis exists
+
+Start with a service reading from a relational database. A product page needs the product, its price,
+stock, and the user's cart: four queries, each a few milliseconds, each touching disk pages, locks and a
+query planner. Multiply by 50k requests a second and the database becomes the bottleneck — for data
+that barely changes.
+
+The first fix is a **cache in front of the database**: keep hot results in RAM, keyed by something
+simple. Memcached did exactly that — a big, distributed hash map of strings. It left three gaps:
+
+- **Only strings.** To add one item to a cached cart you read the whole blob, change it in your service,
+  and write it back. Two services doing that at once lose an update.
+- **Nothing survives a restart.** A cold cache after a deploy sends every request to the database at once.
+- **No coordination primitives.** Counters, queues, leaderboards, rate limiters and locks all need
+  atomic operations on a shared value, not just get/set.
+
+Redis's answer: a **data structure server**. The value behind a key is not an opaque blob but a list, a
+hash, a set, a sorted set — and the server runs the operation (`LPUSH`, `HINCRBY`, `ZADD`) itself, on
+one thread, so each command is atomic without any locks. Persistence and replication are optional
+layers on top.
+
+| | Relational DB | Memcached | Redis |
+| --- | --- | --- | --- |
+| Where data lives | disk, cached in RAM | RAM | RAM, optionally snapshotted/logged to disk |
+| Value model | rows and columns, queries | opaque strings | typed structures with server-side operations |
+| Typical latency | milliseconds | sub-millisecond | sub-millisecond |
+| Atomic read-modify-write | transactions, locks | `incr` and CAS only | every command, plus `MULTI`, Lua |
+| Survives restart | yes | no | if RDB/AOF is on |
+| Dataset limit | disk | RAM of the cluster | RAM of the node, or the cluster |
+
+The trade is explicit: **RAM is the limit and the source of speed.** Every later page is about one of
+three things — keeping a single thread fast, keeping data safe when RAM is volatile, or spreading data
+over more machines when one node's RAM isn't enough.
+
+## The components
+
+Everything in Redis, defined once. Each row has a deep page.
+
+| Component | What it is | Why it has to exist |
+| --- | --- | --- |
+| **Client** | your library (Jedis, Lettuce, go-redis, redis-py) holding TCP connections | Opening a connection per command would cost more than the command. Clients pool connections and pipeline. |
+| **RESP** | the wire protocol: a command is an array of strings | Trivial to parse, so parsing never becomes the bottleneck. |
+| **Event loop** | one thread that waits on all sockets (epoll/kqueue) and runs ready commands one at a time | One thread means no locks and atomic commands. See [event loop](/redis/event-loop). |
+| **Keyspace** | one big hash table: key → value object | Every command starts with an O(1) key lookup. |
+| **Data types** | String, List, Hash, Set, Sorted Set, Stream, Bitmap, HyperLogLog, Geo | What you call. See [data types](/redis/data-types). |
+| **Encodings** | how a type is stored: listpack, intset, skiplist, hashtable, quicklist | Small values use compact layouts to save RAM. See [encodings](/redis/encodings). |
+| **Expires dict** | a second hash table: key → expiry time | TTLs, removed lazily on access and by a sampling sweep. See [expiry and eviction](/redis/expiry-eviction). |
+| **maxmemory policy** | what to do when RAM is full: refuse writes or evict | RAM is finite; a cache must forget something. |
+| **RDB** | a point-in-time snapshot written by a forked child | Fast restarts and backups. See [persistence](/redis/persistence). |
+| **AOF** | a log of every write command | Lose at most ~1 second of writes instead of minutes. |
+| **Replica** | a copy that receives the master's write stream | Read scaling and a standby for failover. See [replication](/redis/replication). |
+| **Sentinel** | separate processes that watch a master and promote a replica | Replication alone doesn't fail over. See [Sentinel](/redis/sentinel). |
+| **Cluster** | 16384 hash slots spread over several masters | One node's RAM and CPU stop being the limit. See [Cluster](/redis/cluster). |
+| **MULTI / Lua / Functions** | ways to run several commands as one atomic unit | Read-modify-write across keys without races. See [transactions and Lua](/redis/transactions-lua). |
+| **Pub/Sub, Streams** | fire-and-forget broadcast; a persistent log with consumer groups | Messaging without another system. See [Pub/Sub and Streams](/redis/pubsub-streams). |
+
+## Life of a write
+
+One `SET cart:42 "{...}" EX 3600` from your service to the reply, on a master with AOF
+(`appendfsync everysec`) and one replica. The red boxes are what can go wrong at that hop.
+
+<Flow title="SET cart:42 … EX 3600">
+  <Step actor="Client" title="Borrow a connection, encode RESP">
+    The library takes a connection from its pool and writes `*5 $3 SET $7 cart:42 …` to the socket.
+    <Breaks>Pool exhausted under a latency spike: the call waits for a free connection and times out in your service, even though Redis itself is fine.</Breaks>
+  </Step>
+  <Step actor="Event loop" title="Socket becomes readable">
+    epoll reports the socket ready. The single thread reads the bytes into this client's **query buffer**
+    (with `io-threads` on, helper threads may do the read and parse; execution is still on the main thread).
+    <Breaks>Another client's command is running — a `KEYS *` or a big `DEL`. Every other client waits behind it, because there is only one thread.</Breaks>
+  </Step>
+  <Step actor="Server" title="Parse and check">
+    The command is looked up in the command table, arity and ACL permissions are checked. Before any
+    command that can grow memory, Redis checks `maxmemory`.
+    <Breaks>Over `maxmemory`: with `noeviction` the write is refused with an OOM error; with an eviction policy, keys are evicted first — possibly ones you still needed.</Breaks>
+  </Step>
+  <Step actor="Server" title="Execute on the keyspace">
+    Look up `cart:42` in the keyspace, replace the value, store the expiry in the expires dict. Microseconds.
+    Nothing else runs in between, so the command is atomic.
+  </Step>
+  <Step actor="Server" title="Propagate the write">
+    The command is appended to the in-memory **AOF buffer** and to each replica's output buffer and the
+    replication backlog.
+    <Breaks>A replica can't keep up and its output buffer passes `client-output-buffer-limit replica`: Redis disconnects it, and it must resync.</Breaks>
+  </Step>
+  <Step actor="Server" title="Write the AOF, then reply">
+    Before going back to waiting on sockets, the loop `write()`s the AOF buffer to the file, then sends
+    `+OK` into the client's socket. With `everysec`, `fsync` happens about once a second on a background thread.
+    <Breaks>Power is lost within that second: the write is acknowledged but not on disk. With no AOF at all, everything since the last RDB snapshot is gone.</Breaks>
+  </Step>
+  <Step actor="Replica" title="Apply the same command, later">
+    The replica receives `SET cart:42 …` over its replication link and applies it. The master did **not**
+    wait for this.
+    <Breaks>The master dies after replying but before the replica got the command. Sentinel promotes the replica — and the acknowledged write is gone.</Breaks>
+  </Step>
+</Flow>
+
+## The same write, as messages
+
+<Sequence title="One write, master + AOF + replica" actors="Client, Master, AOF file, Replica">
+  <Msg from="Client" to="Master">SET cart:42 … EX 3600</Msg>
+  <Msg from="Master" to="Master">maxmemory check, execute</Msg>
+  <Msg from="Master" to="AOF file">write() buffered command</Msg>
+  <Msg from="Master" to="Client" reply>+OK</Msg>
+  <Msg from="Master" to="Replica">SET cart:42 … (async stream)</Msg>
+  <Event at="AOF file" tone="info">fsync, up to 1 s later</Event>
+  <Msg from="Replica" to="Master" reply>REPLCONF ACK offset (every second)</Msg>
+</Sequence>
+
+Two details in this picture carry most of Redis's design:
+
+- **The reply goes out before the replica has the write.** Replication is asynchronous. `WAIT` can make
+  the *client* wait for replicas, but nothing makes Redis strongly consistent. See [replication](/redis/replication).
+- **The relative expiry is rewritten as an absolute one when propagated.** `EX 3600` becomes an absolute
+  timestamp in the AOF and replication stream, so a replica or a restart doesn't hand the key a fresh hour.
+
+## Three ways to deploy it
+
+| Shape | What you run | Handles | Doesn't handle |
+| --- | --- | --- | --- |
+| **Standalone** | one Redis process | dev, small caches where a cold restart is fine | node failure, data bigger than one box |
+| **Master + replicas + Sentinel** | 1 master, N replicas, 3+ Sentinels | automatic failover, read scaling | data or write load bigger than one master |
+| **Cluster** | 3+ masters each with replicas; slots split between them | horizontal scale of data and writes, built-in failover | multi-key commands across slots, `SELECT` (only db 0) |
+
+## Failure map
+
+Where to look when something goes wrong. Each row is covered on its own page.
+
+| Hop | What goes wrong | You see | What protects you |
+| --- | --- | --- | --- |
+| Client | pool exhausted, timeouts too tight | client timeouts while Redis CPU is idle | size the pool; pipeline; sensible timeouts |
+| Event loop | one slow command blocks everyone | latency spikes for all clients; entries in `SLOWLOG` | avoid O(N) commands on big keys; `SCAN`, `UNLINK` |
+| Memory | dataset hits `maxmemory` | OOM errors, or keys disappearing | right eviction policy; TTLs; capacity alerts |
+| Expiry | many keys expire at once | CPU spike; database stampede | TTL jitter |
+| Persistence | fork on a big dataset | latency spike at every BGSAVE; memory doubling | enough headroom; persistence on replicas |
+| Crash | process or host dies | writes since last fsync/snapshot lost | AOF `everysec`; replicas |
+| Replication | master dies before replica caught up | acknowledged writes missing after failover | `min-replicas-to-write`; accept it's a cache |
+| Failover | network partition | two masters for a while, writes to the old one lost | 3+ Sentinels on separate hosts; `min-replicas-to-write` |
+| Cluster | multi-key command across slots | `CROSSSLOT` error | hash tags `{…}` |
+| Hot key | one key gets most of the traffic | one node at 100% CPU, the rest idle | local cache; split the key |

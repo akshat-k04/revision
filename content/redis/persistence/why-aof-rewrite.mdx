@@ -1,0 +1,20 @@
+---
+title: Why does the AOF need rewriting, and why doesn't the rewrite read the old AOF?
+order: 3
+---
+
+The AOF is 40 GB but the dataset is 2 GB. A rewrite brings it down to 2 GB. How does the rewrite know
+what to keep — does it scan the log and drop superseded commands?
+
+<Crux label="Answer">
+The log grows with **history**; the dataset only reflects **current state**. A key set a million times
+is a million lines but one value. The log also replays slowly on restart.
+
+The rewrite never reads the old log. It forks, and the child serialises **current memory** — one
+`SET`/`HSET`/`ZADD`… per key, or an RDB snapshot with `aof-use-rdb-preamble yes`. Memory already is the
+result of the whole history, so dumping it is both simpler and exact.
+
+Writes during the rewrite go, in 7.0+, to a **new incr file**. When the child finishes, the manifest is
+switched atomically to "new base + new incr", and the old base and incr files are deleted. A crash at
+any point leaves a manifest that still points at a complete, consistent set of files.
+</Crux>

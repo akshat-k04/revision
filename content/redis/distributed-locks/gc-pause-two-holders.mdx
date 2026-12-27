@@ -1,0 +1,17 @@
+---
+title: Can two clients hold a Redis lock at the same time even with a perfect implementation?
+order: 2
+---
+
+Atomic `SET NX PX`, random token, compare-and-delete release, single Redis master that never fails.
+
+<Crux label="Answer">
+Yes. A lock with a TTL is a **lease**. If the holder pauses — a stop-the-world GC, the VM being
+suspended, a page fault on swap — for longer than the TTL, the key expires and another client
+acquires it. When the first resumes it carries on, believing it still holds the lock. Nothing on the
+Redis side can prevent this, because the paused process isn't asking Redis anything.
+
+The protection is **fencing tokens**: each acquisition gets a strictly increasing number (`INCR` in the
+acquire script), every write to the protected resource carries it, and the resource rejects any token
+lower than the highest it has seen. The stale holder's write is refused at the place that matters.
+</Crux>
