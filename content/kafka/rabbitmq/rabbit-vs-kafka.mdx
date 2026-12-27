@@ -1,0 +1,16 @@
+---
+title: Order-processing jobs vs order events — RabbitMQ or Kafka?
+order: 1
+---
+
+Service A needs a pool of workers to generate invoices, each exactly one worker per order. Separately,
+five services want to react to every order event, and analytics wants to re-read last month's events.
+
+<Crux label="Answer">
+Invoice generation is a **task queue** — RabbitMQ fits naturally: one queue, competing workers,
+manual ack, a DLX for failures. (Kafka can do it too, with one consumer group.)
+
+The order events are a **stream** read independently by many services, plus **replay** — that is
+Kafka: one topic, one consumer group per service, retention long enough for analytics. RabbitMQ would
+need a queue (and a stored copy) per service and cannot replay acknowledged messages.
+</Crux>

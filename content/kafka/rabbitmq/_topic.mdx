@@ -1,0 +1,108 @@
+---
+title: RabbitMQ
+slug: rabbitmq
+part: compare
+order: 10
+itemsLabel: Questions
+oneLiner: "A smart broker with queues: it routes, pushes, and deletes on ack. Kafka is a dumb log with smart readers."
+---
+
+## What it is
+
+RabbitMQ is a **message broker built around queues**, speaking the AMQP protocol. Where Kafka keeps an
+append-only log and lets each reader track its own offset, RabbitMQ keeps **queues of pending work**
+and tracks every message's state itself: delivered, acknowledged, or waiting.
+
+The short version: **RabbitMQ is a smart broker with simple consumers; Kafka is a simple log with smart
+consumers.**
+
+## The model: exchange → binding → queue
+
+Producers never write to a queue directly. They publish to an **exchange** with a **routing key**, and
+the exchange decides which queues get a copy.
+
+<Flow title="One message through RabbitMQ">
+  <Step actor="Producer" title="Publish to an exchange">
+    e.g. exchange `orders`, routing key `order.created.in`.
+  </Step>
+  <Step actor="Exchange" title="Route by bindings">
+    A **binding** is a rule "queue Q wants messages from this exchange matching pattern P". The message
+    is copied into every matching queue — or dropped if none match.
+  </Step>
+  <Step actor="Queue" title="Hold until delivered">
+    A FIFO queue on one node. The message waits here.
+  </Step>
+  <Step actor="Broker → Consumer" title="Push to a consumer">
+    The broker **pushes** messages to subscribed consumers, at most `prefetch` unacknowledged at a time
+    per consumer.
+  </Step>
+  <Step actor="Consumer" title="Ack — and the message is gone">
+    On ack the broker **deletes** it. On nack/reject it is requeued or dead-lettered.
+    <Breaks>Consumer dies before acking: the message is redelivered to another consumer — a duplicate if the work was already done.</Breaks>
+  </Step>
+</Flow>
+
+The exchange type decides how routing keys match:
+
+| Exchange | Routes to | Use |
+| --- | --- | --- |
+| **direct** | queues whose binding key equals the routing key | work by type: `email`, `sms` |
+| **topic** | wildcard patterns: `order.*.in`, `order.#` | flexible subscriptions |
+| **fanout** | every bound queue, ignoring the key | broadcast |
+| **headers** | match on message headers | rare |
+
+**Several services, each wanting every message** = one queue per service, all bound to the exchange.
+The broker stores a copy per queue. (In Kafka: one topic, one consumer group per service, one copy.)
+
+**Several workers sharing the load** = several consumers on **one** queue. The broker hands messages
+out round-robin, limited by prefetch.
+
+## How it differs from Kafka
+
+| | RabbitMQ | Kafka |
+| --- | --- | --- |
+| Storage | queues; a message is **deleted once acked** | append-only log; kept until **retention** |
+| Who tracks progress | the broker, per message | the consumer, one offset per partition |
+| Delivery | broker **pushes** (bounded by prefetch) | consumer **pulls** |
+| Replay | not possible once acked | move the offset back |
+| Routing | rich: exchanges, patterns, headers, priorities | by topic and key only |
+| Ordering | FIFO per queue — lost with several consumers or requeues | strict per partition |
+| Scaling a queue | one queue lives on one node | a topic spreads over partitions and brokers |
+| Per-message features | TTL, priority, dead-lettering, delayed retry built in | build them yourself (retry topics, DLQ topics) |
+| Throughput | tens of thousands msg/s per queue | millions msg/s per cluster |
+
+## Reliability in one paragraph each
+
+**Not losing messages** needs three things together: a **durable** queue (survives restart), messages
+published as **persistent**, and **publisher confirms** (the broker acks the publish once it has stored
+the message — the equivalent of Kafka's `acks`). For surviving a node loss, use **quorum queues**:
+replicated across nodes with Raft, like a Kafka partition's replicas.
+
+**Consumers** should use **manual ack** after processing. Auto-ack removes the message the moment it
+is sent — a crash mid-processing loses it. Manual ack gives at-least-once, so processing must be
+idempotent, exactly as with Kafka.
+
+**Messages that keep failing** go to a **dead-letter exchange** (DLX) after a reject, a TTL expiry, or
+a length limit — instead of being requeued forever and blocking the queue.
+
+## When to choose which
+
+| Pick **RabbitMQ** when | Pick **Kafka** when |
+| --- | --- |
+| it's a **task queue**: each job done once by some worker | it's an **event stream** many services read independently |
+| you need flexible routing, priorities, per-message TTL or delays | you need **replay**, reprocessing, or a new consumer reading history |
+| volumes are moderate and latency per message matters | volumes are high and throughput matters |
+| messages are commands to do work | records are facts that happened |
+
+RabbitMQ also offers **Streams** — an append-only, replayable log type — when you need a little of
+Kafka's model inside RabbitMQ.
+
+## Failure cases
+
+| What happens | You see | Protection |
+| --- | --- | --- |
+| Consumer crashes before ack | message redelivered (`redelivered` flag set) — duplicate | idempotent processing |
+| Auto-ack and a crash | message lost | manual ack after processing |
+| Broker crash, no confirms | publisher thinks it sent; message gone | durable + persistent + publisher confirms |
+| Poison message requeued forever | one message cycling, queue stuck | reject without requeue → DLX |
+| Consumers slower than producers | queue grows; memory alarm **blocks publishers** | more consumers, queue length limits, lazy/quorum queues |
