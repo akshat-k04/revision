@@ -1,0 +1,19 @@
+---
+title: Why did the "key expired" event arrive 40 seconds after the TTL ran out?
+order: 3
+---
+
+A service sets `SET hold:seat:12 … EX 600` and listens for `__keyevent@0__:expired` to release the
+seat. Sometimes the event comes late; once it never came.
+
+<Crux label="Answer">
+The `expired` event is published **when Redis deletes the key**, not when its TTL reaches zero. An
+expired key is deleted either when a command touches it, or when the background expiry cycle happens to
+sample it. A key nobody touches, in a large keyspace, can sit expired-but-present for a while.
+
+It never came because keyspace notifications are plain Pub/Sub: if the listener was disconnected at
+that moment, the event is gone. (In Cluster it must also listen on the master that owns the key.)
+
+For timed work, store due times in a sorted set (`ZADD holds <expiry-ts> seat:12`) and have a worker
+poll `ZRANGE holds -inf <now> BYSCORE` — durable, on time, and visible.
+</Crux>

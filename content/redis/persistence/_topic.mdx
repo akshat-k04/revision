@@ -1,0 +1,184 @@
+---
+title: "Persistence: RDB and AOF"
+slug: persistence
+part: durability
+order: 6
+itemsLabel: Questions
+oneLiner: "A snapshot every few minutes, a log of every write, or both. The choice is how many seconds of writes you can afford to lose."
+---
+
+## Why an in-memory store writes to disk
+
+RAM is gone the moment the process dies. Without persistence, every restart — a deploy, a crash, a
+kernel patch — starts with an empty Redis. For a pure cache that may be fine (the database refills it,
+slowly, while it takes the full load). For anything else, Redis can write its data to disk in two ways:
+
+| | RDB | AOF |
+| --- | --- | --- |
+| What's on disk | a compact binary **snapshot** of the whole dataset at one moment | a **log** of every write command, appended as they happen |
+| You lose on a crash | everything since the last snapshot — often minutes | at most ~1 second with the default `everysec` |
+| Restart speed | fast: load a binary file | slower: replay commands (much faster with the RDB preamble) |
+| File size | small | grows until rewritten |
+| Cost while running | a `fork()` every snapshot | a `write()` per event loop iteration, an `fsync` per second, plus periodic rewrites |
+
+Both are written so that the main thread never does the heavy work itself — and both, in the end, rely
+on `fork()`.
+
+## RDB: snapshot with fork and copy-on-write
+
+Writing 20 GB to disk takes minutes. Blocking the [event loop](/redis/event-loop) that long is not an
+option, and copying 20 GB of memory first would need 20 GB spare. Redis instead asks the OS for a
+**copy-on-write fork**.
+
+<Flow title="BGSAVE">
+  <Step actor="Main thread" title="fork()">
+    The OS creates a child process that shares **every memory page** with the parent. Nothing is copied
+    yet — only the page tables.
+    <Breaks>Copying page tables for a large dataset takes time on the main thread — on the order of 10 ms per GB, worse on some VMs. A 50 GB instance can freeze for half a second every snapshot. `INFO stats` → `latest_fork_usec`.</Breaks>
+  </Step>
+  <Step actor="Child" title="Write the snapshot">
+    The child sees memory frozen at the moment of the fork. It walks the whole keyspace and writes it
+    to a temp file, `temp-<pid>.rdb`. The parent goes back to serving clients.
+  </Step>
+  <Step actor="OS" title="Copy pages only when they change">
+    When the parent writes to a page still shared with the child, the OS copies that page first, so the
+    child keeps the old version. Read-mostly workloads copy little.
+    <Breaks>Write-heavy workload: almost every page gets touched during the snapshot, and memory use approaches **double**. With no headroom, the OOM killer takes the parent — the real Redis, not the child.</Breaks>
+    <Breaks>Transparent huge pages make each copy 2 MB instead of 4 KB: one small write copies a huge page. Redis warns about THP at startup; disable it.</Breaks>
+  </Step>
+  <Step actor="Child" title="fsync, rename, exit">
+    The child fsyncs the temp file and atomically renames it over `dump.rdb`, so a crash mid-snapshot
+    leaves the previous snapshot intact. It exits; the parent notices and records success.
+    <Breaks>The disk is full or the write fails: the snapshot is abandoned and, by default (`stop-writes-on-bgsave-error yes`), Redis **refuses writes** until a save succeeds — loud by design.</Breaks>
+  </Step>
+</Flow>
+
+**When snapshots happen.** `save <seconds> <changes>` rules: "snapshot if at least N writes happened in
+the last S seconds". The default in 7.x is `save 3600 1 300 100 60 10000` — after an hour if one key
+changed, after 5 min if 100 changed, after 1 min if 10,000 changed. `save ""` disables them. Snapshots
+also happen on `BGSAVE`, on a clean `SHUTDOWN`, and when a replica needs a full sync.
+
+`SAVE` (no `BG`) writes on the main thread and blocks everything — only useful when there's no traffic.
+
+**What you lose:** every write since the last completed snapshot. With the default rules on a busy
+server that's up to a minute; on a quiet one, up to an hour.
+
+## AOF: log every write
+
+The append-only file records each write command in RESP, the same bytes clients send. Replaying the file
+from the top rebuilds the dataset.
+
+<Flow title="One write with appendonly yes">
+  <Step actor="Main thread" title="Execute, append to the AOF buffer">
+    The command runs in memory and its RESP form is appended to an in-memory AOF buffer. Expirations are
+    logged as `DEL`, and relative TTLs as absolute ones, so replay is deterministic.
+  </Step>
+  <Step actor="beforeSleep" title="write() the buffer">
+    Before the event loop sleeps — and **before** replies are sent — the buffer is written to the file.
+    That puts it in the OS page cache, not on disk.
+    <Breaks>Redis process crashes here: nothing is lost — the data is in the kernel's page cache and will reach disk. Only a machine crash or power loss can lose it.</Breaks>
+  </Step>
+  <Step actor="fsync policy" title="Force it to disk">
+    `appendfsync` decides when the page cache is flushed to the physical disk.
+    <Breaks>`everysec` and the disk is slow: the background fsync hasn't finished from the previous second. Redis postpones the next write for up to 2 seconds, then writes anyway; if the disk is stuck, the main thread blocks on `write()`. Logged as `Asynchronous AOF fsync is taking too long`.</Breaks>
+  </Step>
+  <Step actor="Main thread" title="Reply to the client">
+    The client gets `OK`. With `always`, it is already on disk; otherwise it may not be.
+  </Step>
+</Flow>
+
+| `appendfsync` | When fsync runs | Lost on power failure | Cost |
+| --- | --- | --- | --- |
+| `always` | every event loop iteration, on the main thread, before replying | nothing that was acknowledged | slow: bounded by disk fsync latency |
+| `everysec` (default) | once a second, on a background thread | about 1 s, up to ~2 s if the disk is stalling | nearly as fast as no AOF |
+| `no` | whenever the OS flushes (often ~30 s on Linux) | tens of seconds | fastest |
+
+`always` batches all commands from one loop iteration into one fsync, so it's not one fsync per
+command — but it still caps throughput at the disk's fsync rate.
+
+## AOF rewrite: keeping the log small
+
+A counter incremented a million times is a million `INCR` lines but one value. The log only grows. A
+**rewrite** produces a new, minimal log that rebuilds the current dataset.
+
+It doesn't read the old log. It forks, and the child writes the **current memory** out as the shortest
+set of commands (or as an RDB, see below). Writes that arrive meanwhile must not be lost.
+
+**Multi-part AOF (7.0+).** The AOF is now a directory (`appenddirname`, default `appendonlydir`):
+
+```text
+appendonlydir/
+  appendonly.aof.1.base.rdb      the dataset as of the last rewrite
+  appendonly.aof.1.incr.aof      writes since then
+  appendonly.aof.manifest        which files make up the current AOF, in order
+```
+
+When a rewrite starts, the parent opens a **new incr file** and logs new writes there; the child writes
+a new base. When the child finishes, the manifest is updated atomically to point at the new base plus
+the new incr file, and the old ones are deleted. Before 7.0 the parent had to buffer every write during
+the rewrite in memory and copy it across at the end — extra memory, and a stall at the finish.
+
+Rewrites trigger automatically when the AOF has grown `auto-aof-rewrite-percentage` (100%) since the
+last rewrite **and** is at least `auto-aof-rewrite-min-size` (64 MB); or manually with `BGREWRITEAOF`.
+Since they fork, they carry the same latency and copy-on-write costs as `BGSAVE`.
+
+## Hybrid: RDB preamble + AOF tail
+
+`aof-use-rdb-preamble yes` (the default since 5.0) makes the rewrite's base file an **RDB snapshot**
+instead of commands. Loading is RDB-fast for the bulk, then a short command replay for the tail. You get
+AOF's ~1 s loss window with close to RDB's restart time. This is the setup most deployments want.
+
+## What gets loaded on restart
+
+- `appendonly yes` → Redis loads the **AOF** (base + incrs via the manifest) and ignores `dump.rdb`,
+  because the AOF is more complete.
+- `appendonly no` → it loads `dump.rdb` if present.
+- A truncated last command in the AOF (power loss mid-write) is trimmed and loading continues
+  (`aof-load-truncated yes`). Corruption in the middle stops startup; `redis-check-aof --fix` repairs it.
+
+**Turning AOF on for a running instance:** `CONFIG SET appendonly yes` first writes a full AOF from
+memory, then switches. Editing the config file and restarting instead would boot from an **empty** AOF
+and ignore the RDB — an empty database.
+
+## No persistence + auto-restart + replicas
+
+A tempting setup: primary with persistence off for speed, replicas for safety, and a supervisor that
+restarts crashed processes.
+
+<Sequence title="Losing everything, safely replicated" actors="Supervisor, Primary, Replica">
+  <Event at="Primary" tone="bad">crashes</Event>
+  <Msg from="Supervisor" to="Primary">restart</Msg>
+  <Msg from="Primary" to="Primary">no RDB, no AOF → starts empty</Msg>
+  <Msg from="Replica" to="Primary">reconnect, resync</Msg>
+  <Msg from="Primary" to="Replica" reply>full sync: empty dataset</Msg>
+  <Event at="Replica" tone="bad">replica wipes itself to match</Event>
+</Sequence>
+
+The replicas faithfully copy the empty primary. If a primary has persistence off, it must **not** be
+restarted automatically; let [Sentinel](/redis/sentinel) promote a replica instead. See
+[replication](/redis/replication) for how full sync works.
+
+## Choosing
+
+| Use case | Setup | Lose on crash |
+| --- | --- | --- |
+| Pure cache, refillable | `save ""`, `appendonly no` | everything — and the database takes the full load while it refills |
+| Cache that's expensive to warm | RDB only | minutes |
+| Primary data, normal | AOF `everysec` + RDB preamble (+ RDB for backups) | ~1 s |
+| Can't lose an acknowledged write | AOF `always`, plus replicas and `WAIT` | nothing from one machine, at a throughput cost |
+| Fork latency hurts on the primary | persistence on replicas only, primary not auto-restarted | depends on replication lag |
+
+RDB files are also the **backup** format: a single file, easy to copy off-box. AOF is for the running
+instance's own recovery.
+
+## Failure cases
+
+| What happens | Why | You see | Protection |
+| --- | --- | --- | --- |
+| **Latency spike every few minutes** | `fork()` for BGSAVE or rewrite | `latest_fork_usec` high; spikes match save times | smaller shards; THP off; persist on replicas |
+| **OOM kill during snapshot** | copy-on-write under heavy writes | process killed mid-`BGSAVE` | `maxmemory` well below RAM; `vm.overcommit_memory = 1` |
+| **Writes refused** | last `BGSAVE` failed (disk full, permissions) | `MISCONF Redis is configured to save RDB snapshots…` | fix disk; alert on `rdb_last_bgsave_status` |
+| **Main thread stalls on write** | `everysec` with a slow disk | `Asynchronous AOF fsync is taking too long` | faster disk; `no-appendfsync-on-rewrite yes` (trades safety) |
+| **Lost minutes of data** | RDB only, crash between snapshots | data from the last few minutes missing | AOF `everysec` |
+| **Empty dataset after enabling AOF** | turned on in config, then restarted | Redis boots from an empty AOF | `CONFIG SET appendonly yes` first, then persist the config |
+| **Replicas wiped** | non-persistent primary auto-restarted empty | all replicas empty after resync | don't auto-restart a non-persistent primary |

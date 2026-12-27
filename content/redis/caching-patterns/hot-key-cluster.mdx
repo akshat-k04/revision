@@ -1,0 +1,23 @@
+---
+title: Adding shards didn't help — one shard is still at 100% CPU. Why?
+order: 3
+---
+
+A 6-shard Redis Cluster serves a flash sale. One master is pegged; the rest are at 20%. You add three
+more shards; nothing changes.
+
+<Crux label="Answer">
+It's a **hot key**. A key hashes to exactly one slot, and a slot belongs to exactly one master, so all
+traffic for `sale:sku:777` lands on one node no matter how many shards exist. Resharding moves slots,
+not the load inside a single key.
+
+Fixes, best first:
+
+- an **in-process L1 cache** for that key for a second or two — thousands of Redis reads become one
+  per app instance per second;
+- **replicate the key** under several names in different slots (`sale:sku:777:0` … `:7`), read a random
+  copy, write all of them;
+- read from **replicas** for that key, if slightly stale reads are acceptable.
+
+Find it with `redis-cli --hotkeys` (needs an LFU eviction policy) or by sampling commands.
+</Crux>

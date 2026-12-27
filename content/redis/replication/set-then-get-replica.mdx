@@ -1,0 +1,21 @@
+---
+title: You SET a key on the master, then GET it from a replica and get nil. Is replication broken?
+order: 1
+---
+
+A service writes `SET session:42 …` to the master and, a millisecond later, reads it back through a
+read-replica endpoint. The read returns `nil`. Nothing is in the logs.
+
+<Crux label="Answer">
+Nothing is broken. The master replied "OK" **before** sending the command to any replica — replication is
+asynchronous. The read raced the command stream and won.
+
+Options, cheapest first:
+
+- read your own just-written keys **from the master**;
+- `WAIT 1 100` after the write, so this client blocks until one replica has it (or 100 ms pass);
+- accept staleness for data where it doesn't matter.
+
+`WAIT` returning 1 means the write is on a replica now; it does **not** make later reads from a *different*
+replica consistent.
+</Crux>

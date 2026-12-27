@@ -1,0 +1,26 @@
+---
+title: How is Redis atomic without any locks — and where does that stop?
+order: 3
+---
+
+Two services run `INCR stock:42` at the same instant and the count is always right. A third does
+`GET stock:42`, checks it is above zero, then `DECR` — and stock goes negative. Why does one work and
+not the other?
+
+<Crux label="Answer">
+There is one thread executing commands. Each command runs to completion before the next one starts, so
+a single command can never see another command half-done. `INCR` is read-modify-write **inside one
+command**, so it is atomic with no locks at all.
+
+The guarantee is **per command**. `GET` and `DECR` are two commands, and another client's `DECR` can
+run between them — a classic check-then-act race.
+
+To make several steps atomic:
+
+- use a **single command** that does the check, if one exists (`SET ... NX`, `HINCRBY`, `ZADD ... GT`);
+- run them in a **Lua script** or function — the whole script runs as one unit;
+- use **`WATCH` + `MULTI`/`EXEC`** — optimistic: `EXEC` aborts if a watched key changed.
+
+`MULTI` on its own only queues commands so they run back to back; it does not let you branch on a value
+read inside it. Details in [transactions and Lua](/redis/transactions-lua).
+</Crux>
