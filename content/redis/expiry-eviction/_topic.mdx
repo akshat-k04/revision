@@ -1,198 +1,260 @@
 ---
 title: Expiry and Eviction
 slug: expiry-eviction
-part: server
-order: 5
+part: basics
+order: 4
 itemsLabel: Questions
-oneLiner: "Expiry removes keys you said were temporary. Eviction removes keys you didn't, because memory ran out. Different jobs, different machinery."
+oneLiner: "Expiry deletes keys whose deadline passed. Eviction deletes keys you never marked, because memory is full. Different triggers, different machinery."
 ---
 
-## Two ways a key disappears
+## Top level: how a key can disappear on its own
 
-An in-memory store has a hard ceiling: RAM. Two mechanisms keep it under that ceiling, and they are
-often confused:
+Leaving aside someone explicitly deleting a key, there are exactly **two** ways Redis removes keys by
+itself:
+
+```text
+a key is deleted automatically
+├── EXPIRY — the key had a deadline (TTL), and the deadline passed
+│   ├── lazy:   someone touches the key, Redis sees it's expired, deletes it
+│   └── active: a background sampler finds it and deletes it
+└── EVICTION — memory reached the configured limit, and the policy chose this key
+    ├── which keys may be chosen:  all keys  │  only keys that have a TTL
+    └── how one is picked:         least recently used │ least frequently used │ random │ nearest deadline
+```
 
 | | Expiry | Eviction |
 | --- | --- | --- |
-| Triggered by | a TTL **you** set reaching zero | used memory crossing `maxmemory` |
-| Which keys | exactly the expired ones | chosen by a **policy**, possibly keys with no TTL |
-| Is it a bug if a key vanishes? | no — you asked for it | depends: fine for a cache, data loss for a primary store |
-| Runs | lazily on access + a background sampler | before executing a command, only when over the limit |
+| Triggered by | a deadline **you** set passing | memory usage crossing the **limit** |
+| Which keys | exactly the expired ones | chosen by a policy — possibly keys with no TTL at all |
+| Is a vanished key a bug? | no — you asked for it | depends: normal for a cache, data loss for a primary store |
+| When it runs | on access + a periodic sampler | right before a write, only while over the limit |
+| Can be switched off? | only by not setting TTLs | yes — the "never evict" policy |
 
-## Expiry: where the TTL lives
+They are independent. Eviction doesn't wait for anything to expire, and expiry doesn't care about memory.
 
-Every database has two dictionaries: the main **keyspace** (key → value) and **`expires`** (key → absolute
-expiry time in ms). A key with no TTL simply has no entry in `expires`. `EXPIRE key 60` adds one;
-`PERSIST` removes it.
+## Part 1: Expiry
 
-The obvious design is a timer per key that fires at the deadline. With 50 million keys that is 50 million
-timers to maintain, and a burst of keys expiring in the same second would fire them all at once on the
-one thread. Redis does something cheaper and combines two halves.
+### The problem
 
-**Lazy expiry — on access.** Every command that looks up a key first checks `expires`. If the deadline
-has passed, the key is deleted right there and the command sees "no such key". This alone is perfectly
-correct: nobody can ever **read** an expired key. But a key nobody touches again would sit in memory
-forever.
+Much of what you put in a cache has a natural lifetime: a session lasts 30 minutes, a one-time code 5
+minutes, a cached price an hour. You want Redis to forget these on its own, so your service never has to
+remember to clean up.
 
-**Active expiry — a sampler.** So `serverCron` also runs an expire cycle:
+### Two obvious designs, and why Redis rejects both
 
-<Flow title="One active expire cycle">
-  <Step actor="serverCron" title="Sample keys that have a TTL">
-    Pick 20 random keys from `expires` (more with a higher `active-expire-effort`, 1–10, default 1).
+**A timer per key.** With 50 million keys that's 50 million timers to keep sorted, and a burst of keys due
+in the same second would all fire at once — on the one thread that also serves requests.
+
+**Scan all keys periodically.** That's O(N) work for every scan, almost all of it on keys that haven't
+expired, and a scan of millions of keys would stall the thread.
+
+### The solution: a deadline table, checked lazily and sampled actively
+
+Each database keeps a second hash table, the **expires table**: key → absolute deadline. Keys without a TTL
+aren't in it at all, so they cost nothing. Then two mechanisms share the work.
+
+**Lazy expiry — on access.** Every lookup of a key first checks its deadline. If it has passed, the key is
+deleted right there and the request behaves as if the key never existed. This alone makes expiry
+**correct**: nobody can ever read an expired key. But a key nobody touches again would sit in memory forever.
+
+**Active expiry — a sampler.** So the periodic housekeeping (about ten times a second) also hunts for
+expired keys:
+
+<Flow title="One active-expiry cycle">
+  <Step actor="Sampler" title="Pick a random sample of keys that have a TTL">
+    About 20 keys from the expires table (more if configured to work harder).
   </Step>
-  <Step actor="serverCron" title="Delete the expired ones">
-    Every sampled key past its deadline is deleted, exactly as if it had been accessed.
+  <Step actor="Sampler" title="Delete the expired ones">
+    Exactly as if they had been accessed.
   </Step>
-  <Step actor="serverCron" title="Repeat while it's worth it">
-    If more than about 10% of the sample was expired, there are probably many more — sample again.
-    (Before 6.0 the threshold was 25%.) Stop when the ratio drops or the time budget is used up.
-    <Breaks>The budget is about 25% of CPU time for the slow cycle. If keys expire faster than the sampler can find them, expired-but-not-deleted keys pile up and hold memory. `INFO stats` shows `expired_stale_perc`.</Breaks>
+  <Step actor="Sampler" title="Repeat while it's paying off">
+    If more than about 10% of the sample was expired, there are probably many more — sample again. Stop
+    when the ratio drops, or the cycle's time budget is used up.
+    <Breaks>Keys expire faster than the time-boxed sampler can find them: expired-but-not-deleted keys pile up and hold memory, even though no one can read them.</Breaks>
   </Step>
 </Flow>
 
-There is also a **fast** cycle run from `beforeSleep`, capped at about 1 ms, so expiry keeps up between
-`serverCron` ticks. The result is probabilistic: at any moment a small fraction of keys are logically
-expired but still in memory — acceptable, because lazy expiry means nobody can read them.
+A quicker, ~1 ms version of the same cycle also runs between event-loop turns, so expiry keeps up between
+housekeeping ticks. The sampling is statistical: it doesn't find every expired key immediately, it keeps
+the **fraction** of expired-but-present keys small.
 
-## Expiry on replicas
+### The disadvantages
 
-If every replica expired keys on its own clock, primary and replicas could disagree — a replica deletes
-a key the primary still serves. So **replicas never expire keys themselves**. When the primary expires a
-key (lazily or actively), it sends an explicit `DEL` down the [replication](/redis/replication) stream,
-and the AOF gets the same `DEL`.
+- **Memory is not freed at the deadline.** For a while after expiring, keys still occupy RAM. Normally a
+  small fraction; after a burst of millions of keys with the same TTL, a lot.
+- **Mass expiry costs CPU.** If millions of keys share the same deadline (written together with the same
+  TTL), the sampler finds a high expired ratio and keeps going — a CPU burst on the one thread. And as a
+  cache, they all miss at once, sending a wave of requests to your database. Adding random jitter to TTLs
+  spreads both out.
 
-Until that `DEL` arrives, the key still physically exists on the replica. Since Redis 3.2 a read on a
-replica checks the deadline and returns "not found" for a logically expired key, so readers don't see
-stale data — but the memory is still held.
+### The added complexity
 
-## TTL semantics worth knowing
+**Replicas don't expire keys themselves.** If each replica expired keys by its own clock, the primary and
+a replica could briefly disagree about whether a key exists. So the primary decides: when it expires a key
+(lazily or actively), it sends an explicit delete to its replicas and to the append-only file. Until that
+delete arrives, the key still physically exists on the replica — though a read there checks the deadline
+and reports the key as missing.
 
-| Operation | Effect on the TTL |
+**What resets or keeps a TTL.** The TTL belongs to the key, so:
+
+| Action | TTL afterwards |
 | --- | --- |
-| `SET key value` | **clears** the TTL — the new key lives forever unless you add `EX`/`PX` |
-| `SET key value KEEPTTL` (6.0+) | keeps the existing TTL |
-| `INCR`, `LPUSH`, `HSET`, `SADD`… | keep the TTL — they modify the value, not replace the key |
-| `RENAME a b` | the TTL moves with the value to `b` |
-| `EXPIRE key 0` or a negative value | deletes the key immediately |
-| `EXPIRE key 60 NX / XX / GT / LT` (7.0+) | only set if there's no TTL / is one / new is greater / new is less |
-| `PERSIST key` | removes the TTL |
-| `TTL key` returns `-1` | key exists, no TTL |
-| `TTL key` returns `-2` | key does not exist |
+| overwrite the whole value with a new one | **gone** — the new value lives forever unless you give it a TTL again (or ask to keep the old one) |
+| modify the value in place (add to a list, increment, set a hash field) | kept |
+| rename the key | kept — it moves with the value |
+| set a TTL of zero or less | the key is deleted immediately |
 
-Expiry is per **key**. A member of a set or list cannot expire on its own; hash **fields** can since
-Redis 7.4 (`HEXPIRE`). The usual workaround for older versions is a sorted set scored by deadline that
-you trim yourself.
+The first row causes the classic bug: a key that was meant to be temporary is rewritten by a code path that
+forgot the TTL, and it never expires.
 
-## Eviction: when memory runs out
+**Granularity.** Expiry is per key. Elements of a list, set or sorted set can't expire individually; hash
+fields can, since 7.4. The usual workaround is a sorted set scored by deadline, trimmed of old entries.
 
-`maxmemory` sets the ceiling (default `0`: no limit on 64-bit — Redis grows until the OS kills it).
-Before executing a command that may allocate memory, Redis checks `used_memory` against `maxmemory`.
-If it's over, it evicts keys according to **`maxmemory-policy`** until it's under, then runs the
-command.
+## Part 2: Eviction
 
-| Policy | Candidates | Picks |
-| --- | --- | --- |
-| `noeviction` (default) | none | refuses writes instead |
-| `allkeys-lru` | every key | least recently used |
-| `allkeys-lfu` (4.0+) | every key | least frequently used |
-| `allkeys-random` | every key | random |
-| `volatile-lru` | keys **with a TTL** | least recently used |
-| `volatile-lfu` | keys with a TTL | least frequently used |
-| `volatile-random` | keys with a TTL | random |
-| `volatile-ttl` | keys with a TTL | soonest to expire |
+### The problem
 
-Choosing:
+RAM is finite. If Redis just keeps allocating, one of two things happens:
 
-- **Pure cache** → `allkeys-lru`, or `allkeys-lfu` if a few keys are hot and many are touched once.
-- **Mixed** cache keys (with TTL) and must-keep keys (without) → `volatile-*`, but only if every cache
-  key really has a TTL.
-- **Primary data store** → `noeviction`, and alert on memory long before the limit.
+- the OS starts **swapping** Redis memory to disk — every access that hits swap takes milliseconds instead
+  of nanoseconds, and latency collapses;
+- or the OS's out-of-memory killer **kills the process** — every key is gone at once.
 
-**Under `noeviction`, writes fail; reads still work.** A command that may grow memory gets
-`OOM command not allowed when used memory > 'maxmemory'`. `GET`, `DEL` and other non-growing commands
-keep working, so the instance degrades to read-only rather than crashing.
+### The solution: a memory limit and a policy
 
-**`volatile-*` with no TTL keys behaves like `noeviction`.** If there are no candidates, nothing can be
-evicted, and writes get the same OOM error.
+You set a **memory limit**. Before executing any command that may grow memory, Redis checks usage against
+it. If it's over, Redis **evicts** keys according to the **eviction policy** until it's back under, and only
+then runs the command.
 
-Replicas ignore `maxmemory` by default (`replica-ignore-maxmemory yes`): the primary evicts and sends
-`DEL`, the same as expiry. Give replicas at least as much memory as the primary.
-
-## Approximated LRU
-
-Exact LRU needs every key on a doubly linked list, moved to the front on every access: two extra
-pointers per key (16 bytes × 50M keys = 800 MB) and list surgery on every read. Redis doesn't do that.
-
-Instead every value object carries a **24-bit timestamp** of its last access (seconds resolution). To
-evict:
-
-<Flow title="Pick one key to evict (allkeys-lru)">
-  <Step actor="Evictor" title="Sample">
-    Pick `maxmemory-samples` random keys (default 5) from the candidate set.
+<Flow title="What happens when a write arrives">
+  <Step actor="Redis" title="Is memory usage over the limit?">
+    No → just run the command. Yes → continue.
   </Step>
-  <Step actor="Evictor" title="Merge into the eviction pool">
-    A pool of 16 best candidates is kept across rounds. Sampled keys idler than the worst pool entry go in.
-    The pool is what makes 5 samples behave far better than "best of 5": good candidates found earlier
-    are remembered.
+  <Step actor="Redis" title="Is the policy 'never evict' (noeviction)?">
+    Yes → **refuse** the write with an out-of-memory error. Reads, deletes and other commands that don't
+    grow memory still work, so the server degrades to read-only instead of crashing.
   </Step>
-  <Step actor="Evictor" title="Evict the idlest in the pool">
-    Delete it (synchronously, or in the background with `lazyfree-lazy-eviction`). Repeat until under
-    `maxmemory`.
-    <Breaks>Writes arrive faster than eviction can free memory: since 6.2 each eviction call is time-boxed (`maxmemory-eviction-tenacity`) and continues in the background, but memory can still overshoot and, if it can't recover, writes start failing with OOM.</Breaks>
+  <Step actor="Redis" title="Build the candidate set">
+    **allkeys-*** policies: every key is a candidate. **volatile-*** policies: only keys that have a TTL.
+    <Breaks>volatile-* and no key has a TTL: there are no candidates. Redis can't free anything, and refuses the write exactly like noeviction.</Breaks>
+  </Step>
+  <Step actor="Redis" title="Pick a victim by the policy's rule">
+    Least recently used, least frequently used, random, or nearest deadline — by sampling, described below.
+  </Step>
+  <Step actor="Redis" title="Delete it, re-check, repeat">
+    Keep evicting until usage is under the limit, then run the command.
+    <Breaks>Writes arrive faster than eviction frees memory (eviction is time-boxed so it can't stall the thread): usage overshoots the limit, and if it can't recover, writes start failing.</Breaks>
   </Step>
 </Flow>
 
-With 10 samples it's very close to true LRU; with 5 it's close enough for a cache at a fraction of the
-cost. The same sampling + pool is used for LFU and `volatile-ttl` — only the score differs.
+### The eight policies
 
-## LFU: frequency in 8 bits
+| Policy | Candidates | Picks | Good for |
+| --- | --- | --- | --- |
+| **noeviction** (default) | none | refuses writes instead | Redis as a primary store — data loss is not acceptable |
+| **allkeys-lru** | every key | least recently used | a general cache |
+| **allkeys-lfu** | every key | least frequently used | a cache with a stable hot set and lots of one-off keys |
+| **allkeys-random** | every key | random | every key equally likely to be read |
+| **volatile-lru** | keys with a TTL | least recently used | mix of cache keys (with TTL) and must-keep keys (without) |
+| **volatile-lfu** | keys with a TTL | least frequently used | same mix, frequency-based |
+| **volatile-random** | keys with a TTL | random | same mix, cheapest choice |
+| **volatile-ttl** | keys with a TTL | nearest deadline | when sooner-to-expire really means less valuable |
 
-LRU's weakness: a key read 10,000 times an hour ago loses to a key read once a second ago — a single
-scan of cold data can flush the hot set. LFU ranks by **how often**, not **how recently**.
+### What if nothing has expired — or nothing has a TTL?
 
-Redis reuses the same 24 bits: **16 bits** for the time of the last decrement (in minutes), **8 bits**
-for a counter. An 8-bit counter tops out at 255, so it's a **logarithmic (Morris) counter**:
+This is where most confusion lives, so all the cases together:
 
-- each access increments it only with probability `1 / ((counter − 5) × lfu-log-factor + 1)`; with
-  the default factor 10, about a million hits reach 255;
-- new keys start at **5**, not 0, so a key just written isn't the first thing evicted;
-- the counter **decays**: for each `lfu-decay-time` minutes (default 1) without access, it drops by one,
-  so keys that were hot yesterday eventually become evictable.
+| Situation | Policy | What happens |
+| --- | --- | --- |
+| Keys have TTLs, but none has expired yet | `allkeys-*`, or volatile-lru / lfu / random | Eviction doesn't care. It evicts live keys by its rule. Expiry and eviction are independent. |
+| Keys have TTLs, none expired | volatile-ttl | Evicts the key **closest** to its deadline — a key that would have expired soon anyway. |
+| **No key has a TTL** | any `volatile-*` | **Nothing is eligible.** Writes fail with out-of-memory errors, exactly as with noeviction. |
+| No key has a TTL | any `allkeys-*` | Works normally — TTLs are irrelevant to these policies. |
+| Anything | noeviction | Writes fail once over the limit; reads keep working. |
+| Many keys expired but not yet removed | any | They still use memory. They're keys like any other, so the sampler can pick them as victims, and lazy/active expiry is still trying to delete them. |
 
-`OBJECT FREQ key` shows the counter (LFU policies only); `OBJECT IDLETIME key` shows LRU idle time.
+The trap in row 3 is common: a team chooses `volatile-lru` "so permanent keys are safe", but some code path
+writes cache keys without a TTL. When memory fills, nothing is evictable and the cache starts rejecting
+writes. For a pure cache, an `allkeys-*` policy avoids this entirely.
+
+### How "least recently used" is found: sampling
+
+**The problem.** Exact LRU — the textbook hash map plus linked list — means two extra pointers on every key
+(16 bytes × 100 million keys = 1.6 GB) and moving the key to the front of the list on **every read**. That
+taxes the hottest path to speed up the rare moment when memory is full.
+
+**The solution.** Every value's header already has a 24-bit field (see
+[how types are stored](/redis/type-internals)) holding its last access time. Nothing extra is kept per key.
+When a victim is needed:
+
+<Flow title="Pick one key to evict (approximated LRU)">
+  <Step actor="Evictor" title="Sample">
+    Pick 5 random keys from the candidates (the sample size is configurable).
+  </Step>
+  <Step actor="Evictor" title="Merge into a pool of the best candidates">
+    A pool of the 16 idlest keys seen so far is kept between rounds. Sampled keys idler than the worst in
+    the pool replace it. Because good candidates from earlier rounds are remembered, 5 samples behave far
+    better than "best of 5".
+  </Step>
+  <Step actor="Evictor" title="Evict the idlest key in the pool">
+    Optionally freed on a background thread if the value is large.
+  </Step>
+</Flow>
+
+**The disadvantage:** it's approximate. The evicted key is *one of the* least recently used, not always
+*the* least recently used. With a sample of 10 it's nearly indistinguishable from exact LRU; with 5 it's
+close enough for a cache, at a tiny cost paid only when memory is full.
+
+### LFU: how often, not how recently
+
+**The problem with LRU.** A key read 10,000 times an hour ago loses to a key read once, a second ago. A
+single batch job scanning cold data can push the whole hot set out of the cache.
+
+**The solution.** LFU ranks keys by **access frequency**. It reuses the same 24 bits: 8 bits for a counter,
+16 bits for when the counter was last decayed.
+
+- **The counter is logarithmic.** An 8-bit counter tops out at 255, so each access increments it only with a
+  probability that shrinks as the counter grows; by default about a million accesses reach 255. Hot keys are
+  distinguished from warm ones without needing a big counter.
+- **New keys start at 5**, not 0, so a key written a moment ago isn't the first thing evicted.
+- **The counter decays** with idle time (by default by one per minute without access), so a key that was hot
+  yesterday eventually becomes evictable.
+
+**The disadvantage:** a brand-new key has a low count, so in a cache under constant pressure new entries can
+be evicted before they have a chance to prove themselves. Decay speed and counter growth are tunable for
+that reason.
 
 ## Try it
 
-Fill memory with a mix of keys with and without TTLs, then push it over the limit. Things to try:
-**`volatile-lru` with only no-TTL keys** — nothing is evictable, so the write fails. Then make one key
-hot by reading it many times, let time pass, and compare which key **`allkeys-lru`** and
-**`allkeys-lfu`** throw out.
+An 8-key memory with a limit. Click a key to read it; add keys with or without a TTL; switch policies.
+Things to try: pick **volatile-lru**, turn TTLs off and keep adding — once the TTL keys are gone, nothing is
+evictable and writes fail. Then compare **allkeys-lru** with **allkeys-lfu**: `cfg` has been read 40 times
+but not recently — LRU throws it out, LFU keeps it. And let some TTL keys expire without touching them:
+they turn red but still take a slot until a read or the active-expiry cycle removes them.
 
 <EvictionDemo />
 
-## What counts toward maxmemory
+## What counts toward the limit
 
-`maxmemory` is compared with `used_memory` — what Redis's allocator has handed out — **minus** the
-replica output buffers and the AOF buffer, so replication doesn't cause eviction of the data it's
-replicating. Things that are **not** covered by the limit at all:
+The limit is compared with the memory Redis's allocator has handed out for data and normal client buffers.
+Several things are **not** covered by it, which is why the limit must be well below the machine's RAM:
 
-- **Fragmentation.** The OS sees `used_memory_rss`, which can be far larger than `used_memory` after
-  many deletes of differently sized values. `mem_fragmentation_ratio` above ~1.5 is worth a look;
-  `activedefrag yes` compacts it in the background.
-- **Fork copy-on-write** during `BGSAVE` or a rewrite — up to the whole dataset again under heavy
-  writes. See [persistence](/redis/persistence).
-- **Client buffers** (reply buffers, query buffers) for normal clients are counted, which is why a few
-  huge replies can trigger eviction.
+- **Fragmentation.** After many deletes of differently sized values, the OS may see the process using far
+  more memory than Redis thinks it does. A background defragmenter can compact it.
+- **Fork copy-on-write.** While a snapshot is being written by a forked child, every page the parent
+  changes is duplicated — up to the whole dataset again under heavy writes.
+- **Replication and append-only-file buffers** are deliberately excluded, so that copying data out never
+  causes the data being copied to be evicted.
 
-A common rule: set `maxmemory` to 60–75% of RAM on a box that also forks for persistence.
+A common rule: set the limit to roughly 60–75% of RAM on a machine that also takes snapshots.
 
-## Failure cases
+## Where it goes wrong
 
 | What happens | Why | You see | Protection |
 | --- | --- | --- | --- |
-| **Writes fail with OOM** | `noeviction`, or `volatile-*` with no TTL keys | `OOM command not allowed` | right policy; TTL on every cache key; alert at 80% |
-| **Redis killed by the OS** | `maxmemory 0`, or limit + fork COW + fragmentation past RAM | process gone, OOM killer in `dmesg` | set `maxmemory` with headroom |
-| **Hot keys evicted, cold ones kept** | LRU flushed by a one-off scan | hit rate drops after a batch job | `allkeys-lfu`; keep scans off the cache |
-| **Memory stays high after keys expire** | expired keys not yet sampled, or RSS not returned to the OS | `expired_stale_perc` high, or high fragmentation ratio | `active-expire-effort`; `activedefrag yes` |
-| **Key "lost its TTL" and never expires** | a plain `SET` overwrote it | `TTL` returns `-1` | `SET … KEEPTTL` or `SET … EX` |
-| **Replica out of memory before primary** | replica has less RAM or more fragmentation | replica OOM, sync loops | size replicas ≥ primary |
+| **Writes fail with out-of-memory errors** | noeviction, or volatile-* with no TTL keys | write errors; reads fine | the right policy; a TTL on every cache key; alert well before the limit |
+| **Redis killed by the OS** | no limit set, or limit + fork copies + fragmentation exceed RAM | process gone, all data lost | set a limit with headroom |
+| **Hot keys evicted, cold ones kept** | LRU flushed by a one-off scan of cold data | hit rate drops after a batch job | LFU; keep bulk jobs off the cache |
+| **Memory stays high after keys "expired"** | expired keys not yet sampled, or freed memory not returned to the OS | memory flat despite expired data | let the sampler work harder; defragmentation |
+| **A temporary key never expires** | overwritten by a write that didn't set a TTL | key lives forever | always write value and TTL together |
+| **Database stampede at the top of the hour** | millions of keys share one deadline | burst of cache misses; CPU spike | random jitter on TTLs |

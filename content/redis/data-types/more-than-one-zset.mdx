@@ -1,0 +1,21 @@
+---
+title: Can I have only one sorted set? Can a key hold a set and a hash?
+order: 1
+---
+
+You've made a sorted set for today's leaderboard. Can you make another for this week's? And can
+`user:42` be a hash and also hold a set of the user's tags?
+
+<Crux label="Answer">
+**As many sorted sets as you like** — each one is just the value of a different key: `leaderboard:day`,
+`leaderboard:week`, `leaderboard:2026-12-28`. Redis has no limit on how many keys of a type exist; only
+memory limits it.
+
+What *is* limited to one: **one key holds one value of one type.** `user:42` is a hash, so it can't also
+be a set — a set operation on it returns a wrong-type error. And there's **no nesting**: a hash field can't
+contain a set.
+
+So you use two keys that share a prefix: `user:42` (hash of profile fields) and `user:42:tags` (set of
+tags). The shared prefix is only a naming convention; Redis treats them as unrelated keys, which also means
+deleting or expiring one doesn't touch the other.
+</Crux>

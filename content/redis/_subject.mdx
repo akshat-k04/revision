@@ -2,25 +2,13 @@
 title: Redis
 slug: redis
 order: 3
-oneLiner: "Data types, persistence, eviction, and why single-threaded is fast."
+oneLiner: "One thread, data structures in RAM, and the machinery that keeps it fast and inside its memory."
 itemsLabel: Topics
 parts:
-  - id: map
-    title: The map
-    blurb: Every component in one picture, and the path a command takes.
-  - id: data
-    title: Data model
-    blurb: The types you call, and the encodings Redis actually stores.
-  - id: server
-    title: Inside the server
-    blurb: One thread, an event loop, and what happens when memory runs out.
-  - id: durability
-    title: Durability
-    blurb: Snapshots, the append-only file, and what a crash costs you.
-  - id: scale
-    title: Scaling and HA
-    blurb: Replicas, Sentinel failover, and Cluster's hash slots.
-  - id: patterns
-    title: Patterns
-    blurb: Atomicity, messaging, caching and locks — and where each one breaks.
+  - id: basics
+    title: The basics
+    blurb: What's inside a Redis server, the data types it holds, and how keys get deleted on their own.
+  - id: handson
+    title: Hands-on
+    blurb: The commands for everything in the theory pages, to try on a local Redis.
 ---

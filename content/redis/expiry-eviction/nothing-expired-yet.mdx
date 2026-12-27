@@ -1,0 +1,18 @@
+---
+title: Memory is full and no key has expired yet. Does Redis wait, or evict live keys?
+order: 3
+---
+
+Every key has a 24-hour TTL. Six hours in, memory hits the limit. Nothing is expired.
+
+<Crux label="Answer">
+It **evicts live keys** — it never waits for expiry. Eviction and expiry are independent mechanisms:
+
+- with **allkeys-lru/lfu/random**, it evicts by recency, frequency or at random, TTL or not;
+- with **volatile-lru/lfu/random**, every key here has a TTL, so all are candidates — same as above;
+- with **volatile-ttl**, it evicts the keys **closest to their deadline** — the ones that would have gone
+  soonest anyway;
+- with **noeviction**, it refuses writes until something expires or is deleted.
+
+A TTL only says "delete no later than this". Under memory pressure, Redis may delete sooner.
+</Crux>

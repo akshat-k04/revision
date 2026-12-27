@@ -1,0 +1,200 @@
+---
+title: How Each Type Is Stored
+slug: type-internals
+part: basics
+order: 3
+itemsLabel: Questions
+oneLiner: "One type, two or three memory layouts. Small values are packed flat; big ones get real data structures. Redis switches for you."
+---
+
+## The problem: pointers cost more than small data
+
+Everything in Redis lives in RAM, and RAM is what you pay for. The textbook structures — a hash table, a
+linked list — are generous with memory: every element is a separate allocation with one or more 8-byte
+pointers and allocator overhead around it. An entry in a hash table easily costs **50+ bytes before the
+data itself**.
+
+For big collections that overhead is the price of fast lookups. But most keys in a real workload are
+**small**: a user hash with 10 fields, a set of 20 tags. For those, the overhead is several times the
+data.
+
+## The solution: a compact layout for small, a real structure for big
+
+For a handful of elements, a **flat block of memory scanned from start to end** is about as fast as a
+hash lookup — the whole thing sits in one or two CPU cache lines — and has almost no overhead.
+
+So each collection type has **two (or three) layouts**, and Redis switches between them by size. You never
+choose and never see the difference in behaviour: the type, and every operation on it, stay the same.
+Only the memory layout changes.
+
+| Type | Small layout | Big layout | Switches when (defaults) |
+| --- | --- | --- | --- |
+| String | integer, or short string in one allocation | separate string allocation | not an integer, or longer than 44 bytes |
+| List | listpack | quicklist | outgrows one 8 KB block |
+| Hash | listpack | hashtable | more than 128 fields, or any value over 64 bytes |
+| Set | intset (integers only) → listpack | hashtable | a non-integer member / more than 512 integers / more than 128 members / a member over 64 bytes |
+| Sorted set | listpack | skiplist + hashtable | more than 128 members, or a member over 64 bytes |
+
+The thresholds are configurable. Try it — grow a key and watch the layout change, then shrink it again:
+
+<EncodingDemo />
+
+### The disadvantages
+
+- **Compact layouts are O(N) inside.** Finding a field in a listpack is a scan; inserting in the middle
+  moves the bytes after it. That's why the thresholds are small — at 128 elements a scan is still trivial.
+  Raising them to thousands to save memory makes every operation on those keys slow, and nothing in the
+  slow-command log points at it, because no single call looks expensive.
+- **One write can multiply a key's memory.** Add a 65-byte value to a small hash, and the whole key is
+  rebuilt as a hash table — several times bigger — in that one command.
+- **The switch is one-way** for hashes, sets and sorted sets. Delete back down to 3 elements and the key
+  stays a hash table. Switching back would need care to avoid flipping back and forth at the boundary, and
+  is rarely worth it. (Lists do convert back, once they shrink to half a block. A restart also rebuilds
+  every key in the layout that fits its current size.)
+
+## Above every value: a small header
+
+The keyspace doesn't point at your data directly. Each value has a 16-byte header:
+
+| Field | Holds | Used by |
+| --- | --- | --- |
+| type | string, list, hash, set, sorted set, stream | wrong-type errors |
+| encoding | which layout is in use | every operation, to pick the right code |
+| access info (24 bits) | last access time, **or** an access-frequency counter | eviction — see [expiry and eviction](/redis/expiry-eviction) |
+| reference count | how many places point at it | sharing common small integers instead of copying them |
+| pointer | the actual data (or, for small integers, the number itself) | — |
+
+The 24-bit access field matters later: it's how eviction decides which keys are least recently or least
+frequently used, without any extra structure per key.
+
+## Strings: a length-prefixed buffer
+
+A plain C string is a bad fit: finding its length means scanning for a zero byte, it can't contain a zero
+byte (so no binary data), and every append needs a new allocation.
+
+Redis strings carry a small header with their **length** and **allocated capacity**:
+
+- length is known instantly, and the content may contain any bytes — images, serialized objects;
+- appends usually fit in spare capacity; when they don't, capacity is doubled (up to 1 MB, then grown 1 MB
+  at a time), so repeated appends are cheap on average.
+
+On top of that, a string value picks one of three layouts:
+
+| Layout | When | Why |
+| --- | --- | --- |
+| **integer** | the value is a whole number that fits in 64 bits | stored inside the header's pointer field — no separate allocation at all |
+| **embedded** | up to 44 bytes | header and bytes in **one** 64-byte allocation: one allocation, one free, one cache line |
+| **raw** | longer, or an embedded string that was modified | header and bytes allocated separately |
+
+Why exactly 44: 16 bytes of value header + 3 bytes of string header + 44 bytes + 1 terminating byte = 64,
+the allocator's size class.
+
+## Listpack: the compact layout
+
+A listpack is **one contiguous block**:
+
+```text
+[ total bytes | element count | entry | entry | entry | … | end marker ]
+  entry = [ encoding + data | this entry's own length ]
+```
+
+Each entry stores its **own** length at its end, so the block can be walked forwards (read each entry's
+header) or backwards (read the length just before). Small integers take one or two bytes.
+
+**Why it replaced the older ziplist (Redis 7.0).** In a ziplist each entry stored the length of the
+**previous** entry — in 1 byte if that was under 254 bytes, else 5. Growing one entry past 253 bytes could
+force the next entry's length field to grow from 1 to 5 bytes, pushing *that* entry past 254, and so on
+down the block — a **cascading update**: one write, many reallocations. A listpack entry depends only on
+itself, so the cascade can't happen.
+
+## Lists: a chain of small blocks
+
+A big list can't be one listpack — inserting at the head would move megabytes. A classic linked list
+would cost two pointers per item. The **quicklist** sits in between: a **doubly linked list of listpack
+blocks**, each about 8 KB.
+
+- Pushing or popping at either end touches only the first or last block.
+- The middle of a long queue is rarely touched, so those blocks can optionally be **compressed**, keeping
+  just the ends uncompressed.
+
+A small list (one block's worth) is a single listpack; it becomes a quicklist only when it outgrows one block.
+
+## Sets: intset, listpack, hash table
+
+- **intset** — if every member is an integer: a **sorted array**, binary-searched, using the narrowest
+  integer width (16, 32 or 64 bits) that fits all members. A set of user ids costs a few bytes per member.
+- **listpack** (since 7.2) — small sets with non-integer members.
+- **hashtable** — beyond the thresholds; each member is a key with no value.
+
+## Sorted sets: two structures at once
+
+A small sorted set is a listpack of `member, score` pairs kept in score order. A big one keeps **two
+structures over the same member strings**:
+
+- a **hash table**, member → score, for "what's ravi's score?" and "is ravi in it?" in O(1);
+- a **skiplist** ordered by (score, member), for ranks, ranges and top-N in O(log N).
+
+Neither alone is enough: a skiplist can find a member *by name* only by scanning, and a hash table has no
+order. Every update changes both — which is why sorted sets are the most memory-hungry type.
+
+### Why a skiplist and not a balanced tree
+
+A skiplist is a sorted linked list with **express lanes** stacked above it. Each element is given a random
+height; higher lanes skip over many elements, so a search drops down lane by lane and finds its target in
+O(log N) on average.
+
+```text
+L3  head ─────────────────────────────▶ 870 ───────────────────▶ nil
+L2  head ────────────▶ 610 ───────────▶ 870 ───────────────────▶ nil
+L1  head ──▶ 400 ────▶ 610 ──▶ 700 ───▶ 870 ───────▶ 980 ──────▶ nil
+L0  head ──▶ 400 ─▶ 550 ─▶ 610 ─▶ 700 ─▶ 870 ─▶ 920 ─▶ 980 ─▶ nil
+```
+
+- **Ranges are natural:** find the start, then walk the bottom lane.
+- **Ranks are cheap:** each link also records how many elements it skips, so adding them up on the way down
+  gives a member's position — something a plain balanced tree can't do without extra bookkeeping.
+- **No rebalancing:** inserting is "pick a random height, splice in". The code is short and hard to get wrong.
+
+## The keyspace itself: growing without stopping
+
+The keyspace is a hash table too, as are big hashes and sets. A hash table must **resize** as it fills. The
+classic way — allocate a table twice the size and move every entry at once — would freeze the one thread for
+seconds with tens of millions of keys.
+
+Redis resizes **incrementally**, keeping two tables while it moves entries a little at a time:
+
+<Flow title="Growing a table from 4 M to 8 M buckets">
+  <Step actor="Table" title="Trigger">
+    The table is full (as many entries as buckets). A second table, twice as big, is allocated, and a cursor
+    marks "resize in progress at bucket 0".
+    <Breaks>Allocating the new bucket array is one large allocation — on a huge keyspace, a visible memory jump of tens to hundreds of MB at that moment.</Breaks>
+  </Step>
+  <Step actor="Every operation" title="Move one bucket each time">
+    Each lookup, insert or delete on this table first moves the entries of one old bucket into the new table,
+    and advances the cursor.
+  </Step>
+  <Step actor="Periodic task" title="Move more when idle">
+    The periodic housekeeping also spends about a millisecond per run moving buckets, so an idle server
+    still finishes.
+  </Step>
+  <Step actor="Reads and writes" title="Both tables are live">
+    Lookups check the old table, then the new one. New entries go only into the new table, so the old one
+    only shrinks.
+    <Breaks>A snapshot is being written by a forked child: Redis postpones resizing (unless badly overfull), because moving entries touches memory pages, and every touched page gets duplicated by copy-on-write.</Breaks>
+  </Step>
+  <Step actor="Table" title="Finish">
+    When the old table is empty, it's freed.
+  </Step>
+</Flow>
+
+The cost of a resize becomes a tiny extra on many operations instead of one long pause. Tables shrink
+the same way when they become mostly empty.
+
+## Where it goes wrong
+
+| What happens | Why | You see | Protection |
+| --- | --- | --- | --- |
+| **Slow commands after "memory tuning"** | thresholds raised to thousands, so every operation scans a big flat block | CPU up, latency up, nothing obvious in the slow log | keep thresholds in the hundreds; measure before changing |
+| **One key's memory jumps several-fold** | a single long value pushed it over the 64-byte limit | memory graph steps up after a deploy | keep long blobs out of small hashes; give them their own key |
+| **Memory doesn't come back after deletes** | the switch to the big layout is one-way | a hash table holding a few fields | rewrite the key; or restart |
+| **Memory spike during snapshots** | writes (and resizes) during a fork duplicate pages | resident memory climbs while a snapshot runs | keep RAM headroom |

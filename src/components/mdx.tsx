@@ -10,7 +10,8 @@ import { VisibilityLab } from "@/components/db-lab/visibility-lab";
 import { Mermaid } from "@/components/mermaid";
 import { VendingMachineDemo } from "@/components/vending-machine-demo";
 import { EvictionDemo } from "@/components/eviction-demo";
-import { HashSlotDemo } from "@/components/hash-slot-demo";
+import { RedisArchitecture } from "@/components/redis-architecture";
+import { EncodingDemo } from "@/components/encoding-demo";
 import { Flow, Step, Breaks, Sequence, Msg, Event, Cluster, Broker, R } from "@/components/diagrams";
 
 /* ------------------------------------------------------------------ *
@@ -304,5 +305,6 @@ export const mdxComponents: MDXComponents = {
   Mermaid,
   VendingMachineDemo,
   EvictionDemo,
-  HashSlotDemo,
+  RedisArchitecture,
+  EncodingDemo,
 };

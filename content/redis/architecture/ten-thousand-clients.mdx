@@ -1,0 +1,19 @@
+---
+title: How does one thread serve 10,000 connected clients?
+order: 2
+---
+
+Doesn't each client need a thread waiting for its next request?
+
+<Crux label="Answer">
+Only if the thread **blocks** on one socket. Redis never does. It hands all 10,000 sockets to the kernel's
+multiplexer (`epoll`/`kqueue`) and asks "which are ready?" The kernel returns, say, 37 sockets. Redis reads
+from those, runs the commands that are complete, queues replies, and asks again.
+
+Idle clients cost nothing but their small client record and buffers. The thread is only ever busy with
+clients that actually sent something — and since each command takes microseconds, it cycles through
+ready clients far faster than they can send.
+
+The limit is not the number of connections but the total work per second, and the length of the slowest
+single command.
+</Crux>

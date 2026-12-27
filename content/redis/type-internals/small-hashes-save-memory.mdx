@@ -1,0 +1,21 @@
+---
+title: Why can a million small hashes use less memory than a million plain keys?
+order: 1
+---
+
+You store 10 million user flags as 10 million keys. Someone suggests grouping them into hashes of 100
+flags each instead. Why would that save memory?
+
+<Crux label="Answer">
+Every **top-level key** pays fixed overhead: an entry in the keyspace hash table (with its pointers), the
+16-byte value header, the key string's own allocation, and — if it has a TTL — an entry in the expires
+table. For a tiny value, that overhead is most of the cost.
+
+Inside a **small hash**, the fields are packed into one listpack: no per-field pointers, no per-field
+headers. 100 flags cost one key's overhead plus a compact block.
+
+So bucketing — `flags:{id / 100}` as the key, `id % 100` as the field — can cut memory several times over.
+
+The trade-offs: each bucket must stay under the compact-layout limits (128 fields, short values), or it
+turns into a hash table and the saving vanishes; and you lose per-flag expiry (unless you use per-field TTLs).
+</Crux>

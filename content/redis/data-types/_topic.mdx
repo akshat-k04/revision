@@ -1,222 +1,305 @@
 ---
 title: Data Types
 slug: data-types
-part: data
+part: basics
 order: 2
 itemsLabel: Questions
-oneLiner: "Every key holds one typed value. Pick the type by the operation you need to be cheap, not by how the data looks."
+oneLiner: "One dictionary of keys. Each key holds exactly one value of one type, and you pick the type by the operation that must be cheap."
 ---
 
-## Why types at all
+## The problem with plain values
 
-A plain key-value cache stores opaque blobs. To add one item to a list you would `GET` the blob, decode
-it in your service, append, encode, and `SET` it back — two round trips, the whole value on the wire
-twice, and a race with every other writer doing the same.
+A simple cache stores a value as an opaque blob. Say a user's cart is cached as one JSON string. To add
+one item:
 
-Redis instead stores **data structures** and runs the operation **on the server**: `LPUSH` appends to a
-list, `ZINCRBY` bumps one score, `SADD` adds one member. Each command is executed by the single command
-thread one at a time (see [event loop](/redis/event-loop)), so each one is **atomic** with no locks in
-your code.
+1. the service downloads the whole cart,
+2. decodes it, appends the item, encodes it again,
+3. uploads the whole thing back.
 
-The rule that follows: **choose the type whose commands make your hot operation cheap.** The same data —
-"players and their points" — is a hash if you look players up by id, and a sorted set if you need the
-top 10.
+That's two round trips and the entire value on the wire twice — and if two requests do it at the same
+time, the second upload overwrites the first and an item silently vanishes.
 
-## The key space
+Redis's answer: **the value is a data structure, and the server performs the operation on it.** "Add this
+item to the cart list" is one request, executed by the [single thread](/redis/architecture) with nothing
+else in between, so it can't race with another request.
 
-Redis is one big dictionary: **key → one value of one type**.
+The cost of this design is that **you choose the structure up front**, by what you need to do with the
+data quickly. The same data — players and their points — belongs in one type if you look players up by
+id, and another if you need the top ten.
 
-- Keys are binary-safe strings, up to 512 MB (keep them short — every key is stored in memory, and in
-  every replica).
-- `TYPE key` tells you the type; using the wrong command on a key fails with `WRONGTYPE`. Redis never
-  converts between types.
-- A container key (list, hash, set, sorted set, stream) is **created by the first write** and **deleted
-  automatically when it becomes empty**. There is no "empty list" in Redis.
-- Expiry (`EXPIRE`, `TTL`) belongs to the **key**, not to elements inside it — with one exception, hash
-  fields since 7.4 (below). How expiry is enforced is on [expiry and eviction](/redis/expiry-eviction).
+## Top level: the keyspace
 
-**Naming convention:** colon-separated namespaces, `object-type:id:field` — `user:42`, `user:42:sessions`,
-`cart:{user:42}`. Nothing in Redis enforces it; it exists so humans, `SCAN MATCH user:*`, and cluster
-hash tags (see [cluster](/redis/cluster)) can work with groups of keys.
+Everything in a Redis database is one big dictionary: **key → value**.
 
-### Big keys
+```text
+keyspace (database 0)
+├── "user:42"            → Hash        { name: "Asha", city: "Pune", plan: "pro" }
+├── "cart:42"            → List        [ "sku-17", "sku-90", "sku-17" ]
+├── "online-users"       → Set         { 42, 77, 108 }
+├── "leaderboard:day"    → Sorted set  { asha: 980, ravi: 870, meera: 610 }
+├── "leaderboard:week"   → Sorted set  { ravi: 5400, asha: 5120, ... }
+├── "visits:home"        → String      "18234"
+└── "events:orders"      → Stream      [ 1735…-0 {…}, 1735…-1 {…} ]
+```
 
-A **big key** is one value with a huge number of elements or bytes — a hash with 5 M fields, a 200 MB
-string. It is the most common self-inflicted Redis outage:
+The rules at this level:
 
-- any O(N) command on it (`HGETALL`, `SMEMBERS`, `LRANGE 0 -1`, `DEL`) holds the only command thread
-  for the whole call — every other client waits;
-- it cannot be split across cluster nodes — one key lives on one shard, so that shard runs hot;
-- replicating or migrating it moves the whole value at once.
+**A key holds exactly one value, of exactly one type.** `user:42` is a hash; it can't also be a list. Using
+a list operation on it is an error, and Redis never converts one type into another.
 
-Find them with `redis-cli --bigkeys` / `--memkeys` (they `SCAN`, so they're safe on production) or
-`MEMORY USAGE key`. Delete them with `UNLINK`, which unlinks the key at once and frees a large value on a background thread, not `DEL`.
+**You can have as many keys of each type as you like.** There is no "the sorted set" in Redis — there's
+`leaderboard:day`, `leaderboard:week` and a million more if you want, each an independent sorted set. The
+limit is memory, not a count.
+
+**No nesting.** The elements inside a list, set, hash or sorted set are plain strings. You can't put a hash
+inside a list, or a sorted set inside a hash. To model "a list of objects", store each object under its own
+key and keep the list of their ids. (Redis 8 bundles a JSON type for nested documents, but the classic
+types are one level deep.)
+
+**Collections exist only while they have elements.** Adding the first element creates the key; removing
+the last one deletes it. There is no such thing as an empty list stored in Redis.
+
+**Expiry belongs to the key.** A TTL removes the whole key — you can't expire one element of a list or
+set. The one exception: since 7.4, individual hash fields can have their own TTL. How expiry works is on
+[expiry and eviction](/redis/expiry-eviction).
+
+**Key names are just strings.** The common convention `type:id:part` (`user:42`, `user:42:sessions`) is
+only a convention — Redis sees no hierarchy. It exists so humans and tools can find groups of related keys.
+
+**Numbered databases.** A server has 16 separate keyspaces (databases 0–15) by default. They share the same
+thread and memory, so they give no isolation, and Redis Cluster supports only database 0. In practice,
+use separate key prefixes or separate servers instead.
+
+**Size limits.** A key or a string value can be up to 512 MB; a list, set, hash or sorted set can hold
+about 4 billion elements. Long before either limit, you hit the [big key](#big-keys) problem.
+
+## All the types at a glance
+
+| Type | Picture | Ordered? | Unique? | Typical use |
+| --- | --- | --- | --- | --- |
+| **String** | bytes | — | — | cached objects, counters, flags |
+| **List** | `[ a, b, c, a ]` | by insertion | no | queues, recent-activity feeds |
+| **Hash** | `{ field: value, … }` | no | fields are | objects with independently updated fields |
+| **Set** | `{ a, b, c }` | no | yes | tags, membership, "who liked this" |
+| **Sorted set** (zset) | `{ a: 3.0, c: 7.5, b: 9.0 }` | by score | members are | leaderboards, schedules, rankings |
+| **Stream** | `[ id → {…}, id → {…} ]` | by time id | ids are | event logs with consumer groups |
+| *Bitmap* | bits inside a string | by position | — | one yes/no per user id |
+| *HyperLogLog* | a 12 KB sketch inside a string | — | counts distinct | "how many unique visitors" |
+| *Geo* | a sorted set with location scores | by geohash | yes | "what's near me" |
+
+The last three are not separate types: they are clever ways of using a string or a sorted set, with their
+own operations on top.
 
 ## Strings
 
-The simplest type, and the most versatile: a **binary-safe byte array up to 512 MB**. Text, a JSON blob,
-a serialized protobuf, a JPEG, or an integer — Redis doesn't care.
+**What it is:** a sequence of bytes, up to 512 MB. Redis doesn't care what the bytes mean — text, JSON,
+a serialized object, an image, or a number.
 
-| Command | What it's for |
-| --- | --- |
-| `SET k v EX 60` | cache value with a TTL (`PX` ms, `EXAT`/`PXAT` absolute) |
-| `SET k v NX` | set only if absent — the basis of locks and "first writer wins" |
-| `SET k v XX` | set only if present — update without accidentally creating |
-| `SET k v KEEPTTL` | overwrite the value but keep the existing expiry (a plain `SET` **clears** the TTL) |
-| `SET k v GET` | set, and return the old value in one step (replaces `GETSET`) |
-| `INCR` / `INCRBY` / `INCRBYFLOAT` | atomic counters on a 64-bit signed integer |
-| `GETRANGE` / `SETRANGE` / `APPEND` | read or patch bytes at an offset |
-| `MGET` / `MSET` | many keys, one round trip |
+**What it's good at:**
 
-**Why `INCR` matters.** A counter done as `GET` then `SET` in your service is a read-modify-write race:
-two clients read 10, both write 11. `INCR` does the read, add and write inside one command, so it can't
-interleave. It also fails loudly (`ERR value is not an integer`) rather than corrupting a non-numeric
-value.
+- **Whole-value get and set**, the classic cache.
+- **Counters.** If the bytes are an integer, Redis can add to it on the server in one atomic step — page
+  views, rate-limit counters, id generators — with no lost updates from concurrent clients.
+- **Set-if-absent.** Write only if the key doesn't exist yet — the basis of simple locks and
+  "do this once" flags.
+- **Partial access** by byte range or by bit (that's what bitmaps are, below).
 
-**The plain `SET` trap.** `SET` replaces the value *and* removes any TTL. Code that refreshes a cached
-value with a bare `SET` silently turns a 10-minute cache entry into a permanent one.
+**The disadvantage:** a string is all-or-nothing for structured data. Changing one field of a cached JSON
+object means rewriting the whole value, with the race described at the top. When fields change
+independently, that's the job of a hash.
 
 ## Lists
 
-An **ordered sequence of strings**, by insertion order, with O(1) push and pop at **both ends**. Think
-deque, not array.
+**What it is:** a sequence of strings in insertion order, duplicates allowed.
 
-- **Queue:** `LPUSH` on one end, `RPOP` on the other. **Stack:** push and pop the same end.
-- **Blocking pop:** `BRPOP q 5` waits up to 5 s for an element instead of polling. The client is
-  parked on the server; it costs no CPU while waiting.
-- **Reliable queue:** `LMOVE src dst RIGHT LEFT` (blocking form `BLMOVE`) atomically pops from `src` and
-  pushes to a `processing` list. If the worker crashes, the item is still in `processing` and can be
-  recovered. A plain `RPOP` hands the item to the client and forgets it — a crash loses it.
-- **Capped list:** `LPUSH` then `LTRIM k 0 999` keeps the latest 1000 entries — "recent activity" feeds.
-- **Access by position is O(N).** `LINDEX`, `LSET` and `LINSERT` walk the list from the nearer end. A
-  list is not an array; never use it as an index.
+```text
+head → [ job-7, job-6, job-5, job-4 ] ← tail
+```
 
-For a queue with consumer groups, acknowledgements and replay, use a stream instead (see
-[pub/sub and streams](/redis/pubsub-streams)).
+**What it's good at:**
+
+- **Adding and removing at either end in O(1).** Push on one end, pop from the other: a queue. Push and pop
+  the same end: a stack.
+- **Waiting.** A consumer can ask for "the next item, and if the list is empty, wait up to N seconds for
+  one" — a worker queue without polling.
+- **Capped lists.** Push, then trim to the last 100 — a recent-activity feed that never grows.
+- **Atomic move** of an item from one list to another — the basis of a reliable queue, where a worker moves
+  a job to its own "in progress" list instead of taking it out entirely.
+
+**The disadvantages:**
+
+- **Access by position or by value is O(N).** "The 50,000th item" or "remove job-5" walks the list. A list
+  is a queue, not an array or an index.
+- **No uniqueness** — the same id can be pushed twice.
+- **A popped item is gone.** If the worker that took it crashes, the job is lost — unless you used the
+  atomic move above. For real at-least-once processing with acknowledgements, Streams are the better fit.
 
 ## Hashes
 
-A **map of field → string value under one key** — the natural shape of an object.
+**What it is:** a small dictionary inside one key — **field → value**, both strings.
 
-- `HSET user:42 name Asha plan pro`, `HGET user:42 plan`, `HMGET` for several fields.
-- `HINCRBY user:42 logins 1` — an atomic counter **per field**.
-- `HGETALL` returns every field: O(N), fine for a 20-field object, dangerous for a 1 M-field hash.
-  `HSCAN` iterates in pages.
-- **Per-field expiry (7.4+):** `HEXPIRE k 60 FIELDS 1 otp` expires one field without touching the
-  others (`HPEXPIRE`, `HTTL`, `HPERSIST`). Before 7.4 only the whole key could expire.
+```text
+user:42 → { name: "Asha", city: "Pune", plan: "pro", logins: "38" }
+```
 
-**Hash vs one JSON string.** Storing the object as a JSON string in a `SET` is simpler and reads the
-whole object in one `GET`. A hash wins when you **update or read individual fields**: `HSET` one field
-sends a few bytes and can't clobber a concurrent update to a different field. A JSON string has to be
-read, edited and written whole — the same race `INCR` avoids. Small hashes are also stored very compactly
-(see [encodings](/redis/encodings)).
+**What it's good at:**
+
+- **Objects whose fields change independently.** Update `city` without touching anything else; increment
+  `logins` atomically; read only the two fields you need.
+- **Memory efficiency for small objects.** A hash with a few dozen short fields is stored as one compact
+  block — much cheaper than one key per field (see [how types are stored](/redis/type-internals)).
+- **Per-field expiry** (7.4+), so a hash can hold many small items that each age out.
+
+**The disadvantages:**
+
+- **One level only.** A field's value is a string; no nested objects or lists inside a field.
+- **Expiry is per key** (unless you rely on the 7.4 per-field TTL).
+- **Whole-hash operations are O(N).** Reading every field of a hash with millions of fields stalls the
+  server — see [big keys](#big-keys).
+
+**Hash or JSON string?** Use a hash when fields are read or updated separately, or counters live inside the
+object. Use a single string when the object is always read and written as a whole, or has nested
+structure.
 
 ## Sets
 
-An **unordered collection of unique strings**.
+**What it is:** an unordered collection of **unique** strings.
 
-- `SADD` / `SREM` / `SISMEMBER` — O(1) membership. "Has this user already voted?", "is this IP blocked?"
-- `SCARD` — count, O(1).
-- `SINTER`, `SUNION`, `SDIFF` (and the `…STORE` forms) — set algebra on the server: "friends in common",
-  "tags on both posts". `SINTER` costs roughly the smallest set's size × the number of sets.
-- `SRANDMEMBER k 3` returns random members **without removing them**; `SPOP` removes them — a raffle draw.
-- `SMEMBERS` returns everything: O(N). Use `SSCAN` for big sets.
+```text
+liked-by:post:9 → { 42, 77, 108, 311 }
+```
 
-## Sorted sets
+**What it's good at:**
 
-Unique members, each with a **floating-point score**, kept **ordered by score**. Members with equal scores
-are ordered **lexicographically** by member, so the order is always deterministic.
+- **Membership in O(1):** "has user 77 liked this post?"
+- **Uniqueness for free:** adding an existing member does nothing — deduplication without checking first.
+- **Set algebra across keys:** intersection (mutual friends), union (everyone who liked either), difference
+  (liked A but not B). The result can be stored as a new set.
+- **Random members:** pick a random winner, or pop a random element.
 
-The structure gives you both lookups cheaply: by member (`ZSCORE`, O(1)) and by position or score range
-(`ZRANGE`, O(log N + M)). That is why it's the most used "clever" type.
+**The disadvantages:**
 
-| Command | Use |
+- **No order** — the order you read members in means nothing and can change.
+- **Set algebra costs grow with the sizes.** Intersecting two sets of millions of members is a long,
+  blocking command.
+- **No scores or counts per member.** "How many times did each user visit" needs a hash or sorted set.
+
+## Sorted sets (zsets)
+
+**What it is:** a set of **unique** members where each member also has a **score** (a number). Redis keeps
+the members **ordered by score** at all times; members with equal scores are ordered by their bytes, so the
+order is always deterministic. Its operations are prefixed with Z, so it's usually called a **zset**.
+
+```text
+leaderboard:day →   rank  member   score
+                    0     meera     610
+                    1     ravi      870
+                    2     asha      980
+```
+
+**What it's good at** — every one of these is fast because the order is maintained on every write:
+
+| Operation | Cost |
 | --- | --- |
-| `ZADD k 150 asha` | add or update a score |
-| `ZADD k NX` / `XX` | only add new / only update existing |
-| `ZADD k GT` / `LT` | update only if the new score is greater / less — "keep my best score" |
-| `ZADD k CH` | return how many changed, not just how many were added |
-| `ZINCRBY k 10 asha` | atomic score increment |
-| `ZRANGE k 0 9 REV WITHSCORES` | top 10 |
-| `ZRANGE k 100 200 BYSCORE LIMIT 0 50` | a score window, paginated |
-| `ZRANK` / `ZREVRANK` | a member's position, O(log N) |
-| `ZREMRANGEBYSCORE` | drop everything below/above a score |
+| add a member, or change its score | O(log N) |
+| a member's score | O(1) |
+| a member's rank (position) | O(log N) |
+| top 10, or the members ranked 100–110 | O(log N + 10) |
+| everyone with a score between X and Y | O(log N + number returned) |
+| remove the lowest or highest | O(log N) |
 
-Typical jobs:
+That combination makes it the most versatile type:
 
-- **Leaderboards** — score = points; top-N and "my rank" are both O(log N).
-- **Sliding-window rate limiter** — score = request timestamp. Per request: `ZREMRANGEBYSCORE` everything
-  older than the window, `ZCARD` to count, `ZADD` the new one. Run them in one `MULTI` or script (see
-  [transactions and Lua](/redis/transactions-lua)), or two requests can both see "99 of 100".
-- **Delayed jobs / scheduling** — score = run-at time; workers take everything with score ≤ now.
-- **Secondary indexes** — score = price, member = product id; range queries by price.
+- **Leaderboards** — score is points; top N and "my rank" are both cheap.
+- **Scheduling / delayed jobs** — score is the time a job is due; "everything due before now" is a range.
+- **Sliding-window rate limits** — score is the request time; drop everything older than the window, count
+  the rest.
+- **Secondary indexes** — score is a price or a date; "products between 500 and 1000" is a range.
+- **Priority queues** — pop the member with the lowest score.
 
-## Bitmaps, HyperLogLog, Geo
+**The disadvantages:**
 
-These are not separate storage types — each is built on top of a string or sorted set, with commands
-that interpret it.
+- **Memory.** A large sorted set keeps two structures for the same members (one for order, one for lookup
+  by name — see [how types are stored](/redis/type-internals)). It's the most expensive type per element.
+- **One score per member, and it's a floating-point number.** Integers are exact only up to 2^53, and
+  ranking by two criteria (points, then earliest time) means packing both into the single score yourself.
+- **Ties order by member name**, not by who got there first — unless you encode time into the score.
 
-**Bitmaps** — a string treated as an array of bits. `SETBIT k 1042 1`, `GETBIT`, `BITCOUNT`, `BITOP AND`.
-One bit per user id: daily-active flags for 100 M users fit in ~12 MB. Offsets up to 2³² − 1. The catch:
-setting bit 4 000 000 000 on a fresh key allocates ~500 MB at once — ids must be dense.
+## Bitmaps, HyperLogLog and Geo: not really types
 
-**HyperLogLog** — counts **distinct** items approximately. `PFADD visitors:today u1 u2`, `PFCOUNT`,
-`PFMERGE`. At most **12 KB** per key no matter how many items, with a standard error of **0.81%**. You
-cannot ask "was u1 counted?" — it keeps no members, only registers derived from their hashes. Use it for
-unique visitors; use a set if you need exact membership.
+These three reuse a string or a sorted set, with special operations.
 
-**Geo** — `GEOADD`, `GEOSEARCH … BYRADIUS 5 km`, `GEODIST`. Internally a **sorted set** whose score is a
-52-bit geohash of the coordinates, so nearby points have nearby scores and a radius search becomes a few
-score-range scans. `TYPE` reports `zset`, and `ZREM` removes a location.
+**Bitmap — a string treated as a row of bits.** Bit number *N* represents user id *N*: "did user N log in
+today?" is one bit. 100 million users fit in about 12 MB, and you can count the set bits or combine whole
+bitmaps (users active on *both* days). Disadvantage: memory follows the **largest id**, not the number of
+users — a few users with huge, sparse ids waste megabytes.
 
-**Streams** — an append-only log with consumer groups; it has its own page:
-[pub/sub and streams](/redis/pubsub-streams).
+**HyperLogLog — a fixed-size sketch for counting distinct things.** Add every visitor id; ask "about how
+many distinct visitors?" It never uses more than 12 KB, whether you add a thousand ids or a billion, and
+two sketches can be merged (unique visitors across pages). Disadvantage: it's an **estimate** (about 0.81%
+standard error), and it can't tell you whether a particular id was seen or list the ids.
 
-## Which type for which job
+**Geo — a sorted set whose score encodes a location.** Latitude and longitude are interleaved into one
+number (a geohash) that becomes the score, so nearby places get nearby scores; "everything within 5 km" is
+answered with a few score ranges. Disadvantage: it's only points and distances — no polygons or routes.
 
-| Job | Type | Why |
+## Streams
+
+**What it is:** an append-only log. Each entry is a small set of field–value pairs with an id made of the
+time it was added plus a sequence number, so entries are ordered by time.
+
+What makes it different from a list: reading doesn't remove entries, many readers can each keep their own
+position, and **consumer groups** split entries among workers that must acknowledge each one — so an entry
+whose worker crashed can be handed to another. That makes it a small Kafka-like log inside Redis; it's
+covered in depth with the messaging patterns later.
+
+## Redis 8 additions
+
+Redis 8 ships extra types in the standard server that used to be separate modules: **JSON** documents (nested,
+with path-level updates), **time series**, **probabilistic structures** (Bloom and cuckoo filters, top-k,
+count-min sketch) and **vector sets** for similarity search. The model is the same: one key, one value of
+that type.
+
+## Choosing a type
+
+| You need… | Use | Because |
 | --- | --- | --- |
-| cache a rendered value / blob | String | one `GET`, one `SET … EX` |
-| counter, rate counter, id generator | String + `INCR` | atomic, no read-modify-write |
-| object you update field by field | Hash | partial reads/writes, per-field counters |
-| work queue, simple | List + `BLMOVE` | blocking pop, crash-recoverable |
-| work queue with groups, acks, replay | Stream | see [pub/sub and streams](/redis/pubsub-streams) |
-| "is X in the group?", dedupe, tags | Set | O(1) membership, set algebra |
-| ranking, top-N, time-ordered index | Sorted set | ordered by score, O(log N) |
-| per-user daily flags at scale | Bitmap | 1 bit per id |
-| unique count where ±1% is fine | HyperLogLog | 12 KB, any cardinality |
-| nearby search | Geo | geohash in a sorted set |
+| cache a whole object, read and written as one | String | simplest, one value |
+| a counter many clients bump at once | String (as integer) | atomic increment on the server |
+| an object with fields updated separately | Hash | per-field reads, writes and increments |
+| a FIFO work queue | List | O(1) at both ends, consumers can wait |
+| work with acknowledgements and retries | Stream | consumer groups track unacknowledged entries |
+| "is X in the group?" / dedupe | Set | O(1) membership, uniqueness built in |
+| mutual friends, common tags | Set | intersection on the server |
+| top N, rank, ranges by a number | Sorted set | order maintained on every write |
+| jobs due at a time | Sorted set | score = due time, range = "due now" |
+| a yes/no flag per numeric id | Bitmap | one bit each |
+| count distinct, approximately, in tiny memory | HyperLogLog | fixed 12 KB |
+| "what's near this point?" | Geo | radius search over a sorted set |
 
-## Cost of the common commands
+## Big keys
 
-N = elements in the key, M = elements returned.
+### The problem
 
-| Command | Cost | Note |
-| --- | --- | --- |
-| `GET`, `SET`, `INCR` | O(1) | |
-| `LPUSH`, `RPOP`, `LLEN` | O(1) | |
-| `LINDEX`, `LSET`, `LINSERT` | O(N) | walks the list |
-| `LRANGE` | O(S + M) | S = offset from the nearer end |
-| `HGET`, `HSET`, `HINCRBY` | O(1) | |
-| `HGETALL`, `HKEYS`, `HVALS` | O(N) | |
-| `SADD`, `SISMEMBER`, `SCARD` | O(1) | |
-| `SMEMBERS` | O(N) | |
-| `SINTER` | O(N × K) | N = smallest set, K = number of sets |
-| `ZADD`, `ZREM`, `ZRANK` | O(log N) | |
-| `ZSCORE` | O(1) | |
-| `ZRANGE` (any form) | O(log N + M) | |
-| `KEYS pattern` | O(total keys) | never on production |
-| `SCAN` / `HSCAN` / `SSCAN` / `ZSCAN` | O(1) per call | the whole iteration is still O(N), but in small slices |
-| `DEL` of a container | O(N) | `UNLINK` frees it off-thread |
+A **big key** is a single value that grew huge — a hash with 5 million fields, a set of every user who ever
+visited, a 200 MB string. Nothing stops you creating one, and everything works until it doesn't.
 
-## Failure cases
+### Why it hurts
 
-| What happens | Why | You see | Protection |
-| --- | --- | --- | --- |
-| **Latency spike for every client** | one O(N) command on a big key (`HGETALL`, `SMEMBERS`, `LRANGE 0 -1`) holds the command thread | p99 jumps across unrelated keys; `SLOWLOG` shows the culprit | paginate with `*SCAN`; cap key sizes; split big keys |
-| **Redis freezes on `KEYS *`** | scans the whole keyspace in one call | seconds-long stall | `SCAN`; rename/disable `KEYS` via ACL |
-| **Freeze on delete** | `DEL` of a multi-million-element key frees each element inline | stall at the moment of delete (or expiry) | `UNLINK`; `lazyfree-lazy-user-del yes` |
-| **Slow "lookups"** | a list used as an index (`LINDEX`, `LREM`) | O(N) per call, grows with data | hash or sorted set keyed by the lookup |
-| **Cache entry never expires** | a later plain `SET` cleared the TTL | memory creeps up | `SET … EX` every time, or `KEEPTTL` |
-| **One hot shard** | one big or very busy key lives on a single node | one node at 100% CPU, others idle | shard the key (`counter:{n}` for n in 0..9) and combine on read |
-| **Huge allocation from one `SETBIT`** | sparse, large bit offset | sudden memory jump | bitmaps only for dense ids |
+It collides with the two foundations of Redis:
+
+- **One thread.** Any operation that touches every element — read the whole hash, list every member,
+  delete the key — runs as one command. For millions of elements that's hundreds of milliseconds to
+  seconds, during which **every other client waits**.
+- **One key lives in one place.** In a cluster, a key can't be split across servers, so one big key makes
+  one server hot and full while the others idle. Copying it to a replica or another node moves the whole
+  value at once.
+
+### What to do instead
+
+- **Split it by design:** `followers:42:0` … `followers:42:63`, chosen by a hash of the member, so each
+  piece stays small.
+- **Read incrementally:** iterate over a big collection in small pages instead of all at once.
+- **Delete in the background:** Redis can unlink the key instantly and free its memory on a background
+  thread, instead of freeing millions of elements on the main thread.
+- **Bound it:** cap lists, expire keys, and keep "everything ever" data in a database, not in RAM.

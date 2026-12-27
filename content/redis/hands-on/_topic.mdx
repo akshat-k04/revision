@@ -1,0 +1,390 @@
+---
+title: "Hands-on: The Basics"
+slug: hands-on
+part: handson
+order: 10
+itemsLabel: Exercises
+oneLiner: "Every idea from the basics pages, as commands you can run against a local Redis and see for yourself."
+---
+
+## Setup
+
+Run a throwaway Redis 8 in Docker, with the debug command enabled (it's off by default, and two exercises
+use it):
+
+```bash
+docker run -d --name redis -p 6379:6379 redis:8 redis-server --enable-debug-command yes
+docker exec -it redis redis-cli
+```
+
+Everything below is typed at the `127.0.0.1:6379>` prompt unless it starts with `docker` or `$`. Open a
+**second** `redis-cli` in another terminal for the exercises that need two clients. When you're done:
+`docker rm -f redis`.
+
+`FLUSHALL` wipes everything — handy between exercises, and only ever on this throwaway instance.
+
+## 1. Architecture: one thread, many clients
+
+**See who's connected and their buffers:**
+
+```text
+CLIENT LIST
+INFO clients
+```
+
+`CLIENT LIST` prints one line per connection. `qbuf` is the query (input) buffer, `omem` the output buffer
+memory — the two per-client buffers from the [architecture](/redis/architecture) page.
+
+**Watch one slow command block everyone.** In terminal 1:
+
+```text
+DEBUG SLEEP 5
+```
+
+Immediately, in terminal 2:
+
+```text
+PING
+```
+
+<Crux label="What you should see">
+Terminal 2's `PING` doesn't answer until terminal 1's 5 seconds are up. One thread runs commands: while it's
+sleeping inside one command, every other client's command waits in line — even the cheapest one.
+</Crux>
+
+**Find slow commands after the fact:**
+
+```text
+CONFIG SET slowlog-log-slower-than 1000     # log anything over 1 ms (value is in microseconds)
+SLOWLOG GET 5
+SLOWLOG RESET
+```
+
+**Delete a big key on the thread vs in the background.** Build a set of 1 million members:
+
+```bash
+$ seq 1 1000000 | awk '{print "SADD big " $1}' | docker exec -i redis redis-cli --pipe
+```
+
+```text
+SCARD big
+DEL big                    # frees a million elements on the main thread
+SLOWLOG GET 1
+```
+
+Rebuild it (rerun the `seq` line), then:
+
+```text
+UNLINK big                 # removes the key now, frees memory on a background thread
+SLOWLOG GET 1
+```
+
+<Crux label="What you should see">
+`DEL big` shows up in the slow log with tens of milliseconds or more. `UNLINK big` returns almost instantly
+and doesn't appear — the expensive part (freeing a million elements) moved to a background thread.
+</Crux>
+
+**Atomic per command, not per sequence:**
+
+```text
+SET counter 10
+INCR counter               # read + add + write as ONE command: safe under concurrency
+INCRBY counter 5
+GET counter
+```
+
+## 2. Data types
+
+### The keyspace
+
+```text
+HSET user:42 name Asha city Pune
+TYPE user:42               # hash
+LPUSH user:42 x            # WRONGTYPE: a key has exactly one type
+EXISTS user:42
+SCAN 0 MATCH user:* COUNT 100    # iterate keys safely; never KEYS * on a real server
+```
+
+### Strings
+
+```text
+SET page:home "<html>…</html>"
+GET page:home
+STRLEN page:home
+INCR visits:home
+INCRBY visits:home 10
+SET lock:report worker-1 NX EX 30   # set only if absent, expire in 30 s
+SET lock:report worker-2 NX EX 30   # (nil): someone already holds it
+APPEND greeting "hello"
+APPEND greeting " world"
+GETRANGE greeting 0 4
+```
+
+### Lists
+
+```text
+RPUSH queue:emails m1 m2 m3          # push on the right (tail)
+LPOP queue:emails                    # take from the left (head): FIFO
+LRANGE queue:emails 0 -1             # read everything (fine when small)
+LPUSH feed:42 e1 e2 e3 e4 e5
+LTRIM feed:42 0 2                    # keep only the newest 3: a capped list
+LLEN feed:42
+LMOVE queue:emails processing LEFT RIGHT   # atomically move a job to an in-progress list
+```
+
+**Blocking pop** — terminal 1:
+
+```text
+BLPOP queue:jobs 30
+```
+
+Terminal 2:
+
+```text
+RPUSH queue:jobs job-1
+```
+
+<Crux label="What you should see">
+Terminal 1 was waiting with no CPU use and returns `job-1` the moment it's pushed — a worker queue without
+polling. Empty the list again and run `EXISTS queue:jobs`: `0`. An empty list doesn't exist.
+</Crux>
+
+### Hashes
+
+```text
+HSET user:42 name Asha city Pune plan pro logins 0
+HGET user:42 city
+HMGET user:42 name plan
+HINCRBY user:42 logins 1
+HDEL user:42 plan
+HLEN user:42
+HGETALL user:42                       # every field: fine small, dangerous on a huge hash
+HSET user:42 otp 482913
+HEXPIRE user:42 60 FIELDS 1 otp       # 7.4+: expire just one field
+HTTL user:42 FIELDS 1 otp
+```
+
+### Sets
+
+```text
+SADD liked:post:9 42 77 108
+SADD liked:post:9 42                  # 0: already a member, nothing added
+SISMEMBER liked:post:9 77
+SCARD liked:post:9
+SADD liked:post:10 77 108 311
+SINTER liked:post:9 liked:post:10     # liked both
+SUNION liked:post:9 liked:post:10     # liked either
+SDIFF liked:post:9 liked:post:10      # liked 9 but not 10
+SRANDMEMBER liked:post:9              # random member, not removed
+SPOP liked:post:9                     # random member, removed
+```
+
+### Sorted sets
+
+```text
+ZADD leaderboard:day 980 asha 870 ravi 610 meera
+ZINCRBY leaderboard:day 400 meera              # meera: 1010
+ZRANGE leaderboard:day 0 2 REV WITHSCORES      # top 3
+ZREVRANK leaderboard:day ravi                  # ravi's rank from the top (0-based)
+ZSCORE leaderboard:day asha
+ZRANGE leaderboard:day 600 900 BYSCORE WITHSCORES   # everyone between 600 and 900
+ZCARD leaderboard:day
+ZPOPMIN leaderboard:day                        # remove the lowest
+ZADD leaderboard:week 5400 ravi                # a second, independent sorted set
+```
+
+**Jobs due by time** (score = Unix time when due):
+
+```text
+ZADD jobs:delayed 1767000000 job-a 1767000600 job-b 1999999999 job-c
+ZRANGE jobs:delayed -inf 1767000600 BYSCORE    # due by 1767000600: job-a, job-b
+```
+
+### Bitmaps, HyperLogLog, Geo
+
+```text
+SETBIT active:2026-12-28 42 1          # user 42 was active today
+SETBIT active:2026-12-28 77 1
+GETBIT active:2026-12-28 42
+BITCOUNT active:2026-12-28             # how many users active
+SETBIT active:2026-12-27 42 1
+BITOP AND active:both active:2026-12-27 active:2026-12-28
+BITCOUNT active:both                   # active on both days
+TYPE active:2026-12-28                 # string: a bitmap is a string
+
+PFADD visitors:home u1 u2 u3 u1
+PFCOUNT visitors:home                  # ~3
+PFADD visitors:cart u3 u4
+PFMERGE visitors:all visitors:home visitors:cart
+PFCOUNT visitors:all                   # ~4
+
+GEOADD shops 73.8567 18.5204 pune-store 72.8777 19.0760 mumbai-store
+GEOSEARCH shops FROMLONLAT 73.85 18.52 BYRADIUS 10 km WITHDIST
+TYPE shops                             # zset: geo is a sorted set
+```
+
+## 3. How types are stored
+
+**Strings:**
+
+```text
+SET n 12345
+OBJECT ENCODING n                      # int
+SET s "hello"
+OBJECT ENCODING s                      # embstr (≤ 44 bytes)
+SET l "this value is deliberately longer than forty-four bytes"
+OBJECT ENCODING l                      # raw
+APPEND s "!"
+OBJECT ENCODING s                      # raw: a modified embstr becomes raw
+```
+
+**Watch a hash change layout:**
+
+```text
+HSET product:1 name Kettle price 899
+OBJECT ENCODING product:1              # listpack
+MEMORY USAGE product:1
+HSET product:1 desc "a description that is comfortably longer than sixty-four bytes, to cross the limit"
+OBJECT ENCODING product:1              # hashtable
+MEMORY USAGE product:1
+HDEL product:1 desc
+OBJECT ENCODING product:1              # still hashtable: one-way
+CONFIG GET hash-max-listpack-*         # the thresholds: 128 entries, 64 bytes
+```
+
+**Sets, three layouts:**
+
+```text
+SADD ids 1 2 3
+OBJECT ENCODING ids                    # intset
+SADD ids x
+OBJECT ENCODING ids                    # listpack
+```
+
+Then push one past 128 members and check again:
+
+```bash
+$ seq 1 200 | awk '{print "SADD tags t" $1}' | docker exec -i redis redis-cli --pipe
+```
+
+```text
+OBJECT ENCODING tags                   # hashtable
+```
+
+**Sorted set and list:**
+
+```text
+ZADD z 1 a 2 b
+OBJECT ENCODING z                      # listpack
+RPUSH q a b c
+OBJECT ENCODING q                      # listpack
+```
+
+```bash
+$ seq 1 300 | awk '{print "ZADD bigz " $1 " m" $1}' | docker exec -i redis redis-cli --pipe
+$ seq 1 5000 | awk '{print "RPUSH bigq item-" $1}' | docker exec -i redis redis-cli --pipe
+```
+
+```text
+OBJECT ENCODING bigz                   # skiplist
+OBJECT ENCODING bigq                   # quicklist
+```
+
+## 4. Expiry and eviction
+
+### TTLs
+
+```text
+SET session:abc data EX 1800           # value and TTL in one command
+TTL session:abc                        # seconds left
+PTTL session:abc                       # milliseconds left
+PERSIST session:abc
+TTL session:abc                        # -1: exists, no TTL
+TTL nope                               # -2: doesn't exist
+EXPIRE session:abc 60
+```
+
+**The overwrite trap:**
+
+```text
+SET temp v1 EX 600
+TTL temp                               # ~600
+SET temp v2
+TTL temp                               # -1: the TTL is gone
+SET temp v3 EX 600
+SET temp v4 KEEPTTL
+TTL temp                               # still counting down
+RPUSH tmplist a
+EXPIRE tmplist 600
+RPUSH tmplist b
+TTL tmplist                            # kept: modifying is not replacing
+```
+
+**Counters for expiry:**
+
+```text
+INFO keyspace                          # keys=…, expires=… per database
+INFO stats                             # expired_keys, expired_stale_perc, evicted_keys
+```
+
+### Eviction
+
+Cap memory low so you can hit it, and fill it with keys that have **no** TTL:
+
+```text
+CONFIG SET maxmemory 20mb
+CONFIG SET maxmemory-policy noeviction
+```
+
+```bash
+$ docker exec -it redis redis-benchmark -t set -n 300000 -r 1000000 -d 100 -q
+```
+
+```text
+SET one-more x                         # (error) OOM command not allowed when used memory > 'maxmemory'
+GET key:000000000042                   # reads still work (if that key exists)
+INFO memory                            # used_memory_human vs maxmemory_human
+```
+
+**volatile-* with no TTL keys:**
+
+```text
+CONFIG SET maxmemory-policy volatile-lru
+SET one-more x                         # still OOM: no key has a TTL, nothing is eligible
+INFO keyspace                          # expires=0
+```
+
+**allkeys-lru evicts:**
+
+```text
+CONFIG SET maxmemory-policy allkeys-lru
+SET one-more x                         # OK
+INFO stats                             # evicted_keys > 0
+DBSIZE
+```
+
+**LRU vs LFU fields on a key:**
+
+```text
+OBJECT IDLETIME one-more               # seconds since last access (LRU policies)
+CONFIG SET maxmemory-policy allkeys-lfu
+GET one-more
+GET one-more
+OBJECT FREQ one-more                   # logarithmic counter (LFU policies only)
+CONFIG GET maxmemory-samples           # 5
+```
+
+<Crux label="What you should see, overall">
+With **noeviction** and **volatile-lru** (no TTLs), the write fails while reads keep working. Switching to
+**allkeys-lru** makes the same write succeed and `evicted_keys` climb. `OBJECT IDLETIME` only works under an
+LRU-style policy and `OBJECT FREQ` only under LFU, because the same 24 bits in each key's header hold one or
+the other.
+</Crux>
+
+Reset when done:
+
+```text
+CONFIG SET maxmemory 0
+CONFIG SET maxmemory-policy noeviction
+FLUSHALL
+```

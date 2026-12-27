@@ -90,14 +90,14 @@ export function EvictionDemo() {
             policy === "noeviction"
               ? "noeviction never deletes"
               : "no key has a TTL, so volatile-* has nothing it may evict";
-          return push(st, "bad", `SET ${name} → (error) OOM command not allowed — ${why}. Reads still work.`);
+          return push(st, "bad", `write ${name} → refused: out of memory — ${why}. Reads still work.`);
         }
         keys = keys.filter((k) => k !== victim);
         const was = expired(victim, tick) ? " (it had already expired — lazy expiry never got to it)" : "";
         st = push(st, "info", `evicted ${victim.name}${was}`);
       }
       const key: Key = { name, expireAt: withTtl ? tick + 6 : null, lastAccess: tick, hits: 1 };
-      return push({ ...st, keys: [...keys, key] }, "ok", `SET ${name}${withTtl ? " EX 6" : ""} → OK`);
+      return push({ ...st, keys: [...keys, key] }, "ok", `write ${name}${withTtl ? " (TTL 6 ticks)" : " (no TTL)"} → OK`);
     });
 
   const get = (name: string) =>
@@ -107,10 +107,10 @@ export function EvictionDemo() {
       if (!k) return prev;
       if (expired(k, tick)) {
         const st = { ...prev, tick, keys: prev.keys.filter((x) => x !== k) };
-        return push(st, "info", `GET ${name} → (nil) · lazily deleted on access, memory freed`);
+        return push(st, "info", `read ${name} → not found · it had expired, so it was deleted on access (lazy expiry) and its memory freed`);
       }
       const keys = prev.keys.map((x) => (x === k ? { ...x, lastAccess: tick, hits: x.hits + 1 } : x));
-      return push({ ...prev, tick, keys }, "ok", `GET ${name} → value`);
+      return push({ ...prev, tick, keys }, "ok", `read ${name} → value`);
     });
 
   const activeCycle = () =>
@@ -150,7 +150,7 @@ export function EvictionDemo() {
 
         <div>
           <div className="mb-1.5 flex justify-between font-mono text-[10.5px] font-semibold text-fg-faint uppercase">
-            <span>Memory · click a key to GET it</span>
+            <span>Memory · click a key to read it</span>
             <span className={used >= CAP ? "text-pitfall" : ""}>
               {used}/{CAP} used
             </span>
@@ -170,7 +170,7 @@ export function EvictionDemo() {
                   type="button"
                   key={k.name}
                   onClick={() => get(k.name)}
-                  title="GET this key"
+                  title="read this key"
                   className={`rounded-md border px-2 py-1.5 text-left font-mono text-[11px] transition-colors hover:border-accent ${
                     dead ? "border-pitfall-border bg-pitfall-bg text-pitfall" : "border-border-strong bg-bg text-fg"
                   }`}
@@ -189,11 +189,11 @@ export function EvictionDemo() {
 
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" onClick={write} className={`${BTN} border-proof-border text-proof hover:bg-proof-bg`}>
-            SET a new key
+            write a new key
           </button>
           <label className="flex items-center gap-1.5 font-mono text-[11px] text-fg-muted">
             <input type="checkbox" checked={withTtl} onChange={(e) => setWithTtl(e.target.checked)} />
-            with TTL (EX 6)
+            with a TTL (6 ticks)
           </label>
           <button type="button" onClick={activeCycle} className={`${BTN} border-insight-border text-insight`}>
             run active expiry cycle
