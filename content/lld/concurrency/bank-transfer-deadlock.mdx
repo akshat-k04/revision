@@ -1,0 +1,11 @@
+---
+title: transfer(a, b) locks a then b. Why can two transfers deadlock, and what's the fix?
+order: 1
+---
+
+<Crux label="Answer">
+`transfer(A, B)` locks A and waits for B, while `transfer(B, A)` has locked B and waits for A — a
+circular wait. Fix by **ordering** the locks: always lock the account with the smaller id first, whatever
+the direction. Alternatives: `tryLock` with a timeout and retry (breaks hold-and-wait), or optimistic
+updates with a version column.
+</Crux>

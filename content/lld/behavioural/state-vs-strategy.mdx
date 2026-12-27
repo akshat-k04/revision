@@ -1,0 +1,11 @@
+---
+title: State and Strategy have the same class diagram. What is the difference?
+order: 1
+---
+
+<Crux label="Answer">
+**Who changes the object, and whether the objects know each other.** In Strategy, the *client* picks an
+algorithm and strategies are independent of one another. In State, the *object itself* switches as it
+runs — each state decides the next state (`m.setState(m.idle)`), so states know about each other. A
+payment method is a strategy; a vending machine's mode is a state.
+</Crux>

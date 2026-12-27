@@ -1,0 +1,12 @@
+---
+title: One observer sends a real email and takes 2 seconds. What happens to setStatus() — and how do you fix it?
+order: 2
+---
+
+<Crux label="Answer">
+Notification is a plain loop on the caller's thread, so `setStatus()` blocks for the slowest observer,
+and every observer after it waits too; an exception in one can stop the rest. Fix: hand each
+notification to an executor (or a queue drained by worker threads) so `update` returns immediately,
+catch exceptions per observer, and keep observers in a `CopyOnWriteArrayList` so subscribe/unsubscribe
+during a notification is safe.
+</Crux>

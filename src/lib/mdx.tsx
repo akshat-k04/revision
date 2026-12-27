@@ -13,6 +13,34 @@ const prettyCodeOptions: PrettyCodeOptions = {
   keepBackground: false,
 };
 
+/**
+ * Turn ```mermaid fences into <Mermaid code="…" /> before rehype-pretty-code
+ * sees them. A string attribute survives next-mdx-remote; a `{…}` one doesn't.
+ */
+interface MdNode {
+  type: string;
+  lang?: string | null;
+  value?: string;
+  children?: MdNode[];
+  [key: string]: unknown;
+}
+
+function remarkMermaid() {
+  const walk = (node: MdNode) => {
+    node.children?.forEach((child, i) => {
+      if (child.type === "code" && child.lang === "mermaid") {
+        node.children![i] = {
+          type: "mdxJsxFlowElement",
+          name: "Mermaid",
+          attributes: [{ type: "mdxJsxAttribute", name: "code", value: child.value ?? "" }],
+          children: [],
+        };
+      } else walk(child);
+    });
+  };
+  return (tree: MdNode) => walk(tree);
+}
+
 export function Mdx({ source }: { source: string }) {
   return (
     <MDXRemote
@@ -20,7 +48,7 @@ export function Mdx({ source }: { source: string }) {
       components={mdxComponents}
       options={{
         mdxOptions: {
-          remarkPlugins: [remarkGfm],
+          remarkPlugins: [remarkGfm, remarkMermaid],
           rehypePlugins: [
             rehypeSlug,
             [

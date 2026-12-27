@@ -1,0 +1,12 @@
+---
+title: Double-checked locking already uses synchronized. Why does the field still need volatile?
+order: 1
+---
+
+<Crux label="Answer">
+Because the **first** check runs **outside** the lock. `synchronized` only orders things for threads
+that also take the lock. Inside it, `instance = new Singleton()` may be reordered to *allocate → publish
+→ construct*, so a thread doing the unlocked first check can see a non-null reference to an object whose
+constructor hasn't run. `volatile` forbids that reorder: the object is fully built before the reference
+is visible.
+</Crux>

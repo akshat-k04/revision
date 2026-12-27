@@ -1,0 +1,183 @@
+---
+title: Concurrency in Java for LLD
+slug: concurrency
+part: concurrency
+order: 10
+itemsLabel: Questions
+oneLiner: "Name the shared state, find who mutates it concurrently, then pick the cheapest safe tool: immutability, then atomics and concurrent collections, then locks."
+---
+
+## Three questions for every design
+
+1. **What state is shared?**
+2. **Who can mutate it at the same time?**
+3. **What is the cheapest tool that makes it safe?** Prefer **immutability**, then **atomics / concurrent
+   collections**, then **locks**.
+
+## Core problems
+
+| Problem | Meaning | Example |
+| --- | --- | --- |
+| **Race condition** | The result depends on thread timing | Two users book the same seat |
+| **Visibility** | One thread's write isn't seen by another | A stop flag never seen (volatile page) |
+| **Atomicity** | A multi-step operation gets interleaved | `count++`, check-then-act |
+| **Deadlock** | Threads wait on each other's locks forever | T1 holds A wants B; T2 holds B wants A |
+| **Starvation / livelock** | A thread never gets the lock / threads keep reacting without progress | Unfair lock; two threads both backing off and retrying in step |
+
+A deadlock needs all four **Coffman conditions**: mutual exclusion, hold-and-wait, no preemption, and a
+circular wait. Break any one and it can't happen — in practice you break the **circular wait** (lock in a
+fixed global order) or **hold-and-wait** (`tryLock` with a timeout, back off, retry).
+
+## The toolbox
+
+```mermaid
+flowchart TD
+start["Shared mutable state?"] -->|"No"| imm["Immutable or thread-confined: final, records, ThreadLocal"]
+start -->|"Yes"| single["What kind?"]
+single -->|"Flag, single writer"| vol["volatile"]
+single -->|"Counter / CAS update"| atom["Atomic classes, LongAdder"]
+single -->|"Map / list / queue"| coll["Concurrent collections"]
+single -->|"Several variables or an invariant"| lock["synchronized or ReentrantLock"]
+lock -->|"Read-heavy"| rw["ReadWriteLock, StampedLock"]
+lock -->|"Need timeout, tryLock, conditions"| rl["ReentrantLock"]
+start -->|"Run work on threads"| ex["ExecutorService, CompletableFuture, virtual threads"]
+start -->|"Coordinate threads"| sync["CountDownLatch, CyclicBarrier, Semaphore, BlockingQueue"]
+```
+
+## synchronized
+
+```java
+class Counter {
+    private int count;
+    public synchronized void inc() { count++; }          // locks `this`
+    public int get() { synchronized (this) { return count; } }
+}
+```
+
+- **Mutual exclusion + visibility**: releasing a monitor happens-before the next acquire of it. Reentrant.
+- A `synchronized` method locks `this`; `static synchronized` locks the `Class` object. Prefer a
+  **private lock object** so outside code can't lock yours.
+- `wait()` / `notify()` / `notifyAll()` must be called while holding the monitor. Always `wait` in a
+  `while` loop — wake-ups can be spurious, and the condition may have changed again.
+- Limits: no timeout, no `tryLock`, not interruptible, one condition per lock.
+
+## ReentrantLock and Condition
+
+```java
+private final ReentrantLock lock = new ReentrantLock();
+
+boolean bookSeat(Seat s) throws InterruptedException {
+    if (!lock.tryLock(2, TimeUnit.SECONDS)) return false;   // timeout instead of deadlock
+    try {
+        if (s.isBooked()) return false;
+        s.book();
+        return true;
+    } finally {
+        lock.unlock();                                       // ALWAYS in finally
+    }
+}
+```
+
+Over `synchronized` it adds `tryLock`, timeouts, `lockInterruptibly`, fairness
+(`new ReentrantLock(true)`), and several `Condition`s per lock (`notFull`, `notEmpty` in a bounded buffer).
+**`ReadWriteLock`** allows many readers or one writer — good for read-heavy caches and config.
+**`StampedLock`** adds optimistic reads that take no lock at all and validate afterwards.
+
+## Atomics (lock-free, CAS)
+
+```java
+AtomicInteger counter = new AtomicInteger();
+counter.incrementAndGet();
+
+AtomicReference<State> ref = new AtomicReference<>(State.AVAILABLE);
+if (ref.compareAndSet(State.AVAILABLE, State.BOOKED)) { /* I won the race */ }
+```
+
+- **CAS** is one CPU instruction: "set to *new* only if the current value is *expected*". Nobody blocks;
+  the loser retries or gives up.
+- `LongAdder` beats `AtomicLong` under heavy contention — it spreads updates over striped cells and sums
+  on read.
+- **ABA:** the value goes A → B → A between your read and your CAS, and the CAS wrongly succeeds. Fix with
+  a version: `AtomicStampedReference`.
+
+## Concurrent collections
+
+| Class | Use |
+| --- | --- |
+| `ConcurrentHashMap` | Thread-safe map; locks per bin plus CAS. Use its atomic methods: `putIfAbsent`, `computeIfAbsent`, `merge`, `compute` |
+| `CopyOnWriteArrayList` | Read-mostly lists — **observer lists** |
+| `ConcurrentLinkedQueue` / `Deque` | Non-blocking queue |
+| `BlockingQueue` (`ArrayBlockingQueue`, `LinkedBlockingQueue`, `PriorityBlockingQueue`) | **Producer–consumer** |
+| `ConcurrentSkipListMap` | Thread-safe sorted map |
+
+```java
+ConcurrentHashMap<String, LongAdder> hits = new ConcurrentHashMap<>();
+hits.computeIfAbsent(userId, k -> new LongAdder()).increment();   // atomic per key
+
+// BAD — check-then-act race, even on a ConcurrentHashMap:
+if (!map.containsKey(k)) map.put(k, v);
+```
+
+`Collections.synchronizedList/Map` wrap everything in one big lock — slower, and you must still lock
+manually while iterating.
+
+## Running and coordinating work
+
+| Tool | Use |
+| --- | --- |
+| `ExecutorService` (`newFixedThreadPool`, or a `ThreadPoolExecutor` with a **bounded** queue and a rejection policy) | Reuse threads; never `new Thread()` per task |
+| `CompletableFuture` | Compose async steps: `supplyAsync(...).thenApply(...).thenCombine(...)` |
+| Virtual threads (Java 21) | One cheap thread per blocking task (I/O-heavy servers) |
+| `CountDownLatch` | Wait until N events have happened (one-shot) |
+| `CyclicBarrier` | N threads wait for each other, repeatedly |
+| `Semaphore` | Cap concurrent access to N permits (parking capacity, connection pool) |
+| `BlockingQueue` | Hand work from producers to consumers; `put` blocks when full, `take` when empty |
+
+## LLD problem → concurrency tool
+
+| Problem | Concern | Technique |
+| --- | --- | --- |
+| **Singleton** | Two threads create two instances | Enum, holder class, or DCL with `volatile` |
+| **Parking lot** | Two vehicles get the same spot | CAS on the spot's state, or a lock per spot; a `Semaphore` for capacity |
+| **BookMyShow** | Double booking | Lock **per seat** with `tryLock(timeout)` (hold the seat N minutes), or an optimistic version check in the DB (`UPDATE … WHERE version = ?`) |
+| **Bank transfer** | Lost update, deadlock | Lock both accounts in **id order**, or optimistic locking |
+| **Rate limiter** (token bucket) | Concurrent refill and consume | `synchronized` or CAS on the bucket; one bucket per user in a `ConcurrentHashMap` |
+| **LRU cache** | Every read reorders | A lock around an access-ordered `LinkedHashMap`, or Caffeine |
+| **Logger** | Many writers, slow I/O | `BlockingQueue` + one writer thread (async appender) |
+| **Observer / pub-sub** | Subscribing while notifying | `CopyOnWriteArrayList` |
+| **Notification service** | Spikes | Thread pool + bounded queue + rejection policy |
+| **Elevator** | Concurrent requests | `PriorityBlockingQueue` of requests, one thread per elevator |
+| **Inventory** | Overselling | `AtomicInteger.updateAndGet` with a `>= 0` check, or a DB row lock |
+
+```java
+void transfer(Account a, Account b, long amt) {
+    Account first  = a.id < b.id ? a : b;      // global order: no circular wait
+    Account second = a.id < b.id ? b : a;
+    synchronized (first) {
+        synchronized (second) {
+            a.withdraw(amt);
+            b.deposit(amt);
+        }
+    }
+}
+```
+
+**Fine-grained locking:** one global lock is correct but serialises everything. Locking per entity (per
+seat, per account, per user) lets unrelated work run in parallel — `ConcurrentHashMap` does the same
+internally.
+
+| | Pessimistic | Optimistic |
+| --- | --- | --- |
+| Idea | Lock first, then work | Work, then verify nothing changed (version / CAS); retry if it did |
+| Java | `synchronized`, `ReentrantLock` | `compareAndSet`, a version column |
+| Best when | Contention is high | Contention is low |
+
+## Interview checklist
+
+1. Name the shared mutable state out loud.
+2. Prefer immutable objects and thread confinement.
+3. Use concurrent collections and their atomic methods instead of check-then-act.
+4. Hold locks briefly, and never call unknown code (callbacks, observers) while holding one.
+5. Take multiple locks in a fixed order, or `tryLock` with a timeout.
+6. Use thread pools, not raw threads, and bound their queues.
+7. `lock()`, then `try { … } finally { unlock(); }`. Always.

@@ -1,0 +1,244 @@
+---
+title: OOP, Polymorphism and Class Hierarchy
+slug: oops
+part: lang
+order: 1
+itemsLabel: Questions
+oneLiner: "Four pillars, how a virtual call is actually dispatched in Java and C++, and what sits at the root of each language's type tree."
+---
+
+## Four pillars at a glance
+
+| Pillar | One-liner | Example |
+| --- | --- | --- |
+| **Encapsulation** | Bundle data with the methods that change it; hide the state behind access control. | `BankAccount` keeps `balance` private. Only `deposit()` and `withdraw()` can change it. |
+| **Abstraction** | Expose *what* an object does, hide *how*. | `Payment.pay()` — the caller doesn't know whether it is UPI or card inside. |
+| **Inheritance** | A child reuses and extends a parent (IS-A). | `Dog extends Animal`. |
+| **Polymorphism** | Same call, different behaviour depending on the actual object. | `animal.speak()` prints Woof or Meow. |
+
+```mermaid
+classDiagram
+class Animal {
+  <<abstract>>
+  -String name
+  +speak()
+  +getName() String
+}
+class Dog {
+  +speak()
+}
+class Cat {
+  +speak()
+}
+Animal <|-- Dog : inheritance
+Animal <|-- Cat : inheritance
+```
+
+- **Encapsulation** — `name` is private, exposed only through `getName()`.
+- **Abstraction** — `Animal` is abstract; callers use `speak()` without knowing the details.
+- **Inheritance** — `Dog` and `Cat` reuse `name` and `getName()`.
+- **Polymorphism** — `Animal a = new Dog(); a.speak();` runs `Dog.speak()`.
+
+## Relationships between classes
+
+Every class diagram in these notes uses these arrows. In an LLD round, naming the right relationship is
+half the design.
+
+| Relationship | Meaning | Lifetime | Mermaid / UML | Example |
+| --- | --- | --- | --- | --- |
+| **Inheritance** | IS-A | — | `A <\|-- B` (solid, hollow triangle) | `Dog` is an `Animal` |
+| **Realisation** | implements an interface | — | `I <\|.. C` (dashed, hollow triangle) | `UpiPayment` implements `PaymentStrategy` |
+| **Association** | uses / knows about, held as a field | independent | `A --> B` | `Order` → `Customer` |
+| **Aggregation** | HAS-A, parts can exist alone | parts outlive the whole | `A o-- B` (hollow diamond) | `Team` has `Player`s |
+| **Composition** | HAS-A, parts die with the whole | parts owned by the whole | `A *-- B` (filled diamond) | `House` has `Room`s |
+| **Dependency** | uses temporarily (parameter, local) | none held | `A ..> B` (dashed) | `OrderService` uses a `Logger` |
+
+**Prefer composition over inheritance.** Inheritance fixes the relationship at compile time and exposes
+the parent's internals to the child; a change in the parent ripples into every subclass. Holding the
+behaviour as a field (composition) lets you swap it at runtime — which is exactly what Strategy, State,
+Decorator and Bridge do.
+
+**Abstract class vs interface (Java).** Abstract class: can hold state (fields) and constructors, single
+inheritance — use it for a shared base with common code. Interface: no instance state, a class can
+implement many, `default` methods (Java 8+) give shared behaviour — use it for a capability or contract.
+
+## Polymorphism: two kinds
+
+| Kind | Also called | Resolved | Mechanism |
+| --- | --- | --- | --- |
+| Compile-time | Static binding | By the compiler | Overloading, C++ templates, C++ operator overloading, Java generics |
+| Runtime | Dynamic binding | At call time, by the **actual object** | Overriding + inheritance / interfaces |
+
+## Java: how a virtual call works
+
+```java
+class Animal { void speak() { System.out.println("..."); } }
+class Dog extends Animal { @Override void speak() { System.out.println("Woof"); } }
+
+Animal a = new Dog();   // reference type = Animal, object type = Dog
+a.speak();              // Woof — decided at RUNTIME from the actual object
+```
+
+**In Java every instance method is virtual by default.** No keyword needed. A method is *not* dispatched
+dynamically only if it is `private`, `static`, `final`, or a constructor — those are bound at compile time.
+
+```mermaid
+flowchart LR
+subgraph STACK["Thread stack"]
+  ref["Animal a (reference)"]
+end
+subgraph HEAP["Heap"]
+  obj["Dog object<br/>mark word | klass ptr | fields"]
+end
+subgraph META["Metaspace"]
+  k["Dog Klass (class metadata)"]
+  vt["Dog vtable<br/>slot 0: toString from Object<br/>slot 1: speak from Dog"]
+end
+ref --> obj
+obj -->|"klass pointer in object header"| k
+k --> vt
+vt --> code["Dog.speak() bytecode or JIT code"]
+```
+
+Steps for `a.speak()`:
+
+1. The bytecode is `invokevirtual Animal.speak`. The vtable slot of `speak` is fixed when the class is linked.
+2. At runtime the JVM follows `a` to the object, then the header's **klass pointer**, then the class's **vtable**.
+3. It jumps to the function in that slot. A `Dog` object has `Dog.speak` there.
+4. Interface calls use `invokeinterface` and an **itable** search — slightly slower.
+5. The JIT removes the cost in the common case: if a call site only ever sees one class (monomorphic), it
+   inlines the method behind a cheap class check.
+
+## C++: virtual, vptr and vtable
+
+```cpp
+class Animal {
+public:
+    virtual void speak() { cout << "..."; }   // virtual = opt-in dynamic dispatch
+    virtual ~Animal() {}                       // ALWAYS virtual in a polymorphic base
+};
+class Dog : public Animal {
+public:
+    void speak() override { cout << "Woof"; } // override: compiler checks the signature
+};
+
+Animal* a = new Dog();
+a->speak();   // Woof
+```
+
+Without `virtual`, `a->speak()` prints `...`: the compiler binds the call from the pointer's declared type.
+
+```mermaid
+flowchart LR
+subgraph STACK["Stack"]
+  p["Animal* a"]
+end
+subgraph HEAP["Heap"]
+  obj["Dog object<br/>vptr (8 bytes) | fields"]
+end
+subgraph RO[".rodata (one per class)"]
+  vt["Dog vtable<br/>[0] Dog destructor<br/>[1] Dog::speak"]
+end
+p --> obj
+obj -->|"vptr"| vt
+vt --> fn["Dog::speak() machine code"]
+```
+
+- A class with any virtual function gets a **vtable** — one array of function pointers per class, in read-only data.
+- Each **object** carries a hidden **vptr** (usually the first 8 bytes) to its class's vtable. The constructor sets it.
+- `a->speak()` compiles to roughly `a->vptr[slot](a)`: load vptr, index, indirect call.
+- Cost: 8 bytes per object, one indirection, and no inlining unless the compiler can devirtualise.
+- Multiple inheritance gives an object **one vptr per polymorphic base**.
+- **The vptr is set during construction**, base first. A virtual call inside a base constructor runs the *base* version.
+
+| C++ trap | What happens | Fix |
+| --- | --- | --- |
+| Object slicing | `void f(Animal a)` given a Dog copies only the Animal part; the vptr is Animal's | Pass by pointer or reference |
+| Non-virtual destructor | `delete basePtr` skips `~Dog()` — leak or UB | `virtual ~Base()` |
+| Forgot `override` | A signature typo silently declares a new function | Always write `override` |
+| Pure virtual | `virtual void f() = 0;` makes the class abstract (the interface equivalent) | — |
+
+## Java vs C++ side by side
+
+| Aspect | Java | C++ |
+| --- | --- | --- |
+| Virtual by default? | **Yes** | **No**, opt in with `virtual` |
+| Turn dispatch off | `final`, `private`, `static` | Don't write `virtual` |
+| Mechanism | klass pointer in header → vtable (itable for interfaces) | vptr in object → vtable |
+| Works on value copies? | Objects are always references, so always | Only through pointer or reference; a copy slices |
+| Multiple inheritance | Classes: single. Interfaces: many | Full (virtual inheritance for the diamond) |
+| Abstract type | `abstract class`, `interface` | Class with a pure virtual function |
+| Override check | `@Override` (optional, recommended) | `override` |
+| Fields polymorphic? | No | No |
+
+**Python**, for contrast, has no vtable: `obj.method()` is a dynamic attribute lookup along the class's
+**MRO** (method resolution order), and duck typing means no shared parent is needed.
+
+## Class and object hierarchy
+
+| Language | Root of everything | "Everything is an object"? | Notes |
+| --- | --- | --- | --- |
+| **Python** | `object` | **Yes** — even `int`, functions and classes | Classes are objects too; their class is `type` |
+| **Java** | `java.lang.Object` | **No** — the 8 primitives are not objects | Every class and array extends `Object`; primitives box to wrappers (`Integer`) |
+| **C++** | **None** | No | Each class tree is independent; fundamental types aren't classes |
+| **Go** | **None** (no classes) | No | No inheritance; `any` holds any value; reuse via embedding |
+
+### Python
+
+```mermaid
+flowchart TD
+object["object (root base class)"]
+type["type (the metaclass)"]
+int["int"]
+Dog["class Dog"]
+d["d = Dog()"]
+type -->|"inherits"| object
+int -->|"inherits"| object
+Dog -->|"inherits"| object
+d -.->|"instance of"| Dog
+Dog -.->|"instance of"| type
+int -.->|"instance of"| type
+object -.->|"instance of"| type
+type -.->|"instance of"| type
+```
+
+Two facts: `type(type)` is `type`, and `object` is an instance of `type` while `type` inherits from `object`.
+
+### Java
+
+```mermaid
+classDiagram
+class Object {
+  +equals(o) boolean
+  +hashCode() int
+  +toString() String
+  +getClass() Class
+  +wait()
+  +notify()
+  +notifyAll()
+}
+Object <|-- String
+Object <|-- Number
+Number <|-- Integer
+Number <|-- Double
+Object <|-- Throwable
+Throwable <|-- Exception
+Throwable <|-- Error
+Exception <|-- RuntimeException
+Object <|-- Enum
+Object <|-- Record
+Object <|-- ArrayList
+```
+
+- Every object inherits `equals`, `hashCode`, `toString`, `getClass`, `clone`, `wait/notify/notifyAll` (and the deprecated `finalize`).
+- Arrays are objects (`int[]` is an `Object`); `int` itself is not.
+- Interfaces have no superclass, but an interface-typed reference can still call `Object` methods.
+- A class that extends nothing implicitly extends `Object`.
+
+### C++ and Go
+
+C++ has no universal base class: `Shape → Circle` and `Logger → FileLogger` are unrelated trees, and
+`int`, `double` and pointers belong to no class at all. `void*` and `std::any` are not a hierarchy.
+
+Go has no classes and no inheritance. A struct has no parent; behaviour is shared through **embedding**
+and **interfaces satisfied implicitly** — see the Go page.

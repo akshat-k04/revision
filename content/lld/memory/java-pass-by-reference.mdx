@@ -1,0 +1,11 @@
+---
+title: "Is Java pass-by-reference for objects?"
+order: 2
+---
+
+<Crux label="Answer">
+No — Java is **always pass-by-value**; for an object, the value copied is the **reference**. So the
+callee can mutate the shared object (`p.name = "B"` is visible to the caller) but cannot make the
+caller's variable point somewhere else (`p = new Person()` changes only the local copy). A true
+pass-by-reference language (C++ `Person&`) could do both.
+</Crux>

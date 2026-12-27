@@ -1,0 +1,20 @@
+---
+title: "A x = new B(); x.name — whose field do you get?"
+order: 2
+---
+
+```java
+class A { String name = "A"; static void s() {} }
+class B extends A { String name = "B"; static void s() {} }
+
+A x = new B();
+System.out.println(x.name);
+x.s();
+```
+
+<Crux label="Answer">
+`"A"`, and `A.s()` runs. **Fields are not polymorphic** — a field with the same name in the child
+*hides* the parent's, and access is resolved from the reference type. **Static methods are hidden, not
+overridden** — they belong to the class, so they also bind from the reference type. Only instance
+methods go through the vtable.
+</Crux>

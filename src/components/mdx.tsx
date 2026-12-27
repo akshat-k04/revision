@@ -4,6 +4,8 @@ import type { MDXComponents } from "mdx/types";
 import { KafkaCluster } from "@/components/kafka-cluster";
 import { PartitionerDemo } from "@/components/partitioner-demo";
 import { RebalanceDemo } from "@/components/rebalance-demo";
+import { Mermaid } from "@/components/mermaid";
+import { VendingMachineDemo } from "@/components/vending-machine-demo";
 import { Flow, Step, Breaks, Sequence, Msg, Event, Cluster, Broker, R } from "@/components/diagrams";
 
 /* ------------------------------------------------------------------ *
@@ -290,4 +292,6 @@ export const mdxComponents: MDXComponents = {
   KafkaCluster,
   PartitionerDemo,
   RebalanceDemo,
+  Mermaid,
+  VendingMachineDemo,
 };

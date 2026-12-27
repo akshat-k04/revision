@@ -1,0 +1,11 @@
+---
+title: Why is an enum the safest singleton in Java?
+order: 1
+---
+
+<Crux label="Answer">
+The JVM guarantees an enum constant is created exactly once, during thread-safe class initialisation.
+The two ways to get a second instance of a normal singleton are closed off: **reflection** can't call an
+enum's constructor (`newInstance` throws), and **deserialization** of an enum resolves to the existing
+constant by name instead of building a new object. Its one limit: it can't extend another class.
+</Crux>
