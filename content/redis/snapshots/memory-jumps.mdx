@@ -1,0 +1,23 @@
+---
+title: Memory jumps from 10 GB to 17 GB during every snapshot. Why?
+order: 2
+---
+
+The dataset is 10 GB and stable. During each background save, the process's memory climbs to 17 GB, then
+drops back when the save ends.
+
+<Crux label="Answer">
+**Copy-on-write.** After the fork, parent and child share every memory page. Each page the parent
+**writes to** while the child is still saving gets duplicated — the child must keep seeing the old version.
+
+7 GB of extra memory means the parent touched about 70% of the pages during the save. That happens when:
+
+- the workload is **write-heavy** and writes are spread across the dataset (counters, sessions, TTL
+  refreshes);
+- the save **takes long** (big dataset, slow disk), giving the parent more time to touch pages;
+- the OS uses **transparent huge pages** — one changed byte copies a 2 MB page instead of 4 KB, so a few
+  scattered writes duplicate huge regions.
+
+Fixes: turn huge pages off; leave RAM headroom for the worst case (up to the whole dataset again); or take
+snapshots on a replica that isn't serving heavy writes.
+</Crux>

@@ -1,0 +1,19 @@
+---
+title: One node in the cluster is at 100% CPU and the rest are idle. Why doesn't adding nodes help?
+order: 3
+---
+
+A flash sale makes one product page extremely popular. The cluster has 6 primaries; one is saturated.
+
+<Crux label="Answer">
+A key lives in exactly one slot, and a slot belongs to exactly one node. All traffic for that **one key** lands on
+that **one node**, however many nodes you add — the cluster spreads **keys**, not the load of a single key.
+(Read replicas can help only if clients read from them and can accept slightly stale data.)
+
+Fixes, in order of reach:
+
+1. **Local cache in each app instance** for a second or two — most requests never reach Redis.
+2. **Copies of the key** with suffixes, which hash to different slots and nodes; readers pick one at random, writers
+   update or delete all of them.
+3. Reduce the value's size, so each read costs less network and CPU on that node.
+</Crux>

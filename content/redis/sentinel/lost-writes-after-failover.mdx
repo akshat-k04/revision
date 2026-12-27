@@ -1,0 +1,20 @@
+---
+title: After a failover, some writes that returned OK are missing. Did Sentinel choose the wrong replica?
+order: 3
+---
+
+Sentinel promoted a replica after the primary became unreachable. Later, a few writes that clients had seen
+succeed are nowhere.
+
+<Crux label="Answer">
+Probably not the wrong replica — Sentinel picks the one with the most data. Two things lose writes anyway:
+
+- **Async replication.** The old primary acknowledged writes before sending them. If it died, whatever no
+  replica had received is gone; the best replica can't have what it never got.
+- **Split brain.** If the old primary wasn't dead but **cut off**, clients on its side kept writing to it.
+  When the partition healed it was made a replica and resynced from the new primary — discarding those
+  writes.
+
+The second one is bounded by making a primary refuse writes when its replicas aren't recently connected. The
+first is bounded by waiting for replicas on writes that matter. Neither makes Redis lossless.
+</Crux>

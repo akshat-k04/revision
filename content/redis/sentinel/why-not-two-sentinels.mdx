@@ -1,0 +1,18 @@
+---
+title: Why not just run two Sentinels, one next to each server?
+order: 1
+---
+
+One primary, one replica, and a Sentinel on each machine. Seems symmetrical. What's wrong with it?
+
+<Crux label="Answer">
+Failover needs votes from a **majority of all Sentinels** — with two, that's both. When the primary's machine
+dies, its Sentinel dies too, and the survivor is 1 of 2. It can see the primary is down, but it can never be
+elected to fail over. You've built detection without action.
+
+It's also on the same machines as the data, so a network split between them gives each side one Sentinel
+and nobody a majority.
+
+Use three Sentinels, with the third on a machine independent of both Redis servers (an app server is fine).
+Then losing any one machine leaves 2 of 3.
+</Crux>

@@ -1,0 +1,20 @@
+---
+title: What's the difference between a MOVED and an ASK redirect?
+order: 2
+---
+
+Both tell the client "go to another node". Why does the client update its slot map for one and not the
+other?
+
+<Crux label="Answer">
+| | MOVED | ASK |
+| --- | --- | --- |
+| Means | this slot **belongs** to another node now | this slot is **being moved**; this particular key is already on the target |
+| Lasts | permanently | just this one request |
+| Client's slot map | update it | leave it alone — the slot still officially belongs to the old node |
+| Retry | send the request to the new owner | first tell the target "I was sent by an ASK", then send the request |
+
+If a client treated ASK like MOVED, it would send every key in that slot to the new node — including keys
+that haven't been copied yet, which would look missing. If it ignored the "I was sent by an ASK" step, the
+target (not yet the owner) would bounce it back with MOVED.
+</Crux>

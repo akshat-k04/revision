@@ -1,0 +1,16 @@
+---
+title: Stampede, penetration, avalanche — what's the difference?
+order: 2
+---
+
+All three end with the database overloaded because the cache didn't help. What distinguishes them?
+
+<Crux label="Answer">
+| | What misses | Why | Main fix |
+| --- | --- | --- | --- |
+| **Stampede** | **one** hot key that exists | it just expired, and many requests miss together | only one request reloads (single-flight); refresh early |
+| **Penetration** | keys that **don't exist** | nothing to cache, so every request misses | cache the "not found"; Bloom filter |
+| **Avalanche** | **many** keys at once | they expired together, or Redis went down | TTL jitter; HA Redis; protect the database |
+
+The diagnosis question: is it one key, keys that aren't in the database at all, or everything at once?
+</Crux>

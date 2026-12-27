@@ -1,0 +1,20 @@
+---
+title: The dataset is 2 GB but the append-only file is 60 GB. Is something broken?
+order: 2
+---
+
+Memory usage is steady at 2 GB, yet the append-only file keeps growing and restarts take longer every
+week.
+
+<Crux label="Answer">
+The log records **every write**, not the current state. A counter incremented a billion times is a billion
+log entries for one number; a key overwritten every second piles up entries for a value that's long gone.
+So the log can be many times the dataset's size.
+
+**Rewriting** fixes it: a forked child writes a fresh, minimal log of the current dataset, and the old one
+is discarded. Rewrites normally trigger automatically when the file doubles in size since the last one.
+
+If the file keeps growing anyway, the rewrite isn't happening or isn't succeeding: automatic rewrites turned
+off, or rewrites failing (disk full, out of memory during the fork). The status of the last rewrite tells you
+which.
+</Crux>

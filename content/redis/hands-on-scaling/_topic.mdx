@@ -1,0 +1,284 @@
+---
+title: "Hands-on: Scaling"
+slug: hands-on-scaling
+part: handson
+order: 22
+itemsLabel: Exercises
+oneLiner: "A primary and replica, three Sentinels failing over, and a six-node cluster — all in Docker, with the commands to poke each one."
+---
+
+## Setup
+
+Everything runs on one Docker network, and every `redis-cli` runs **inside** a container. That matters on
+Docker Desktop (macOS/Windows): your host can't reach container IPs directly, but containers on the same
+network can reach each other by name or IP.
+
+```bash
+docker network create redisnet
+```
+
+Clean up at the end:
+
+```bash
+docker rm -f r-primary r-replica s1 s2 s3 c1 c2 c3 c4 c5 c6
+docker network rm redisnet
+```
+
+## 1. Replication
+
+**Start a primary and a replica of it:**
+
+```bash
+docker run -d --name r-primary --network redisnet redis:8
+docker run -d --name r-replica --network redisnet redis:8 redis-server --replicaof r-primary 6379
+```
+
+**Look at both sides:**
+
+```bash
+docker exec -it r-primary redis-cli INFO replication
+docker exec -it r-replica redis-cli INFO replication
+```
+
+<Crux label="What you should see">
+On the primary: `role:master`, `connected_slaves:1`, a `slave0:` line with the replica's `offset` and `lag`,
+and `master_repl_offset`. On the replica: `role:slave`, `master_link_status:up` and `slave_repl_offset`
+equal (or very close) to the primary's offset. Both show the same `master_replid` — the replication ID.
+`docker logs r-primary` shows the full sync that happened when the replica joined.
+</Crux>
+
+**Write on the primary, read on the replica, try to write on the replica:**
+
+```bash
+docker exec -it r-primary redis-cli SET greeting hello
+docker exec -it r-replica redis-cli GET greeting
+docker exec -it r-replica redis-cli SET greeting bye
+```
+
+<Crux label="What you should see">
+The replica returns `hello`. The write on the replica fails with
+`READONLY You can't write against a read only replica.`
+</Crux>
+
+**Partial resync after a dropped connection.** Kill the replication connection from the primary's side; the
+replica reconnects by itself:
+
+```bash
+docker exec -it r-primary redis-cli CLIENT KILL TYPE replica
+docker logs r-primary 2>&1 | tail -5
+docker logs r-replica 2>&1 | tail -5
+```
+
+<Crux label="What you should see">
+The primary logs that a partial resynchronization request was **accepted**, sending only a few bytes of
+backlog. The replica logs a successful partial resynchronization — no new snapshot, no fork.
+</Crux>
+
+**Wait for replicas:**
+
+```bash
+docker exec -it r-primary redis-cli
+```
+
+```text
+SET order:1 paid
+WAIT 1 1000          # block until 1 replica has it, or 1000 ms pass → (integer) 1
+```
+
+Now freeze the replica (in another terminal) and try again:
+
+```bash
+docker pause r-replica
+```
+
+```text
+SET order:2 paid
+WAIT 1 2000          # → (integer) 0 after 2 s: nobody acknowledged
+GET order:2          # "paid" — the write is still on the primary
+```
+
+**Refuse writes unless a replica is recent** (replica still paused):
+
+```text
+CONFIG SET min-replicas-to-write 1
+CONFIG SET min-replicas-max-lag 10
+# wait ~10 seconds
+SET order:3 paid     # (error) NOREPLICAS Not enough good replicas to write.
+```
+
+```bash
+docker unpause r-replica
+```
+
+```text
+SET order:3 paid     # OK again once the replica reports in
+CONFIG SET min-replicas-to-write 0
+```
+
+<Crux label="What you should see">
+`WAIT` only reports how many replicas acknowledged — on timeout the write stays on the primary. The
+"min replicas" settings are what actually stop the primary from accepting writes while its replicas are out
+of reach.
+</Crux>
+
+## 2. Sentinel
+
+Sentinel must be able to **rewrite** its config file, so each one generates its own file inside the
+container. `resolve-hostnames` lets the config name the primary by its container name.
+
+```bash
+for s in s1 s2 s3; do
+  docker run -d --name $s --network redisnet redis:8 sh -c '
+    printf "sentinel resolve-hostnames yes\n\
+sentinel monitor mymaster r-primary 6379 2\n\
+sentinel down-after-milliseconds mymaster 5000\n\
+sentinel failover-timeout mymaster 30000\n" > /tmp/sentinel.conf
+    exec redis-sentinel /tmp/sentinel.conf'
+done
+```
+
+(Quorum 2 of 3, and a 5-second detection time instead of the default 30, so the demo is quick.)
+
+**Ask Sentinel where the primary is, and what it knows:**
+
+```bash
+docker exec -it s1 redis-cli -p 26379 SENTINEL get-master-addr-by-name mymaster
+docker exec -it s1 redis-cli -p 26379 SENTINEL replicas mymaster
+docker exec -it s1 redis-cli -p 26379 SENTINEL sentinels mymaster
+```
+
+<Crux label="What you should see">
+The primary's address; the replica, found automatically through the primary; and the two **other**
+Sentinels, found automatically too — you never told them about each other.
+</Crux>
+
+**Kill the primary and watch the failover** (follow one Sentinel's log in another terminal first):
+
+```bash
+docker logs -f s1
+```
+
+```bash
+docker stop r-primary
+```
+
+<Crux label="What you should see">
+In order: `+sdown` (this Sentinel can't reach it), `+odown` (quorum agrees), `+try-failover` and a vote
+(`+vote-for-leader` / `+elected-leader` on the winner), `+selected-slave`, `+promoted-slave`,
+`+failover-end` and finally `+switch-master` with the replica's address. Asking
+`SENTINEL get-master-addr-by-name mymaster` again now returns the replica's address, and
+`docker exec -it r-replica redis-cli INFO replication` shows `role:master`.
+</Crux>
+
+**Bring the old primary back:**
+
+```bash
+docker start r-primary
+docker exec -it r-primary redis-cli INFO replication
+```
+
+<Crux label="What you should see">
+After a few seconds the Sentinels log `+convert-to-slave`, and the old primary reports `role:slave` — it
+came back as a replica of the new primary, not as the primary.
+</Crux>
+
+## 3. Redis Cluster
+
+**Start six cluster-mode nodes:**
+
+```bash
+for i in 1 2 3 4 5 6; do
+  docker run -d --name c$i --network redisnet redis:8 \
+    redis-server --cluster-enabled yes --cluster-node-timeout 5000
+done
+```
+
+**Create the cluster: 3 primaries, 1 replica each.** The create command wants IP addresses, so collect them
+first:
+
+```bash
+IPS=$(for i in 1 2 3 4 5 6; do
+  printf "%s:6379 " "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' c$i)"
+done)
+docker exec -it c1 redis-cli --cluster create $IPS --cluster-replicas 1 --cluster-yes
+```
+
+<Crux label="What you should see">
+The slot plan (three ranges: 0–5460, 5461–10922, 10923–16383), which node replicates which, and finally
+`[OK] All 16384 slots covered.`
+</Crux>
+
+**Look at the layout:**
+
+```bash
+docker exec -it c1 redis-cli CLUSTER SHARDS
+docker exec -it c1 redis-cli CLUSTER NODES
+docker exec -it c1 redis-cli CLUSTER INFO
+```
+
+**Slots and redirects.** Without `-c`, redis-cli shows you the raw redirect; with `-c` it follows it:
+
+```bash
+docker exec -it c1 redis-cli CLUSTER KEYSLOT user:42:cart      # 12984
+docker exec -it c1 redis-cli SET user:42:cart x                # (error) MOVED 12984 <ip>:6379  (unless c1 owns it)
+docker exec -it c1 redis-cli -c
+```
+
+```text
+SET user:42:cart x           # -> Redirected to slot [12984] located at <ip>:6379
+GET user:42:cart
+```
+
+**Cross-slot vs hash tags** (still inside `redis-cli -c`):
+
+```text
+MSET user:42:cart a user:42:orders b
+# (error) CROSSSLOT Keys in request don't hash to the same slot
+CLUSTER KEYSLOT {user:42}:cart
+CLUSTER KEYSLOT {user:42}:orders          # same slot as the line above
+MSET {user:42}:cart a {user:42}:orders b  # OK
+```
+
+**Move slots between primaries (resharding).** Get two primaries' node IDs from `CLUSTER NODES` (the first
+column of lines marked `master`), then move 100 slots:
+
+```bash
+docker exec -it c1 redis-cli --cluster reshard <c1-ip>:6379 \
+  --cluster-from <source-node-id> --cluster-to <target-node-id> \
+  --cluster-slots 100 --cluster-yes
+docker exec -it c1 redis-cli --cluster check <c1-ip>:6379
+```
+
+<Crux label="What you should see">
+Keys are moved slot by slot; afterwards `--cluster check` shows the new slot counts per primary and all
+16384 slots still covered. The cluster kept answering throughout.
+</Crux>
+
+**Built-in failover, then a whole shard down.** Find which container owns slot 12984 (the one `-c` was
+redirected to), and stop it:
+
+```bash
+docker stop <owner-container>
+# wait ~10 s (node timeout 5 s + election)
+docker exec -it c1 redis-cli -c GET user:42:cart
+docker exec -it c1 redis-cli CLUSTER NODES
+```
+
+<Crux label="What you should see">
+The read still works: the stopped node is flagged `fail`, and its replica now appears as `master` and owns
+its slots.
+</Crux>
+
+Now stop that new primary as well — the shard has no copies left:
+
+```bash
+docker stop <its-replica-container>
+docker exec -it c1 redis-cli -c GET some-other-key
+docker exec -it c1 redis-cli CLUSTER INFO
+```
+
+<Crux label="What you should see">
+`(error) CLUSTERDOWN The cluster is down` — even for keys whose slots are on healthy nodes — and
+`cluster_state:fail` in `CLUSTER INFO`. By default, one uncovered slot range stops the whole cluster.
+Starting either container again brings it back.
+</Crux>

@@ -1,0 +1,19 @@
+---
+title: Code that read 3 keys in one request works locally but fails on the cluster. Why?
+order: 1
+---
+
+A service fetches `user:42:profile`, `user:42:cart` and `user:42:prefs` in one multi-key request. On a single
+Redis it's fine; on the cluster it fails with a cross-slot error.
+
+<Crux label="Answer">
+The three keys hash to three different slots, almost certainly owned by different primaries. A single command
+runs on one node, on one thread — it can't atomically read data that lives on other machines. So Cluster
+rejects any multi-key command whose keys aren't all in **one slot**.
+
+Fix it with a **hash tag**: name the keys `{user:42}:profile`, `{user:42}:cart`, `{user:42}:prefs`. Only
+`user:42` is hashed, so all three share a slot and the request works again.
+
+Don't over-tag: everything with the same tag lands on one node. Tag by something with many values (a user
+id), never by something with few (a country).
+</Crux>

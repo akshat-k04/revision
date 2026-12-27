@@ -1,0 +1,21 @@
+---
+title: Watched keys or a script — which for "decrement stock only if it's above zero"?
+order: 2
+---
+
+Both are correct. During a flash sale, 2,000 clients hit the same item at once. Which one holds up?
+
+<Crux label="Answer">
+**The script.**
+
+With watched keys, every client watches, reads, and commits. The first commit wins; every other client that
+read the same value finds its watched key changed and must retry. Under heavy contention most attempts fail,
+retries multiply the traffic, and latency climbs with each round.
+
+A script does the check and the decrement **inside the server** in one atomic step. There is nothing to watch and
+nothing to retry: 2,000 scripts run one after another, each taking microseconds, and the stock never goes below
+zero.
+
+Watched keys still make sense when the "decide" step needs something only your service has (a call to another
+system, complex validation) and contention is low.
+</Crux>

@@ -1,0 +1,14 @@
+---
+title: With 5 Sentinels and quorum set to 2, can 2 Sentinels fail over on their own?
+order: 2
+---
+
+Two Sentinels on one side of a network partition can't reach the primary. They meet the quorum of 2.
+
+<Crux label="Answer">
+They can **agree the primary is down** (quorum 2 is met) but they **cannot fail over**. Performing a
+failover requires a leader elected by a **majority of all Sentinels** — 3 of 5. Two can't get there.
+
+Quorum only controls how many must agree that the primary is unreachable. Majority controls who may act.
+That separation is exactly what stops a small isolated group from promoting a second primary.
+</Crux>

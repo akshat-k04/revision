@@ -1,0 +1,20 @@
+---
+title: After updating the database, why delete the cache key instead of writing the new value?
+order: 1
+---
+
+Writing the new value seems better — the next read is a hit instead of a miss. Why do most designs delete?
+
+<Crux label="Answer">
+Because **two writers can race**. Writer A sets price 100, writer B sets 120. The database applies A then B (final:
+120). But their cache updates can arrive in the other order — B's 120 first, then A's 100. Now the cache says 100
+**forever** (until the TTL), even though no request is in flight any more.
+
+A **delete** is the same whatever the order: both writers delete, the next reader loads 120 from the database.
+
+Two smaller reasons: the cached form may be expensive to build (a join, a rendered page), and deleting avoids
+building it for data nobody reads.
+
+The order matters too: **database first, then delete.** Delete first and a reader can repopulate the cache with the
+old value before your database update commits.
+</Crux>

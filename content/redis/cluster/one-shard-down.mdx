@@ -1,0 +1,21 @@
+---
+title: One primary and its only replica die. Why does the whole cluster stop answering?
+order: 3
+---
+
+The cluster has 3 primaries, each with one replica. Primary B and B′ are on two VMs that fail together. Keys
+on A and C are fine — yet every request to every node fails.
+
+<Crux label="Answer">
+B's slots now have no owner and no replica to promote. By default the cluster's rule is "serve the whole
+keyspace or nothing", so every node refuses requests until those slots are covered again. The reasoning: an
+application that silently gets errors for a third of its keys is usually worse than a clear outage.
+
+What to do:
+
+- put each primary and its replicas on **independent** machines (different hosts, racks or zones) so one
+  failure can't take a whole shard;
+- run more than one replica for important shards;
+- if partial availability really is better for you (a cache where misses are fine), switch the cluster to
+  keep serving the slots it still has.
+</Crux>

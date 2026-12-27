@@ -1,0 +1,16 @@
+---
+title: A subscriber restarted for 10 seconds. What did it miss, and can it catch up?
+order: 1
+---
+
+A service subscribes to an "order-events" pub/sub channel. It was redeployed and was disconnected for 10 seconds.
+
+<Crux label="Answer">
+**It missed every message published in those 10 seconds, and it can't catch up.** Pub/sub stores nothing: a
+publish is pushed to the connections subscribed *at that instant* and then forgotten. The publisher even got a
+reply saying how many subscribers received each message — a lower number during the gap — but nobody acted on it.
+
+If the events matter, they belong in a **stream**: the service's consumer group keeps its position, so after the
+restart it reads everything appended while it was away, and anything it had taken but not acknowledged is still in
+its pending list.
+</Crux>

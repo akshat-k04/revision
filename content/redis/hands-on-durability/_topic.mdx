@@ -1,0 +1,264 @@
+---
+title: "Hands-on: Durability"
+slug: hands-on-durability
+part: handson
+order: 21
+itemsLabel: Exercises
+oneLiner: "Restart, kill and corrupt a local Redis to see exactly what snapshots and the append-only file save — and what they don't."
+---
+
+## Setup
+
+Use a **named volume** so `/data` (where Redis keeps its files) survives the container being stopped and
+started:
+
+```bash
+docker volume create redis-data
+docker run -d --name redis -p 6379:6379 -v redis-data:/data redis:8
+docker exec -it redis redis-cli
+```
+
+Commands starting with `$` run in your shell; everything else at the `redis-cli` prompt. Clean up at the end
+with `docker rm -f redis && docker volume rm redis-data`.
+
+## 1. No persistence: a restart forgets everything
+
+Start a container with snapshots and the log both off:
+
+```bash
+$ docker rm -f redis
+$ docker run -d --name redis -p 6379:6379 -v redis-data:/data redis:8 redis-server --save "" --appendonly no
+$ docker exec -it redis redis-cli
+```
+
+```text
+SET user:1 asha
+SET user:2 ravi
+DBSIZE
+CONFIG GET save                 # empty: no snapshot rules
+```
+
+```bash
+$ docker restart redis
+$ docker exec -it redis redis-cli DBSIZE
+```
+
+<Crux label="What you should see">
+`DBSIZE` is `0` after the restart. Nothing was ever written to disk, so the restarted process starts empty —
+the cold cache from the [snapshots](/redis/snapshots) page.
+</Crux>
+
+## 2. Snapshots
+
+Start again with the default snapshot rules (no `--save ""`):
+
+```bash
+$ docker rm -f redis
+$ docker run -d --name redis -p 6379:6379 -v redis-data:/data redis:8
+$ docker exec -it redis redis-cli
+```
+
+```text
+CONFIG GET save                 # "3600 1 300 100 60 10000": changes-within-seconds rules
+SET user:1 asha
+INFO persistence                # rdb_changes_since_last_save:1, rdb_last_bgsave_status:ok
+BGSAVE                          # fork a child and save now
+LASTSAVE                        # Unix time of the last successful save
+INFO persistence                # rdb_changes_since_last_save:0
+INFO stats                      # latest_fork_usec: how long the fork froze the main thread
+```
+
+Look at the file it wrote:
+
+```bash
+$ docker exec redis ls -l /data
+```
+
+Change the rules at runtime — "save if 1 key changed in 10 seconds":
+
+```text
+CONFIG SET save "10 1"
+SET user:2 ravi
+```
+
+Wait 10 seconds, then `INFO persistence` again.
+
+<Crux label="What you should see">
+`/data/dump.rdb` exists. `rdb_changes_since_last_save` drops to `0` after each save, and with the `10 1` rule a
+save happens on its own about 10 seconds after a write. `latest_fork_usec` is tiny here (a near-empty
+dataset); on a 20 GB instance it would be hundreds of milliseconds.
+</Crux>
+
+## 3. Graceful stop vs kill
+
+With snapshot rules on, write something and **stop** the container cleanly:
+
+```text
+SET order:1 placed
+```
+
+```bash
+$ docker stop redis          # SIGTERM: Redis saves a snapshot during shutdown
+$ docker start redis
+$ docker exec -it redis redis-cli GET order:1
+```
+
+Now write and **kill** it:
+
+```text
+CONFIG SET save "3600 1"      # make sure no automatic save fires during the test
+SET order:2 placed
+```
+
+```bash
+$ docker kill redis          # SIGKILL: no chance to save
+$ docker start redis
+$ docker exec -it redis redis-cli GET order:2
+```
+
+<Crux label="What you should see">
+`order:1` survives — a clean shutdown saves a final snapshot. `order:2` is `(nil)`: the process was killed
+before any snapshot included it. That's the "everything since the last snapshot" loss.
+</Crux>
+
+## 4. A failed save stops writes
+
+Make the data directory unwritable and force a save:
+
+```bash
+$ docker exec redis chmod 555 /data
+```
+
+```text
+BGSAVE
+INFO persistence                # rdb_last_bgsave_status:err
+SET x 1                         # (error) MISCONF ... stop-writes-on-bgsave-error
+GET user:1                      # reads still work
+```
+
+```bash
+$ docker exec redis chmod 755 /data
+```
+
+```text
+BGSAVE
+SET x 1                         # OK again
+```
+
+<Crux label="What you should see">
+After the failed save, writes return a `MISCONF` error while reads keep working. When a save succeeds again,
+writes are accepted. If `BGSAVE` still succeeds after the `chmod` (the container may run Redis as root,
+which ignores permissions), fill the disk or point `CONFIG SET dir` at a read-only path instead.
+</Crux>
+
+## 5. The append-only file
+
+Turn it on at runtime:
+
+```text
+CONFIG SET appendonly yes
+CONFIG GET appendfsync          # everysec: flush every second (the default)
+CONFIG GET aof-use-rdb-preamble # yes: hybrid base
+INFO persistence                # aof_enabled:1, aof_rewrite_in_progress
+```
+
+Enabling it at runtime triggers a rewrite to create the first base file. Then look at the directory:
+
+```bash
+$ docker exec redis ls -l /data/appendonlydir
+$ docker exec redis cat /data/appendonlydir/appendonly.aof.manifest
+```
+
+Write something and read the tail of the incremental file:
+
+```text
+SET session:9 abc EX 3600
+INCR visits
+INCR visits
+```
+
+```bash
+$ docker exec redis sh -c 'tail -c 300 /data/appendonlydir/appendonly.aof.*.incr.aof'
+```
+
+<Crux label="What you should see">
+The directory holds three kinds of files: `appendonly.aof.N.base.rdb` (the base, in snapshot format because
+of the hybrid setting), `appendonly.aof.N.incr.aof` (commands since the base) and `appendonly.aof.manifest`
+listing them. The tail shows your writes in the wire format — and the `EX 3600` has become an absolute expiry
+time.
+</Crux>
+
+## 6. Rewrite (compaction)
+
+```text
+INFO persistence                # note aof_current_size / aof_base_size
+BGREWRITEAOF
+INFO persistence                # aof_rewrite_in_progress, then aof_last_bgrewrite_status:ok
+```
+
+```bash
+$ docker exec redis ls -l /data/appendonlydir
+$ docker exec redis cat /data/appendonlydir/appendonly.aof.manifest
+```
+
+<Crux label="What you should see">
+The sequence numbers in the file names go up: a new base file, a new (small) incremental file, and the
+manifest now points at them. The old files are gone. The new base contains the current dataset; your `INCR`
+lines are no longer stored as separate commands.
+</Crux>
+
+## 7. Kill with the log on
+
+```text
+SET order:3 placed
+```
+
+```bash
+$ docker kill redis
+$ docker start redis
+$ docker exec -it redis redis-cli GET order:3
+```
+
+<Crux label="What you should see">
+`order:3` survives, unlike `order:2` in exercise 3. The write was handed to the OS before the reply, and only
+the **process** died — the OS still wrote it out. (Losing up to a second needs the whole machine to lose
+power, which a container kill doesn't simulate.)
+</Crux>
+
+## 8. A truncated tail
+
+Stop Redis, chop a few bytes off the end of the incremental file, and start it again:
+
+```bash
+$ docker stop redis
+$ docker run --rm -v redis-data:/data redis:8 ls /data/appendonlydir
+$ docker run --rm -v redis-data:/data redis:8 sh -c 'truncate -s -5 /data/appendonlydir/appendonly.aof.*.incr.aof'
+$ docker start redis
+$ docker logs redis 2>&1 | tail -20
+```
+
+Check the files with the repair tool (it reads the manifest):
+
+```bash
+$ docker stop redis
+$ docker run --rm -v redis-data:/data redis:8 redis-check-aof /data/appendonlydir/appendonly.aof.manifest
+```
+
+If it reports a problem, `--fix` truncates the log at the first bad command (it asks before changing anything):
+
+```bash
+$ docker run --rm -it -v redis-data:/data redis:8 redis-check-aof --fix /data/appendonlydir/appendonly.aof.manifest
+```
+
+<Crux label="What you should see">
+Redis still starts: the log notes that the AOF was truncated and that it loaded what it could, dropping the
+incomplete last command. That's the default tolerance for a damaged **tail**. Damage in the **middle** of the
+file would stop start-up instead, and the repair tool would cut everything after it.
+</Crux>
+
+## Clean up
+
+```bash
+$ docker rm -f redis
+$ docker volume rm redis-data
+```

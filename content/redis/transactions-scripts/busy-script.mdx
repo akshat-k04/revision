@@ -1,0 +1,19 @@
+---
+title: A script has run for 8 seconds and every client gets "busy". What now?
+order: 3
+---
+
+A deploy shipped a script with a loop over a large key. Now every request gets a busy error. Can you just kill it?
+
+<Crux label="Answer">
+**It depends on whether the script has written anything yet.**
+
+- **No writes yet:** Redis allows the script to be killed. Nothing changed, so atomicity is preserved, and the
+  server goes back to normal.
+- **It has written:** killing it would leave part of its writes applied — breaking the promise that a script is
+  atomic. Redis refuses. The only way out is to shut the server down **without saving**, which throws away every
+  write since the last snapshot or log flush.
+
+Until then, the script keeps the single thread and nothing else runs. This is why scripts should do their reads
+and checks **first**, keep loops bounded by small inputs, and only write at the end.
+</Crux>

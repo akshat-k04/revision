@@ -1,0 +1,163 @@
+---
+title: Sentinel
+slug: sentinel
+part: scaling
+order: 8
+itemsLabel: Questions
+oneLiner: "A small group of watchers that agree when the primary is dead, promote a replica, and tell clients where the new primary is."
+---
+
+## The problem: replicas don't promote themselves
+
+[Replication](/redis/replication) gives you a copy of the data on another machine. It does **not** give you
+a working system when the primary dies:
+
+- the replicas keep trying to reconnect to the dead primary, and refuse writes because they're read-only;
+- every client is configured with the primary's address, and every write fails;
+- someone has to notice, pick the most up-to-date replica, promote it, point the other replicas at it, and
+  change every client's configuration.
+
+Done by hand at 3 a.m., that's minutes to hours of downtime — and an error-prone choice of which replica has
+the most data.
+
+## The solution: Sentinel
+
+**Sentinel** is a separate process (the same Redis binary in a different mode) that you run alongside your
+Redis servers — normally **three or more**, on different machines. Together they do four jobs:
+
+| Job | What it means |
+| --- | --- |
+| **Monitor** | constantly check that the primary and replicas are answering |
+| **Notify** | tell operators (or scripts) when something changes |
+| **Fail over** | when the primary is really dead, promote a replica and reconfigure the rest |
+| **Serve the address** | clients ask Sentinel "where is the primary?" instead of using a fixed address |
+
+The last job is what makes failover invisible to applications: a client is configured with the **Sentinels'**
+addresses and a name for the group, not the primary's address. After a failover, it asks again and gets the
+new primary.
+
+```text
+   Sentinel A        Sentinel B        Sentinel C        ← watch everything, talk to each other
+       │ ╲              │                 ╱ │
+       ▼   ╲            ▼               ╱   ▼
+   PRIMARY ─────▶ REPLICA 1        REPLICA 2
+       ▲
+       │  "where is the primary?" → ask a Sentinel
+    clients
+```
+
+Sentinels find each other automatically: each one periodically announces itself through the primary, and
+learns about the replicas by asking the primary.
+
+### How a failover happens
+
+<Flow title="From 'the primary isn't answering' to a new primary">
+  <Step actor="One Sentinel" title="Subjectively down">
+    A Sentinel gets no valid reply from the primary for a configured time (30 seconds by default). It marks it
+    **subjectively down** — "*I* can't reach it". That might just be this Sentinel's own network.
+    <Breaks>The timeout is too short for a primary that pauses (a slow command, a big fork): Sentinels decide it's dead while it's merely busy, and fail over needlessly.</Breaks>
+  </Step>
+  <Step actor="Sentinels" title="Objectively down">
+    It asks the other Sentinels. If at least **quorum** of them (a number you configure, e.g. 2 of 3) also
+    can't reach it, the primary is **objectively down** — "*we* agree it's unreachable".
+  </Step>
+  <Step actor="Sentinels" title="Elect a leader for this failover">
+    Only one Sentinel may perform the failover, or two could promote different replicas. The one that
+    detected the failure asks the others to vote for it in a new numbered **epoch** (a term, like in Raft).
+    Each Sentinel votes once per epoch. It needs votes from a **majority** of all Sentinels.
+    <Breaks>A majority of Sentinels is unreachable (too many down, or on the wrong side of a partition): no leader can be elected, and no failover happens — even though the primary is dead.</Breaks>
+  </Step>
+  <Step actor="Leader Sentinel" title="Pick the best replica">
+    Skip replicas that are disconnected or have been out of touch too long. Then prefer the one with the
+    lowest configured **priority** number (a priority of zero means "never promote"), then the one with the
+    **most data** (largest replication offset), then a stable tie-break.
+    <Breaks>Every replica is disqualified — all lagging or disconnected: the failover fails and is retried later.</Breaks>
+  </Step>
+  <Step actor="Leader Sentinel" title="Promote it">
+    Tell the chosen replica to stop replicating and become a primary. It starts a new history (a new
+    replication ID), remembering the old one.
+  </Step>
+  <Step actor="Leader Sentinel" title="Repoint the others">
+    Tell the remaining replicas to replicate from the new primary — a few at a time, so they aren't all busy
+    resyncing at once. Thanks to the remembered old history, they can usually continue with a partial resync.
+    The new configuration, tagged with the new epoch, spreads to every Sentinel.
+  </Step>
+  <Step actor="Sentinels" title="Clients and the old primary">
+    Clients that ask now get the new address. When the old primary comes back, the Sentinels turn it into a
+    **replica** of the new primary — it does not get its old role back.
+    <Breaks>A client caches the primary's address forever and never asks again: it keeps writing to the old primary (which now refuses writes as a replica) or to nothing.</Breaks>
+  </Step>
+</Flow>
+
+### Quorum vs majority
+
+Two different numbers, often confused:
+
+| | Quorum | Majority |
+| --- | --- | --- |
+| Decides | that the primary is down (objectively) | that a failover may proceed (electing the leader) |
+| Value | you configure it | always more than half of **all** known Sentinels |
+| Example with 5 Sentinels, quorum 2 | 2 must agree it's down | 3 must vote for the leader |
+
+So a low quorum makes failure **detection** more sensitive, but it can never let a minority of Sentinels
+**perform** a failover on its own.
+
+### Why at least three, on separate machines
+
+- **Two Sentinels** can't survive losing one: the survivor is 1 of 2, not a majority, so it can never
+  authorise a failover. Two gives detection without action.
+- **Three** survive one loss (2 of 3 is a majority). **Five** survive two.
+- **On separate machines.** A Sentinel on the same machine as the primary dies with it. The point is
+  independent views of the network.
+
+## The disadvantages
+
+**Writes are unavailable during failover.** Detection (the configured timeout) plus election and promotion
+takes seconds to tens of seconds. Writes fail during that window; clients must retry.
+
+**Writes can still be lost.** Sentinel promotes the replica with the most data, but replication is
+asynchronous — anything the old primary acknowledged and hadn't yet sent is gone
+(see [replication](/redis/replication#the-disadvantages)).
+
+**Split brain during a partition.** The worst case is not a crash but a network split:
+
+<Sequence title="Partition: two primaries at once" actors="Client 1, Old primary, Sentinels + Replica, Client 2">
+  <Event tone="bad">network splits: Old primary and Client 1 cut off from everyone else</Event>
+  <Msg from="Sentinels + Replica" to="Sentinels + Replica">majority: primary is down → promote the replica</Msg>
+  <Msg from="Client 2" to="Sentinels + Replica">write: x = 2 (to the new primary)</Msg>
+  <Msg from="Client 1" to="Old primary">write: x = 1 (old primary still accepts)</Msg>
+  <Msg from="Old primary" to="Client 1" reply>OK</Msg>
+  <Event tone="info">partition heals</Event>
+  <Msg from="Sentinels + Replica" to="Old primary">become a replica of the new primary</Msg>
+  <Event at="Old primary" tone="bad">resyncs, discarding x = 1</Event>
+</Sequence>
+
+Client 1 was told "OK" for writes that are thrown away when the old primary rejoins as a replica. The
+defence is the replication setting **"refuse writes unless N replicas are recent"**: cut off from its
+replicas, the old primary starts rejecting writes after a few seconds, so the damage is bounded to those few
+seconds instead of the whole partition.
+
+**Clients must support it.** A client library has to know how to ask Sentinels for the primary and to
+re-ask after a failover or connection error. A plain client with a hard-coded address gets none of this.
+
+## The added complexity
+
+- **More processes.** Three or more Sentinels to deploy, monitor and keep on separate failure domains.
+- **Configuration that rewrites itself.** Sentinels persist what they learn (the current primary, other
+  Sentinels, the epoch) into their own config files. Those files must be writable, and hand edits can be
+  overwritten.
+- **Tuning trade-off.** A short detection timeout means faster failover but more false ones (each costing a
+  resync and lost writes); a long one means longer outages.
+- **Still one primary.** Sentinel fixes availability, not size. All writes and all data still go through one
+  primary — which is the [next page's](/redis/cluster) problem.
+
+## Where it goes wrong
+
+| What happens | Why | You see | Protection |
+| --- | --- | --- | --- |
+| **No failover although the primary is dead** | fewer than a majority of Sentinels reachable | writes fail until a human acts | 3+ Sentinels on separate machines |
+| **Needless failovers** | detection timeout too short for a primary that pauses | primary flips back and forth, repeated resyncs | tune the timeout; avoid blocking commands |
+| **Writes lost after a partition** | old primary kept accepting writes while isolated | writes vanish when it rejoins | "refuse writes unless replicas are recent" |
+| **Acknowledged writes lost on crash** | async replication | the last moments before the crash missing | accept for caches; "wait for N replicas" on critical writes |
+| **Clients stuck on the old primary** | cached address, no Sentinel support | read-only errors or timeouts after failover | Sentinel-aware client; re-ask on errors |
+| **No replica eligible** | every replica lagging or marked never-promote | failover fails, retried | keep replicas healthy; check priorities |

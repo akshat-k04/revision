@@ -1,0 +1,24 @@
+---
+title: If the append-only file loses less, why keep snapshots at all?
+order: 3
+---
+
+The log loses about a second; snapshots lose minutes. Why does the recommended setup still involve
+snapshot-format data?
+
+<Crux label="Answer">
+Because the two are good at different things:
+
+| | Snapshot | Command log |
+| --- | --- | --- |
+| Loss on crash | minutes | about a second |
+| Restart speed | fast — load bytes | slow — re-execute every command |
+| File size | compact | grows until rewritten |
+| As a backup to copy around | one tidy file | a directory of parts |
+
+The **hybrid** format takes the best of both: when the log is rewritten, its base is written as a
+**snapshot**, and only writes since then are kept as commands. A restart loads the snapshot base quickly and
+replays a short tail, and loss is still bounded by the log's flush policy.
+
+Separate snapshot files remain useful as **backups** — a single file you can archive or copy off the machine.
+</Crux>

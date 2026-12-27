@@ -1,0 +1,19 @@
+---
+title: How can two clients hold the same Redis lock with a correct implementation?
+order: 2
+---
+
+Atomic acquire with an expiry, random token, atomic release, a renewal watchdog. Is overlap now impossible?
+
+<Crux label="Answer">
+No. The lock is a **lease**, and the holder can be **paused** longer than the lease: a stop-the-world GC, the VM
+suspended, memory swapped out, a network partition. The renewal timer is paused with it. The key expires, B
+acquires, then A resumes in the middle of its work and keeps writing — it can't know, because even a check right
+before writing can be followed by another pause.
+
+Failover adds a second path: the primary confirms the lock and dies before replicating it.
+
+The fix is at the **resource**: a fencing token that only increases, sent with every write, with the resource
+rejecting anything lower than the highest it has seen. Without that, a Redis lock is an efficiency tool, not a
+correctness guarantee.
+</Crux>

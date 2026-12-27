@@ -75,12 +75,14 @@ export function Step({ actor, title, children, n, last }: StepProps) {
 /** "What can go wrong at this hop" — sits inside a <Step>. */
 export function Breaks({ children }: { children: ReactNode }) {
   return (
-    <div className="mt-2 rounded-md border border-pitfall-border bg-pitfall-bg px-3 py-1.5">
-      <span className="font-mono text-[10px] font-semibold tracking-[0.08em] text-pitfall uppercase">
+    // Spans, not divs: MDX often folds <Breaks> into the step's paragraph, and a <div> inside a <p> is
+    // invalid HTML that breaks hydration.
+    <span className="mt-2 block rounded-md border border-pitfall-border bg-pitfall-bg px-3 py-1.5">
+      <span className="block font-mono text-[10px] font-semibold tracking-[0.08em] text-pitfall uppercase">
         Breaks here
       </span>
-      <div className="[&_p]:my-0.5">{children}</div>
-    </div>
+      <span className="block [&_p]:my-0.5">{children}</span>
+    </span>
   );
 }
 

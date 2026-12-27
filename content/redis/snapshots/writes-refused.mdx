@@ -1,0 +1,22 @@
+---
+title: Why does Redis refuse writes after a failed background save?
+order: 3
+---
+
+The disk filled up, a snapshot failed, and suddenly every write returns an error while reads still work.
+Isn't stopping writes an overreaction to a backup failing?
+
+<Crux label="Answer">
+It's deliberate. Without it, a failed save is **silent**: clients keep getting "OK", the server looks
+healthy, and the file on disk quietly grows older. You find out only when a restart brings back data from
+three days ago.
+
+Refusing writes makes the failure **impossible to miss** — at the cost of an outage for writers. Reads
+continue, and writes resume automatically as soon as a save succeeds again.
+
+The trade-off depends on the role:
+
+- **Redis holds data that matters** — keep the default. Better a loud failure now than silent data loss later.
+- **Redis is a disposable cache** — you can turn the behaviour off and keep accepting writes, but then you
+  must alert on the last save's status yourself.
+</Crux>

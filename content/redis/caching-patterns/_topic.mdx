@@ -1,0 +1,214 @@
+---
+title: Caching Patterns
+slug: caching-patterns
+part: patterns
+order: 12
+itemsLabel: Questions
+oneLiner: "Putting Redis in front of a database is easy. Keeping it correct, and keeping the database alive when the cache misses, is the actual work."
+---
+
+## Where this starts
+
+The database is the source of truth, but too slow (or too expensive) to serve every read. Redis holds copies of
+hot data so most reads never reach the database. Two questions decide every design here:
+
+- **Who fills the cache, and when?** (the read path)
+- **What happens to the cached copy when the data changes?** (the write path)
+
+Every pattern below answers those, and every answer leaves a gap that the next section deals with.
+
+## Cache-aside (lazy loading)
+
+### The problem
+
+You want reads served from Redis without changing the database or caching data nobody reads.
+
+### The solution
+
+The **application** manages the cache; Redis and the database never talk to each other.
+
+<Flow title="Cache-aside read">
+  <Step actor="App" title="Look in Redis">
+    Hit → return it. Done, without touching the database.
+    <Breaks>Redis is down or slow: every read must fall through to the database — which was sized for the 5% of reads that miss, not 100%.</Breaks>
+  </Step>
+  <Step actor="App" title="Miss: read the database">
+    <Breaks>A popular key just expired and thousands of requests miss at once: all of them query the database for the same row (a stampede, below).</Breaks>
+  </Step>
+  <Step actor="App" title="Write the value into Redis, with a TTL">
+    The next reader hits.
+    <Breaks>The data changed in the database between this read and this write: a stale value is now cached (the race below).</Breaks>
+  </Step>
+</Flow>
+
+On a **write**: update the database, then **delete** the cached key. The next read misses and reloads the fresh
+value.
+
+**Why delete rather than update the cache?**
+
+- Two concurrent writers can update the database in one order and the cache in the other, leaving the cache
+  permanently holding the older value. Deleting is the same no matter the order.
+- The cached value may be expensive to compute (a join, a rendered page); deleting is cheap and recomputes only
+  if someone reads it.
+
+**Why update the database first, then delete?** Delete first, and a reader can miss, load the **old** value from
+the database before your update commits, and put it back in the cache — where it stays until the TTL.
+
+### The disadvantages
+
+Even "update, then delete" has a race, just a narrow one:
+
+<Sequence title="The remaining stale-cache race" actors="Reader, Redis, Database, Writer">
+  <Msg from="Reader" to="Redis">get product:7</Msg>
+  <Msg from="Redis" to="Reader" reply>miss</Msg>
+  <Msg from="Reader" to="Database">read product:7</Msg>
+  <Msg from="Database" to="Reader" reply>price 100 (old)</Msg>
+  <Msg from="Writer" to="Database">update price = 120</Msg>
+  <Msg from="Writer" to="Redis">delete product:7</Msg>
+  <Msg from="Reader" to="Redis">set product:7 = 100 (stale!)</Msg>
+  <Event tone="bad">cache says 100, database says 120, until the TTL expires</Event>
+</Sequence>
+
+It needs a slow reader whose database read finished before the write but whose cache write landed after the
+delete — rare, but real under load.
+
+- **The TTL is your bound on staleness.** Every cached key gets one, so any wrong value heals itself.
+- **Delayed double delete** narrows it further: delete after the write, and again a short moment later (longer
+  than a typical read-and-fill), catching the late stale fill.
+- **First read after every change is slow** — a miss by design.
+
+## Other ways to fill and update
+
+### The problem cache-aside leaves
+
+Every service repeats the same read-miss-fill and update-delete logic, and the write path has that race.
+
+### The solutions and what they cost
+
+| Pattern | How it works | Gains | Costs |
+| --- | --- | --- | --- |
+| **Read-through** | the app only talks to a cache layer, which loads from the database on a miss | caching logic in one place | needs a cache layer that knows the database; same staleness questions |
+| **Write-through** | every write goes to the cache and the database together, synchronously | cache is always fresh for written keys | every write pays both latencies; caches data that may never be read |
+| **Write-behind** | writes go to the cache; the database is updated later, in batches | very fast writes; absorbs write bursts | data **only in Redis** until flushed — a Redis crash loses acknowledged writes |
+| **Refresh-ahead** | popular keys are reloaded before they expire | hot keys never miss | wasted work for keys that won't be read again |
+
+Redis itself provides none of these as a feature; they're patterns in your code or in a library around it.
+Cache-aside with TTLs stays the default because it fails safest: if Redis disappears, the database still has
+everything.
+
+## Problems at scale
+
+### Stampede (thundering herd)
+
+**The problem.** A key read 10,000 times a second expires. In the next few milliseconds, thousands of requests
+miss and all run the same expensive database query.
+
+**The solutions.**
+
+- **Single-flight:** the first request to miss takes a short-lived lock key (only one client can create it); it
+  reloads the value, while the others wait briefly and retry the cache, or serve a stale copy.
+- **Refresh early:** refresh a key *before* it expires — either a background job for known-hot keys, or
+  probabilistically, where each reader near the end of the TTL has a small, growing chance of refreshing it.
+- **Serve stale:** keep the old value past its soft expiry while one request refreshes it.
+
+**The cost:** extra moving parts (lock keys with their own TTL, a refresh path), and with "serve stale",
+knowingly returning old data.
+
+### Penetration: keys that don't exist
+
+**The problem.** Requests for ids that don't exist — a bug, a crawler, an attacker — always miss the cache
+(there's nothing to cache) and always hit the database.
+
+**The solutions.**
+
+- **Cache the miss:** store a "not found" marker with a short TTL.
+- **Bloom filter:** keep a compact probabilistic set of every id that exists (Redis 8 includes one). "Definitely
+  not present" means don't even ask the database.
+
+**The cost:** "not found" markers must be deleted when the item is created, or it stays invisible until the marker
+expires; a Bloom filter has false positives and must be kept in sync with the database.
+
+### Avalanche: many misses at once
+
+**The problem.** Either a huge set of keys expires together (they were all loaded at startup with the same TTL), or
+Redis itself goes down. Either way, the database suddenly receives the full read load.
+
+**The solutions.**
+
+- **Jitter:** add a random spread to every TTL, so keys loaded together expire apart.
+- **High availability for Redis:** replicas and automatic failover (see [Sentinel](/redis/sentinel)).
+- **Protect the database:** a circuit breaker or rate limit on the fallback path, and serving degraded responses,
+  so a cache outage doesn't become a database outage.
+- **Warm-up:** pre-load hot keys before sending traffic to a fresh cache.
+
+**The cost:** jitter makes expiry less predictable; protection means some requests fail on purpose.
+
+### Hot key
+
+**The problem.** One key gets a large share of all traffic — a celebrity's profile, a flash-sale item. A key lives
+on one node, so in a [cluster](/redis/cluster) that one node saturates (CPU or network) while the others idle.
+
+**The solutions.**
+
+- **Local in-process cache** in each app instance for a second or two — most reads never leave the app.
+- **Copies of the key:** store it as several keys with a suffix (product:7#1 … #8), which hash to different nodes;
+  readers pick a random copy.
+
+**The cost:** local caches are stale for their lifetime and multiply memory per app instance; copies must all be
+updated or deleted on every change.
+
+### Big values
+
+A cached value of megabytes (a full catalog page, a huge list) costs network on every read and blocks the
+[single thread](/redis/architecture) while it's written into a reply. Split it, compress it, or cache smaller
+pieces that are actually needed.
+
+## Keeping the cache consistent with the database
+
+### The problem
+
+Deleting the cache key in application code after every write means every code path that writes must remember to —
+including batch jobs, admin tools, and other services writing the same tables. One missed path leaves stale data
+until the TTL.
+
+### The solution: invalidate from the database's change stream
+
+Read the database's change log (change data capture — e.g. the MySQL binlog, Postgres logical replication, MongoDB
+change streams), and delete the matching cache keys for every committed change. Every write, from any source,
+invalidates the cache — after it has committed.
+
+### The cost
+
+A pipeline to run and monitor, a lag of milliseconds to seconds before invalidation, and a mapping from rows to
+cache keys that must be kept up to date.
+
+## Client-side caching
+
+### The problem
+
+Even a cache hit costs a network round trip. For extremely hot keys, apps want the value in their own memory — but
+then how do they know when it changes?
+
+### The solution
+
+Since Redis 6, a client can ask the server to **track** the keys it reads. When one of those keys changes, Redis
+sends that client an **invalidation message**, and the client drops its local copy. Reads hit local memory; Redis
+does the bookkeeping of who has what.
+
+### The cost
+
+Redis spends memory remembering which client read which key (or you use a coarser prefix-based mode, which sends
+more invalidations). Invalidations are lossy if the connection drops, so a client must flush its whole local cache
+on reconnect.
+
+## Where it goes wrong
+
+| What happens | Why | You see | Protection |
+| --- | --- | --- | --- |
+| **Stale value for a long time** | race between a slow reader's fill and a writer's delete; or a write path that forgot to delete | old data until TTL | TTL on every key; delayed double delete; CDC invalidation |
+| **Database spike when a hot key expires** | stampede | latency spike on that endpoint; database CPU jump | single-flight; refresh early; serve stale |
+| **Database hammered by unknown ids** | penetration | high miss rate, many "not found" queries | cache misses briefly; Bloom filter |
+| **Database down after Redis restart** | avalanche: everything misses at once | cascading outage | warm-up; HA Redis; circuit breaker on the fallback |
+| **One cluster node at 100%** | hot key | uneven node load | local cache; key copies |
+| **Writes lost** | write-behind and Redis crashed before flushing | missing data | don't use write-behind for data you can't lose |
+| **New item invisible after creation** | a cached "not found" marker | 404 for a minute after creating | delete the marker on create; very short TTL |

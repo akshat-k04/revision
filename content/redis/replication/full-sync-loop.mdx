@@ -1,0 +1,21 @@
+---
+title: A replica keeps doing full syncs and never catches up. What's going on?
+order: 2
+---
+
+Every few minutes the primary forks, the replica downloads a 20 GB snapshot, loads it — and the logs show
+another full sync starting.
+
+<Crux label="Answer">
+Two limits are usually involved, both sized for small data:
+
+- **The replica's output buffer on the primary.** While the snapshot is produced and transferred, every new
+  write is buffered for this replica. With 20 GB to move and a busy primary, that buffer passes its limit,
+  the primary disconnects the replica, and the sync starts over — with an even bigger snapshot to send.
+- **The backlog.** If the replica was down longer than the backlog covers, it can't do a partial resync and
+  must do a full one. If the full one takes longer than the backlog covers, it falls out again.
+
+Raise both to cover the real sync time × write rate, use diskless transfer to shorten it, and check the
+network between the two machines. Each failed attempt also costs the primary a fork, so the loop hurts
+everyone.
+</Crux>

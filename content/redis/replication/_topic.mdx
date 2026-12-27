@@ -1,0 +1,197 @@
+---
+title: Replication
+slug: replication
+part: scaling
+order: 7
+itemsLabel: Questions
+oneLiner: "The primary streams every write to copies on other machines. Copies survive a dead box — but they are always a little behind."
+---
+
+## The problem: everything lives on one machine
+
+Basic Redis is one process on one machine. [Durability](/redis/snapshots) protects the data from a
+**restart** — but not from the machine itself:
+
+- **The machine dies** (hardware, kernel panic, the cloud reclaims it). Redis is down until someone builds a
+  new one, and the data files may have died with the disk.
+- **Reads outgrow one machine.** Even at microseconds per command, one primary's single
+  [execution thread](/redis/architecture) has a ceiling, and a read-heavy cache can hit it.
+- **Even the snapshot is heavy.** Forking and writing a snapshot every few minutes adds latency spikes and
+  memory pressure to the one machine that is serving traffic.
+
+All three need **the same data on another machine**.
+
+## The solution: a primary that streams its writes
+
+One server is the **primary**; any number of others are **replicas** of it. The idea is simple:
+
+- the primary keeps executing commands exactly as before;
+- **every change** it makes is also sent, in order, down a long-lived connection to each replica — the same
+  stream the [life of a request](/redis/architecture#life-of-one-request) showed being "copied outwards";
+- each replica applies those changes in the same order, so it ends up with the same data;
+- replicas are **read-only**. Only the primary accepts writes, so there is exactly one order of changes and
+  no conflicts to resolve.
+
+```text
+            writes
+ clients ───────────▶  PRIMARY ── change stream ──▶ REPLICA 1   ◀── reads
+                         │                                       
+                         └────── change stream ──▶ REPLICA 2   ◀── reads
+```
+
+What this buys:
+
+- **A warm standby.** If the primary dies, a replica already has (almost) all the data. Promoting it takes
+  seconds, not a rebuild. (Who does the promoting is the [next page](/redis/sentinel).)
+- **Read scaling.** Reads that can tolerate slightly old data go to replicas.
+- **Offloading.** Snapshots and backups can be taken on a replica, keeping the fork off the primary.
+
+### How a replica joins: full synchronization
+
+A new replica has nothing. Streaming "changes from now on" isn't enough — it also needs **everything that
+already exists**.
+
+<Flow title="A new replica, from empty to in sync">
+  <Step actor="Replica" title="Connect and ask to sync">
+    It connects to the primary like a client and says: "I have nothing — send me everything."
+  </Step>
+  <Step actor="Primary" title="Start a snapshot, and start buffering">
+    The primary forks a child to produce a [snapshot](/redis/snapshots) of the whole dataset. From this
+    instant, every new write is **also** kept in a buffer for this replica, so nothing that happens during
+    the snapshot is missed.
+    <Breaks>The fork pauses the primary briefly and, under heavy writes, nearly doubles its memory while the snapshot is written. A big dataset makes this the most expensive moment in replication.</Breaks>
+  </Step>
+  <Step actor="Primary → Replica" title="Transfer the snapshot">
+    The snapshot is sent over the network — either written to disk first and then sent, or (**diskless**)
+    streamed from the child straight to the socket, which avoids a slow disk.
+    <Breaks>The transfer takes too long, or the buffered writes for this replica outgrow their limit: the primary drops the replica, and the whole sync starts again from the beginning.</Breaks>
+  </Step>
+  <Step actor="Replica" title="Load the snapshot">
+    The replica throws away whatever it had and loads the snapshot into memory.
+    <Breaks>While loading, the replica can't serve normal reads (or serves its old data, if configured to) — a replica restarting under load is a replica that isn't helping.</Breaks>
+  </Step>
+  <Step actor="Primary → Replica" title="Replay the buffered writes, then stream live">
+    The writes buffered since the fork are sent, and then the connection simply carries every new change as
+    it happens. The replica is in sync.
+  </Step>
+</Flow>
+
+<Sequence title="Full sync" actors="Replica, Primary, Child">
+  <Msg from="Replica" to="Primary">sync: I have nothing</Msg>
+  <Msg from="Primary" to="Child">fork: write a snapshot</Msg>
+  <Event at="Primary" tone="info">keeps serving; buffers new writes for this replica</Event>
+  <Msg from="Child" to="Replica">snapshot bytes</Msg>
+  <Msg from="Replica" to="Replica">discard old data, load snapshot</Msg>
+  <Msg from="Primary" to="Replica">buffered writes</Msg>
+  <Msg from="Primary" to="Replica">live change stream…</Msg>
+</Sequence>
+
+### Keeping position: replication ID and offset
+
+A network blip shouldn't cost a whole new full sync. To resume, both sides must agree **where** the replica
+got to. Two numbers do it:
+
+- **Replication ID** — a random identifier for "this particular history of the data". A primary gets a new
+  one when it starts with a fresh history.
+- **Offset** — how many bytes of the change stream have been produced (on the primary) or applied (on a
+  replica). Every byte of the stream advances it.
+
+The pair *(replication ID, offset)* names an exact point in history. Replicas also tell the primary their
+offset about once a second, which is how the primary knows how far behind each one is.
+
+### Resuming after a short disconnect: the backlog
+
+The primary keeps the most recent part of the change stream in a fixed-size ring buffer — the **backlog** —
+regardless of whether any replica is disconnected.
+
+<Flow title="A replica reconnects after 20 seconds">
+  <Step actor="Replica" title="Reconnect and say where it was">
+    "I'm on history X, and I have everything up to offset 1,000,000."
+  </Step>
+  <Step actor="Primary" title="Can it continue from there?">
+    Same history, and offset 1,000,000 is still inside the backlog → yes.
+    <Breaks>Different history, or the replica's offset has already fallen out of the backlog (it was gone too long, or too many writes happened): the primary falls back to a **full sync** — fork, snapshot, transfer.</Breaks>
+  </Step>
+  <Step actor="Primary → Replica" title="Send only what was missed">
+    The bytes from 1,000,000 onwards come out of the backlog, then the live stream continues. Milliseconds,
+    not minutes.
+  </Step>
+</Flow>
+
+<Sequence title="Partial resync" actors="Replica, Primary">
+  <Event at="Replica" tone="bad">network drops for 20 s</Event>
+  <Msg from="Replica" to="Primary">continue: history X, offset 1,000,000</Msg>
+  <Msg from="Primary" to="Replica" reply>ok, continuing</Msg>
+  <Msg from="Primary" to="Replica">bytes 1,000,000 … now (from the backlog)</Msg>
+  <Msg from="Primary" to="Replica">live change stream…</Msg>
+</Sequence>
+
+### Surviving a failover: the second replication ID
+
+When a replica is promoted to primary, it starts a **new** replication ID — it is now the author of a new
+history. But it also remembers the **old** ID and the offset at which it took over. So when the other
+replicas reconnect to it and say "I'm on the old history, offset N", the new primary recognises that history
+as its own past and can continue them with a partial resync instead of a full one. Without this, every
+failover would trigger a full sync of every replica at the worst possible moment.
+
+## The disadvantages
+
+**Replication is asynchronous.** The primary replies to the client as soon as it has executed the write;
+it does not wait for any replica. That's what keeps Redis fast, and it has a direct consequence:
+
+<Sequence title="An acknowledged write that disappears" actors="Client, Primary, Replica">
+  <Msg from="Client" to="Primary">write: balance = 90</Msg>
+  <Msg from="Primary" to="Client" reply>OK</Msg>
+  <Msg from="Primary" to="Replica" lost>balance = 90</Msg>
+  <Event at="Primary" tone="bad">primary dies</Event>
+  <Event at="Replica" tone="info">promoted — still has balance = 100</Event>
+</Sequence>
+
+The client was told "OK", yet the write is gone. How much can be lost is however much the replicas were
+behind at the moment of the crash — usually milliseconds of writes, more under load or a slow network.
+
+**Replicas are behind, so their reads can be stale.** Write to the primary, read from a replica immediately,
+and you may not see your own write. Anything that needs "read what I just wrote" must read from the primary.
+
+**A full sync is expensive and can loop.** It costs a fork, a big network transfer and a replica that can't
+serve while loading. Worse, if the backlog is too small for the replica's downtime, or the replica's output
+buffer limit is too small for the writes that pile up *during* the snapshot transfer, the sync fails and
+restarts — and fails again, indefinitely.
+
+**More memory and machines.** Every replica holds the full dataset. Replication adds availability and read
+capacity, not storage capacity.
+
+## The added complexity
+
+**"Wait until N replicas have it."** A client can ask, after its writes, to block until N replicas have
+acknowledged them (or a timeout passes). This narrows the loss window for that one client's important
+writes. It is not a transaction: on timeout the write is still on the primary, and a failover can still
+promote a replica that didn't get it.
+
+**"Refuse writes unless N replicas are recent."** The primary can be told to reject writes when fewer than
+N replicas are connected and have acknowledged within the last few seconds. This doesn't make writes safe,
+but it **bounds** how much a primary can accept while its replicas are cut off — the key defence against
+split brain on the [next page](/redis/sentinel).
+
+**Replicas of replicas.** A replica can itself have replicas, forming a chain. That takes the fan-out load
+off the primary, but the end of the chain is further behind.
+
+**The empty-primary trap.** A primary with persistence **off** that restarts (say, auto-restarted by a
+supervisor) comes back **empty** — and its replicas dutifully sync from it and delete everything they had.
+Replication copies mistakes as faithfully as data. Either keep persistence on the primary, or never let it
+restart automatically without failing over first.
+
+**Expiry and eviction are the primary's decisions.** Replicas don't expire or evict on their own; they wait
+for the primary to send the delete (see [expiry and eviction](/redis/expiry-eviction)). A replica with less
+memory than its primary can run out of RAM first.
+
+## Where it goes wrong
+
+| What happens | Why | You see | Protection |
+| --- | --- | --- | --- |
+| **Acknowledged writes missing after failover** | async replication; primary died before replicas got them | data from the last moments before the crash is gone | "wait for N replicas" on critical writes; accept it for a cache |
+| **Stale reads** | replica lag | a user doesn't see their own update | read-your-writes from the primary |
+| **Full sync over and over** | backlog too small, or replica output buffer limit hit during sync | replicas never catch up; repeated forks on the primary | larger backlog; larger replica buffer limit |
+| **Replicas wiped** | primary with no persistence restarted empty | every node empty | persistence on, or no auto-restart |
+| **Latency spikes on the primary** | forks for replica syncs and snapshots | periodic latency blips | snapshots on replicas; diskless sync; RAM headroom |
+| **Replica out of memory** | smaller than the primary | replica crashes or loops on sync | replicas at least as large as the primary |

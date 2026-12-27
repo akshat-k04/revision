@@ -1,0 +1,20 @@
+---
+title: One command in a Redis transaction failed. Were the others undone?
+order: 1
+---
+
+A transaction queues three commands: set a field, increment a counter, append to a list. The counter key
+accidentally holds text, so the increment fails. What state is the data in?
+
+<Crux label="Answer">
+**The other two commands ran and stay applied.** Redis transactions guarantee that the queued commands run
+together with nothing interleaved — not that they all succeed or all fail. A command that fails **while
+running** returns an error in its slot of the reply list, and execution continues.
+
+Only errors detected **while queueing** — an unknown command or the wrong number of arguments — make Redis
+refuse the whole transaction at commit time.
+
+The reasoning: a type mismatch is a bug in your code, not a runtime condition, and rollback would need an undo
+log on every command. So if your logic needs "all or nothing" based on data, check the data first (watched keys)
+or do it in a script that validates before writing anything.
+</Crux>

@@ -1,0 +1,234 @@
+---
+title: Transactions and Scripts
+slug: transactions-scripts
+part: patterns
+order: 10
+itemsLabel: Questions
+oneLiner: "Every command is atomic; a sequence of them isn't. Pipelines, transactions, optimistic locking and scripts each close part of that gap — and open a new one."
+---
+
+## Where this starts
+
+The [single thread](/redis/architecture) gives one guarantee: **each command runs start to finish with nothing
+in between**. That covers a lot — an increment, adding to a set, moving an item between lists are all one
+command.
+
+But real logic is often several steps: *read the balance, check it covers the price, subtract it, record the
+order*. Each step is atomic; the **sequence** is not. Another client's command can land between any two of
+them. This page is the chain of tools Redis offers for that, each one fixing the previous one's weakness.
+
+```text
+one command          atomic, but only one step
+  └─ pipelining      many steps, one round trip — not atomic
+       └─ transaction        many steps run as one block — but can't decide based on a read
+            └─ optimistic locking   read, decide, then commit only if nothing changed — retries under contention
+                 └─ server-side script   read + decide + write inside the server, atomically — blocks everyone while it runs
+                      └─ function        a script stored and versioned in the server, like a stored procedure
+```
+
+## Step 0: the problem with a sequence of commands
+
+Two clients each want to add 1 to a value stored as part of an object, and there's no single command for
+their exact logic, so each does *read → compute → write*:
+
+<Sequence title="Lost update" actors="Client A, Redis, Client B">
+  <Msg from="Client A" to="Redis">read stock of sku-17</Msg>
+  <Msg from="Redis" to="Client A" reply>5</Msg>
+  <Msg from="Client B" to="Redis">read stock of sku-17</Msg>
+  <Msg from="Redis" to="Client B" reply>5</Msg>
+  <Msg from="Client A" to="Redis">write stock = 4</Msg>
+  <Msg from="Client B" to="Redis">write stock = 4</Msg>
+  <Event tone="bad">two items sold, stock only dropped by one</Event>
+</Sequence>
+
+Two separate problems hide here:
+
+- **Interleaving** — another client's command lands between my read and my write.
+- **Round trips** — every step waits a full network round trip (often 0.2–1 ms), while Redis itself needs a
+  few microseconds per command. Ten sequential steps cost ten round trips.
+
+## Pipelining
+
+### The problem
+
+A batch job writes 100,000 keys. One request at a time, each waits for its reply before the next is sent:
+100,000 round trips. At 0.5 ms each, that's 50 seconds — almost all of it waiting on the network.
+
+### The solution
+
+Send many commands **without waiting for each reply**, then read all the replies at the end. The client
+writes them into the socket back to back; Redis reads them from its query buffer, runs them one after another
+and queues the replies; the client collects them in order. One round trip for the whole batch, plus fewer
+system calls on both sides — often a 5–10× throughput gain.
+
+### The disadvantages
+
+- **Not atomic.** Pipelining is purely a network optimisation. Other clients' commands can interleave between
+  pipelined commands, and if command 3 fails, commands 1, 2, 4 and 5 still run.
+- **Can't use one reply in the next command.** All commands are sent before any reply comes back, so step 2
+  can't depend on step 1's answer.
+- **Replies pile up.** Redis buffers every reply until the client reads them. A giant pipeline of large replies
+  grows the client's output buffer — send big batches in chunks.
+
+The interleaving is the same problem as before, so the next tool targets it.
+
+## Transactions
+
+### The problem
+
+You want a group of writes to happen **together, with nothing else in between** — debit one account, credit
+another, append to the audit list. Pipelining doesn't promise that.
+
+### The solution
+
+A transaction has three phases:
+
+<Flow title="A transaction">
+  <Step actor="Client" title="Start a transaction">
+    The connection switches into "queueing" mode.
+  </Step>
+  <Step actor="Redis" title="Queue each command instead of running it">
+    Each command is checked (does it exist, right number of arguments) and **queued**, and the client gets
+    "queued" back. Nothing touches the data yet.
+    <Breaks>A queued command is malformed — unknown command, wrong argument count. Redis remembers the error, and the whole transaction will be refused at commit time.</Breaks>
+  </Step>
+  <Step actor="Redis" title="Commit: run the whole queue as one block">
+    All queued commands run back to back on the single thread. No other client's command can run in the
+    middle. The replies come back together as one list.
+    <Breaks>A command fails while running — for example, an increment on a value that isn't a number. That command returns an error **and the others still run**. Nothing is undone.</Breaks>
+  </Step>
+</Flow>
+
+(The client can also discard the queue instead of committing.)
+
+**Why no rollback?** Redis's answer is that runtime errors in a transaction are programming errors — using the
+wrong type on a key — which tests should catch, not conditions that happen in production. Supporting rollback
+would need an undo log for every command type, slowing down every transaction to handle a bug. So a Redis
+transaction is "all-or-nothing **execution**" (nothing interleaves), not "all-or-nothing **effect**".
+
+### The disadvantages
+
+- **No rollback** of commands that already ran, as above.
+- **You can't decide based on data.** The commands are only queued; their results arrive at the very end. "Read
+  the stock, and only subtract if it's above zero" can't be written inside a transaction — the read result
+  doesn't exist until everything has already run.
+
+So for read-then-decide logic, the read must happen **before** the transaction — and then the data might change
+between the read and the commit. That's the next problem.
+
+## Optimistic locking: watched keys
+
+### The problem
+
+You read the stock (5), decide in your service that a sale is allowed, then commit a transaction setting it to
+4. Between your read and your commit, another client sells one too. Your transaction runs anyway and writes 4.
+Lost update again.
+
+### The solution
+
+Before reading, the client **watches** the keys it depends on. Then: read, decide, start a transaction, queue
+the writes, commit. At commit time Redis checks whether **any watched key was modified** since the watch began
+(by anyone else, or because it expired). If so, the transaction is **not run** at all and the client is told it
+was aborted. The client then starts over.
+
+<Sequence title="Watched key changed: commit refused" actors="Client A, Redis, Client B">
+  <Msg from="Client A" to="Redis">watch stock:sku-17</Msg>
+  <Msg from="Client A" to="Redis">read stock:sku-17</Msg>
+  <Msg from="Redis" to="Client A" reply>5</Msg>
+  <Msg from="Client B" to="Redis">set stock:sku-17 = 4 (B sold one)</Msg>
+  <Msg from="Client A" to="Redis">start transaction; queue "set stock = 4"</Msg>
+  <Msg from="Client A" to="Redis">commit</Msg>
+  <Msg from="Redis" to="Client A" reply fail>aborted — a watched key changed</Msg>
+  <Event at="Client A" tone="info">retry: watch, read 4, set 3, commit → OK</Event>
+</Sequence>
+
+It's called **optimistic** because nobody is blocked: you assume no conflict, and only pay (with a retry) when
+one actually happens. It's the same idea as compare-and-set.
+
+### The disadvantages
+
+- **Retries under contention.** On a hot key — the last item in a flash sale — many clients watch, almost all
+  fail, retry, fail again. Throughput collapses into retry traffic.
+- **Round trips are back.** Watch, read, and commit are separate requests; the window between them is exactly
+  where conflicts happen, and it's measured in network round trips.
+- **Client complexity.** Every caller needs a correct retry loop with a limit.
+
+What would fix all three: run the read, the decision and the write **inside the server**, in one step.
+
+## Server-side scripts
+
+### The problem
+
+The logic "check, decide, write" needs data from Redis between steps, and doing it from the client means either
+races (no watch) or retries (with watch).
+
+### The solution
+
+Send Redis a small **Lua script** along with the keys and arguments it uses. Redis runs the whole script on the
+single thread: it can read keys, branch on what it read, loop, and write — and **no other command runs until it
+finishes**. The script is atomic exactly like a single command; it is, in effect, a custom command you wrote.
+
+- No watch and no retries: nothing can change between the script's read and its write.
+- One round trip for the whole operation.
+- Scripts can be loaded once and then invoked by their hash, so a big script isn't resent every time.
+- The effects (the writes the script performed) are what get replicated and logged, so replicas don't re-run
+  the logic.
+
+This is how most "do X only if Y" operations are built: release a lock only if it's still yours, take from stock
+only if there's enough, rate-limit by checking and incrementing a counter in one step.
+
+### The disadvantages
+
+- **A slow script blocks everyone.** It's atomic because it holds the one thread. A loop over a big key, or an
+  accidental infinite loop, stalls every client.
+- **It can't be safely stopped once it has written.** After a time threshold (5 seconds by default), Redis starts
+  answering other clients with a "busy" error and allows the script to be killed — **only if it hasn't written
+  anything yet**. If it has, killing it would leave half its writes applied, breaking atomicity; the only way out
+  is to shut the server down without saving, losing everything since the last save.
+- **Keys must be declared.** A script must be told up front which keys it will touch. In a
+  [cluster](/redis/cluster) all of them must live on the same node, or the script is refused. Building key names
+  inside the script works on a single server and breaks when you move to a cluster.
+- **Scripts are not stored.** A script loaded by hash lives in a cache that is lost on restart or failover; clients
+  must handle "script not found" by resending it.
+
+## Functions
+
+### The problem
+
+Scripts are shipped by each application, identified by hash, and disappear on restart or failover. Two services
+can run slightly different versions of "the same" logic, and there's no single place to see what runs on the server.
+
+### The solution
+
+**Functions** (Redis 7.0) are scripts registered with the server under a **name**, grouped into libraries. Once
+loaded, they are part of the dataset: **saved with persistence and copied to replicas**, so they survive restarts
+and failovers. Clients call them by name, like a stored procedure. A function can also be marked read-only, which
+lets it run on replicas.
+
+### The added complexity
+
+They're now server state you have to **deploy**: library versions, loading them into every environment, and keeping
+them in step with the application code that calls them. Everything about blocking and declared keys still applies —
+a function is a script with a name.
+
+## Choosing
+
+| Need | Use | Atomic? | Can decide on a read? | Cost |
+| --- | --- | --- | --- | --- |
+| many independent commands, fast | pipelining | no | no | buffered replies |
+| several writes, nothing in between | transaction | yes (no rollback) | no | — |
+| read, decide in your code, then write | watched keys + transaction | yes, or aborted | yes, in the client | retries under contention |
+| read, decide, write in one step | server-side script | yes | yes, in the server | blocks the thread while running |
+| same, as shared versioned server logic | function | yes | yes | deployment of server-side code |
+
+## Where it goes wrong
+
+| What happens | Why | You see | Protection |
+| --- | --- | --- | --- |
+| **Half a "transaction" applied** | a command failed at run time; no rollback | some writes done, one error in the reply list | validate before queueing; test with real types |
+| **Watch loop never succeeds** | high contention on one key | retries, timeouts, flat throughput | move the logic into a script |
+| **Whole server stalls** | a long or looping script | "busy" errors for every client | keep scripts small and bounded; test on big data |
+| **Script can't be killed** | it already wrote | only shutdown-without-save ends it | never put unbounded loops after a write |
+| **Script refused in cluster** | keys on different nodes, or undeclared keys | cross-slot errors | declare every key; group keys with hash tags |
+| **"Script not found" after failover** | the script cache isn't replicated | errors after every failover/restart | resend on miss, or use functions |
+| **Pipeline uses lots of memory** | a huge batch of large replies | client output buffer grows | chunk pipelines |

@@ -1,0 +1,18 @@
+---
+title: Why did my "key expired" notification arrive minutes after the TTL?
+order: 3
+---
+
+A team uses keyspace notifications as timers: set a key with a 30-minute TTL, and act when the "expired" event
+arrives. Some events arrive minutes late; a few never arrive.
+
+<Crux label="Answer">
+The expired event is sent when Redis **deletes** the key, not when its deadline passes. Deletion happens either
+when someone touches the key (lazy) or when the background sampler finds it (active) — see
+[expiry and eviction](/redis/expiry-eviction). For an untouched key among millions, that can be long after the TTL.
+
+And "never arrive" is pub/sub: if the listener was disconnected when the event fired, it's gone.
+
+For timers, keep a **sorted set** scored by due time and have a worker take everything due "now or earlier" —
+it's exact, stored, and survives restarts.
+</Crux>
