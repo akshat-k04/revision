@@ -4,6 +4,9 @@ import type { MDXComponents } from "mdx/types";
 import { KafkaCluster } from "@/components/kafka-cluster";
 import { PartitionerDemo } from "@/components/partitioner-demo";
 import { RebalanceDemo } from "@/components/rebalance-demo";
+import { DbLab } from "@/components/db-lab/db-lab";
+import { IsolationLab, CommitCrash } from "@/components/db-lab/acid-demos";
+import { VisibilityLab } from "@/components/db-lab/visibility-lab";
 import { Flow, Step, Breaks, Sequence, Msg, Event, Cluster, Broker, R } from "@/components/diagrams";
 
 /* ------------------------------------------------------------------ *
@@ -290,4 +293,8 @@ export const mdxComponents: MDXComponents = {
   KafkaCluster,
   PartitionerDemo,
   RebalanceDemo,
+  DbLab,
+  IsolationLab,
+  CommitCrash,
+  VisibilityLab,
 };
