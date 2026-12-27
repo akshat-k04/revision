@@ -23,6 +23,41 @@ The coordinator is the broker leading the `__consumer_offsets` partition that `h
 (see the first page). Partition metadata — how many partitions, who leads them — reaches consumers the
 normal way, from any broker; the coordinator does not hand it out.
 
+### When the coordinator's broker dies
+
+The coordinator role is tied to partition leadership. If its broker goes down:
+
+1. The controller elects a new leader for that `__consumer_offsets` partition, from its ISR.
+2. The new leader **becomes the coordinator** for every group that hashes to that partition. No separate
+   election is held.
+3. It **loads that one partition**, replaying it to rebuild the committed offsets and group metadata in
+   memory. It does not read the whole topic, only the partition it now leads.
+4. Clients talking to the old broker get `NOT_COORDINATOR` (or lose the connection). They call
+   `FindCoordinator` again. Until loading finishes they get `COORDINATOR_LOAD_IN_PROGRESS` and retry.
+
+Consumers keep fetching from partition leaders the whole time. Only commits, heartbeats and rebalances
+pause for those few seconds.
+
+### How durable is an offset commit?
+
+A commit is just a record appended to `__consumer_offsets`, so it is exactly as safe as that partition's
+replication:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `offsets.topic.replication.factor` | 3 | replicas of each `__consumer_offsets` partition |
+| `offsets.commit.required.acks` | -1 (all ISR) | the commit is acknowledged only after every replica **currently in the ISR** has it |
+
+So "all ISR" depends on how many replicas are in the ISR at that moment. If it has shrunk to the leader
+alone, a commit still succeeds with one copy. The topic's `min.insync.replicas` (from the broker default,
+1) sets that floor. Both settings are broker configs. `offsets.commit.required.acks` was deprecated in
+Kafka 3.8 and removed in 4.0; since then commits always wait for all ISR.
+
+An acknowledged commit can still be lost: when the ISR had shrunk to one replica and that broker is lost,
+or after an unclean leader election. The group then restarts
+from an **older** committed offset. Records are reprocessed, not skipped. That is one more reason consumers
+must be idempotent.
+
 ## Joining a group, request by request
 
 This is the classic protocol, still the default in most clients.
@@ -168,5 +203,6 @@ needs support on both broker and client; recent Java and librdkafka clients have
 | Consumer crashes | partitions idle until `session.timeout.ms`, then move | static membership for restarts; tuned session timeout |
 | Every deploy rebalances repeatedly | lag spikes on each rollout | static membership + cooperative-sticky |
 | Kicked-out consumer still commits | `ILLEGAL_GENERATION` / `REBALANCE_IN_PROGRESS` on commit | expected — it no longer owns the partition |
+| Coordinator's broker dies | `NOT_COORDINATOR`, then `COORDINATOR_LOAD_IN_PROGRESS`; commits and rebalances pause briefly | automatic: the new `__consumer_offsets` leader takes over; clients retry |
 | More consumers than partitions | idle members | add partitions, or accept the idle standby |
 | Uncommitted work at revoke | duplicates on the new owner | commit in `onPartitionsRevoked`; idempotent processing |
