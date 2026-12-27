@@ -1,0 +1,11 @@
+---
+title: A query has been waiting for 40 seconds. Latch or lock?
+order: 1
+---
+
+<Crux label="Answer">
+A **lock**. Latches are held for microseconds while a page is read or changed, never across statements,
+and a thread never waits for a lock while holding one. A wait measured in seconds is a transaction
+holding a row or gap lock — typically one that hasn't committed. Find it in
+`performance_schema.data_lock_waits` (or `SHOW ENGINE INNODB STATUS`).
+</Crux>

@@ -1,0 +1,350 @@
+---
+title: ACID Properties
+slug: acid
+part: transactions
+order: 2.5
+itemsLabel: Questions
+oneLiner: "Four promises a transaction makes — all or nothing, rules kept, others' half-work invisible, commits permanent — and the machinery behind each."
+---
+
+## What a transaction is
+
+A **transaction** is a group of statements the database treats as one unit of work:
+
+```sql
+BEGIN;                                                   -- MySQL also: START TRANSACTION
+UPDATE accounts SET balance = balance - 100 WHERE id = 'A';
+UPDATE accounts SET balance = balance + 100 WHERE id = 'B';
+COMMIT;                                                  -- or ROLLBACK
+```
+
+Without `BEGIN`, both MySQL and Postgres run in **autocommit** mode: every statement is its own
+transaction, committed the moment it finishes. So the transfer above, written as two bare `UPDATE`s, is
+two transactions. A crash between them loses ₹100.
+
+A transaction can also be **read-only**. It's still useful, because all its reads come from one consistent
+snapshot. That is how a report gets totals that add up while writes continue
+(`START TRANSACTION READ ONLY` in MySQL, `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` in Postgres).
+
+The four promises, and what actually keeps each one:
+
+| Letter | The promise | Kept by |
+| --- | --- | --- |
+| **A**tomicity | all the transaction's changes happen, or none do | undo information (InnoDB: undo log; Postgres: row versions + commit status) |
+| **C**onsistency | it moves the data from one valid state to another | declared constraints, plus A and I, plus **your code** |
+| **I**solation | concurrent transactions don't see each other's half-done work | locks + MVCC snapshots, at a chosen isolation level |
+| **D**urability | once COMMIT returns OK, a crash can't take it back | write-ahead log + fsync at commit |
+
+## Atomicity
+
+All or nothing. A transaction fails part-way for three reasons:
+
+- a statement **errors**: a constraint violation, a duplicate key, a deadlock;
+- the application says **ROLLBACK**;
+- the server **crashes** before COMMIT.
+
+Whatever the cause, every change it already made must disappear, including the ones that succeeded.
+
+### How the two engines undo work
+
+Both engines change data **before** commit, so they need a way to take changes back. They store that
+information in opposite ways.
+
+| | MySQL InnoDB | PostgreSQL |
+| --- | --- | --- |
+| An UPDATE… | overwrites the row **in place**, after copying the old values into the **undo log** | writes a **new row version** next to the old one; the old one stays |
+| ROLLBACK… | walks the undo log backwards, restoring every old value: **as slow as the work it undoes** | marks the transaction id **aborted** in `pg_xact`: **instant**. Readers skip its versions; VACUUM removes them later |
+| After a crash | redo replays the log, then an **undo phase** rolls back unfinished transactions | redo replays the WAL; **no undo phase**: transactions with no commit record count as aborted |
+
+The practical consequence: in MySQL, killing a transaction that has updated 50 million rows takes about
+as long as it ran, because every row has to be restored. Postgres rolls it back instantly, then leaves
+50 million dead row versions for VACUUM to clean up.
+
+The demo below covers both **A** and **D**. Crash after step 2 or 3, and the half-done transfer
+vanishes:
+
+<CommitCrash />
+
+### When one statement fails: MySQL and Postgres disagree
+
+Both engines undo the **statement** that failed. They disagree about what happens to the **transaction**
+around it.
+
+The `accounts` table starts with two committed rows, **A** and **B**. The transaction below adds C and D,
+but the second statement accidentally inserts C again:
+
+```sql
+BEGIN;
+INSERT INTO accounts VALUES ('C', 100);   -- ok
+INSERT INTO accounts VALUES ('C', 100);   -- duplicate key → error
+INSERT INTO accounts VALUES ('D', 100);
+COMMIT;
+```
+
+The table after each statement (*italic* = written by this transaction but not committed, so other
+sessions can't see it yet):
+
+| # | Statement | MySQL replies | MySQL table | Postgres replies | Postgres table |
+| --- | --- | --- | --- | --- | --- |
+| 0 | *(start)* | | A, B | | A, B |
+| 1 | `BEGIN` | OK | A, B | OK | A, B |
+| 2 | `INSERT 'C'` | OK | A, B, *C* | OK | A, B, *C* |
+| 3 | `INSERT 'C'` again | **ERROR 1062** duplicate entry | A, B, *C* — only this statement is undone; the transaction **carries on** | **ERROR** duplicate key | A, B, *C* — the whole transaction is now **aborted** |
+| 4 | `INSERT 'D'` | OK | A, B, *C*, *D* | **ERROR**: current transaction is aborted, commands ignored until end of transaction block | A, B, *C* (dead) |
+| 5 | `COMMIT` | OK | **A, B, C, D** committed | **ROLLBACK** | **A, B** — C is thrown away too |
+
+**The result:**
+
+- **MySQL** committed **part** of what the code meant to do. The transaction never "failed"; one
+  statement did. If the application ignores the error and keeps going, it commits a half-done
+  transaction. **Rule: on any error, send ROLLBACK yourself.**
+- **Postgres** refuses to let the transaction continue after any error. Nothing partial can be
+  committed, even by careless code.
+
+#### Two MySQL errors that behave differently
+
+MySQL doesn't treat every error the same way. These two matter most:
+
+| Error | What MySQL rolls back | The transaction afterwards |
+| --- | --- | --- |
+| **1205** lock wait timeout | **only the statement** that waited (unless `innodb_rollback_on_timeout = ON`) | still open, and **still holding every lock it took before**. Other sessions keep waiting on it until you ROLLBACK |
+| **1213** deadlock | the **whole** transaction | gone. Retry it from `BEGIN`, not from the statement that failed |
+
+#### Savepoints: undo part of a transaction on purpose
+
+A **savepoint** marks a point inside a transaction that you can roll back to, without losing the work
+done before it. Starting again from A, B:
+
+| # | Statement | MySQL table | Postgres table |
+| --- | --- | --- | --- |
+| 1 | `BEGIN` | A, B | A, B |
+| 2 | `INSERT 'C'` | A, B, *C* | A, B, *C* |
+| 3 | `SAVEPOINT s1` | A, B, *C* | A, B, *C* |
+| 4 | `INSERT 'C'` again → error | A, B, *C* (transaction alive) | A, B, *C* (transaction aborted) |
+| 5 | `ROLLBACK TO SAVEPOINT s1` | A, B, *C* | A, B, *C* — **alive again** |
+| 6 | `INSERT 'D'` | A, B, *C*, *D* | A, B, *C*, *D* |
+| 7 | `COMMIT` | **A, B, C, D** | **A, B, C, D** |
+
+In Postgres, `ROLLBACK TO SAVEPOINT` is the only way to recover from an error without losing the whole
+transaction. Drivers that offer "auto-savepoint" mode do this around every statement.
+
+### DDL inside a transaction
+
+DDL means statements that change the schema: `CREATE`, `ALTER`, `DROP`. Here the engines differ even
+more.
+
+- **Postgres:** DDL is **transactional**, like any other statement. A migration inside `BEGIN … COMMIT`
+  either applies completely or not at all.
+- **MySQL:** every DDL statement causes an **implicit COMMIT**. First it commits whatever the open
+  transaction has done, then it runs the DDL, then it commits again. A ROLLBACK can't undo it.
+
+A migration that adds a `currency` column, fills it in, then adds a CHECK constraint. The table already
+holds an overdrawn account **X** with balance −20, so step 4 fails:
+
+```sql
+BEGIN;
+ALTER TABLE accounts ADD COLUMN currency CHAR(3);                      -- step 2
+UPDATE accounts SET currency = 'INR';                                  -- step 3
+ALTER TABLE accounts ADD CONSTRAINT no_overdraft CHECK (balance >= 0); -- step 4: fails, X is −20
+ROLLBACK;
+```
+
+| # | Statement | MySQL: what's permanent | Postgres: what's permanent |
+| --- | --- | --- | --- |
+| 1 | `BEGIN` | old schema | old schema |
+| 2 | `ADD COLUMN currency` | **implicit commit** → the column now exists **for good** | the column exists only inside this transaction |
+| 3 | `UPDATE … 'INR'` | rows filled, but not committed yet | rows filled, not committed |
+| 4 | `ADD CONSTRAINT` → error | the **implicit commit runs before** the ALTER, so step 3 is now **committed**. Then the ALTER fails | error; the transaction is aborted |
+| 5 | `ROLLBACK` | nothing left to roll back | **everything undone**: no column, no update |
+| | **End state** | half-migrated: new column, filled in, no constraint | exactly as before the migration |
+
+MySQL 8's "atomic DDL" doesn't change this. It only guarantees that **one** DDL statement can't be left
+half-done by a crash (for example, a table dropped but still listed in the data dictionary). It doesn't
+make a multi-statement migration atomic. In MySQL, write migrations that can be re-run safely, one DDL
+per step.
+
+## Consistency
+
+A transaction takes the database from one **valid** state to another. "Valid" means two different things,
+and the database guarantees only the first:
+
+1. **Declared rules**: types, `NOT NULL`, primary and unique keys, foreign keys, `CHECK` constraints.
+   The database checks these on every write and rejects the statement that breaks one. Atomicity then
+   makes sure the transaction doesn't half-apply.
+2. **Business rules** the schema doesn't express: "money in = money out", "at least one doctor on call",
+   "the like count matches the likes table". These hold only if **your code** is correct **and**
+   isolation stops concurrent transactions from interleaving badly. The [write skew](#isolation)
+   example below breaks a business rule even though every transaction is correct on its own.
+
+So C is the one letter the database can't promise alone. A and I are its tools, and declared
+constraints are the part it enforces itself. Turn business rules into declared constraints where you
+can.
+
+### Where MySQL and Postgres enforce differently
+
+| Rule | MySQL | PostgreSQL |
+| --- | --- | --- |
+| `CHECK` constraints | enforced only since **8.0.16**. Before that they were parsed and **silently ignored** | always enforced |
+| Bad values (too long, out of range, wrong type) | rejected in **strict mode** (the default since 5.7). Without it, **silently truncated or coerced** with a warning | always rejected |
+| Foreign keys | checked immediately, row by row. They can't be deferred; `foreign_key_checks = 0` turns them **off** entirely | can be `DEFERRABLE INITIALLY DEFERRED`: checked at COMMIT, so circular references can be inserted in any order |
+
+Check `sql_mode` on any MySQL server you inherit. A non-strict server stores wrong data without
+returning an error.
+
+### Not the C in CAP
+
+"Consistency" also describes reads across **replicas**: does a read see the latest write? That is a
+property of replication, not of a transaction. A replica that lags a second behind returns stale data
+even though every transaction on the primary was fully ACID. Eventual consistency, read-your-writes and
+the CAP theorem all belong to that second meaning.
+
+## Isolation
+
+Ideally, concurrent transactions would behave as if they ran **one after another** (*serializable*).
+Guaranteeing that costs waiting or retries, so databases offer weaker **isolation levels** that allow
+some **anomalies** in exchange for concurrency.
+
+| Anomaly | What happens | Example |
+| --- | --- | --- |
+| **Dirty read** | T1 reads a change T2 hasn't committed, and T2 rolls it back | T1 sees balance ₹0, which never existed |
+| **Non-repeatable read** | T1 reads a row twice; T2 commits a change to it in between | balance ₹500, then ₹400, in one transaction |
+| **Phantom** | T1 runs a range query twice; T2 **inserts** a matching row in between | 3 orders over ₹100, then 4 |
+| **Lost update** | both read, both compute in the app, both write; the second write erases the first | two deposits of +100 and +200 → +200 |
+| **Write skew** | both read the same data, then each updates a **different** row based on it; together they break a rule | two doctors each see "2 on call" and both leave |
+
+### The four levels, as each engine builds them
+
+The SQL standard defines four levels by which anomalies they must prevent. Each engine builds them its
+own way. Each table answers the same questions: what a plain SELECT reads, what a write does, what
+protects ranges, and what can go wrong. Terms like *current read*, *next-key lock* and *SIREAD* are
+explained step by step on [How Isolation Works](/database/isolation-internals/).
+
+Defaults: MySQL runs at **REPEATABLE READ**, Postgres at **READ COMMITTED**.
+
+#### READ UNCOMMITTED
+
+| | MySQL InnoDB | PostgreSQL |
+| --- | --- | --- |
+| Plain SELECT | **no read view at all**: reads whatever version is on the page right now, committed or not | **doesn't exist**: you get READ COMMITTED |
+| Writes | X locks until commit, exactly as in READ COMMITTED | — |
+| Can go wrong | dirty reads, plus everything below | as READ COMMITTED |
+
+Why Postgres skips it: with MVCC, reading a committed version from a snapshot costs no more than
+reading the newest one. Dirty reads would buy nothing. The SQL standard sets only a *minimum* for
+each level, so running a stronger one is allowed.
+
+#### READ COMMITTED
+
+| | MySQL InnoDB | PostgreSQL |
+| --- | --- | --- |
+| Plain SELECT | a **new read view for every statement** | a **new snapshot for every statement** |
+| UPDATE / DELETE | **current read**: the newest committed version, X-locked. *Semi-consistent read*: a row that turns out not to match the WHERE is unlocked straight away | finds rows with the statement's snapshot. If a row is locked, waits; once the locker commits, **re-checks the WHERE on the newest version** and updates that (*EvalPlanQual*) |
+| Ranges | **no gap locks**: inserts into a scanned range are never blocked | nothing |
+| Can go wrong | non-repeatable reads, phantoms, lost updates, write skew | the same four |
+
+The two engines behave almost identically here. That's one reason READ COMMITTED is the usual choice
+for high-concurrency MySQL setups, even though MySQL's default is REPEATABLE READ.
+
+#### REPEATABLE READ
+
+| | MySQL InnoDB | PostgreSQL |
+| --- | --- | --- |
+| Plain SELECT | **one read view**, made at the first consistent read, reused for the whole transaction | **one snapshot**, taken at the first statement, reused for the whole transaction |
+| UPDATE / DELETE / FOR UPDATE | **current read**: ignores the read view, takes the newest committed version, X locks **plus next-key locks** on the scanned range | stays on the **snapshot**: waits if the row is locked; if the row changed after the snapshot, **ERROR 40001** |
+| Ranges | plain reads: the read view hides new rows. Locking reads: next-key locks **block** inserts, but a locking read itself sees rows committed after the read view | the snapshot hides new rows, for plain reads and FOR UPDATE alike; inserts are never blocked |
+| Can go wrong | lost updates (silently), write skew, SELECT and UPDATE disagreeing | write skew only |
+| What it really is | a hybrid: snapshot reads, but locking, current-version writes | **snapshot isolation**, stronger than the standard's REPEATABLE READ (it also stops phantoms) |
+
+#### SERIALIZABLE
+
+| | MySQL InnoDB | PostgreSQL |
+| --- | --- | --- |
+| Plain SELECT | turned into `SELECT … FOR SHARE`: newest version, **S locks + next-key locks** (with autocommit on, a lone SELECT is still a plain snapshot read) | the snapshot, plus a **SIREAD** marker recording what was read |
+| Writes | as REPEATABLE READ | as REPEATABLE READ, plus recording read/write dependencies |
+| On conflict | the writer **waits** for readers; circular waits → **deadlock 1213** | nothing blocks; a dangerous dependency cycle → **40001**, at a write or at COMMIT |
+| What it really is | strict **two-phase locking**: pessimistic | **SSI**: optimistic |
+| Cost | lock waits and deadlocks, even for read-heavy work | retries, and some false-alarm aborts |
+
+All of this comes from two mechanisms working together. **Reads** use **snapshots** (MVCC): each
+transaction sees the data as of one moment, with no locks. **Writes** use **locks** on the newest version
+of a row. Snapshot timing, which reads take locks, and what happens when a write finds the row changed
+under it: that is the whole difference between the levels and between the engines. The next page,
+[How Isolation Works](/database/isolation-internals/), takes it apart piece by piece, with simulators.
+
+## Durability
+
+Once COMMIT returns OK, the change must survive a process crash, a kernel panic or a power cut. Writing
+every changed page to disk at commit would be slow (random I/O) and still not atomic. So both engines:
+
+1. append every change to a sequential **log** (InnoDB: redo log; Postgres: WAL);
+2. at COMMIT, **fsync the log** up to the commit record, then reply OK;
+3. write the data pages later, in the background. After a crash, the log is replayed.
+
+Concurrent commits share one fsync (**group commit**), which is how a disk that does a few thousand
+fsyncs a second handles far more commits. Crash recovery itself is covered on
+[WAL and Crash Recovery](/database/wal-and-recovery/).
+
+Plain `write()` isn't enough. It only reaches the OS page cache, which a power cut wipes. **fsync** is the
+step that makes a commit durable, and it is also the slow one. Both engines let you skip it, which is
+what the knobs in the crash demo above control.
+
+### The durability knobs
+
+| | MySQL | PostgreSQL |
+| --- | --- | --- |
+| Per-commit log flush | `innodb_flush_log_at_trx_commit`: **1** = write + fsync (default). **2** = write to the OS, fsync ~1/s: survives a mysqld crash, loses ~1 s on power loss. **0** = write + fsync ~1/s: loses ~1 s even on a mysqld crash | `synchronous_commit`: **on** (default) = wait for the WAL fsync. **off** = reply first, flush within ~3 × `wal_writer_delay` (≈ 600 ms): may lose the last commits, **never** corrupts. Can be set per transaction |
+| Second log | the **binlog** (replication, point-in-time recovery). Redo and binlog are kept in agreement by an internal two-phase commit; `sync_binlog = 1` (default) fsyncs it on every commit | none: the WAL also feeds replication |
+| Torn page protection | doublewrite buffer | full-page images in the WAL (`full_page_writes`) |
+| Never turn off | `innodb_doublewrite` on hardware without atomic writes | `fsync = off`: a crash can **corrupt** the cluster, not just lose commits |
+
+Postgres can relax durability per transaction: `SET LOCAL synchronous_commit = off` for a log insert,
+full durability for a payment, both on the same server.
+
+### Durable on which machine?
+
+A fsync'd commit is durable on **the primary's disk**. With asynchronous replication, a failover to a
+replica that hadn't received the last commits loses them, even though clients were told OK. To make a
+commit wait for a replica:
+
+- MySQL: **semi-synchronous** replication (`rpl_semi_sync_source_wait_point = AFTER_SYNC`). A commit
+  returns only after at least one replica has the binlog event.
+- Postgres: `synchronous_standby_names`, plus `synchronous_commit = on` (replica flushed it) or
+  `remote_apply` (replica has applied it, so reads there see it).
+
+### The ambiguous commit
+
+Crash right after step 5 in the demo, after the fsync but before the OK reaches the client. The transaction **is**
+committed; the client got a connection error. This isn't a bug in either engine, because no protocol can
+close this window. So the application must handle it:
+
+- **Idempotency key**: insert a client-generated unique key into a table **in the same transaction**. A
+  retry fails on the unique constraint instead of moving the money twice.
+- **Ask the database**: in Postgres, record `pg_current_xact_id()` before COMMIT; after reconnecting,
+  `pg_xact_status(…)` says committed, aborted or in progress.
+- **Read before retry**: check the record's state (`status = 'PAID'`?) before re-running the transition.
+
+## ACID in MySQL vs Postgres, at a glance
+
+| | MySQL InnoDB | PostgreSQL |
+| --- | --- | --- |
+| Undo lives in | the undo log (rollback cost ∝ work done) | old row versions in the table (rollback instant, VACUUM later) |
+| Error inside a transaction | statement undone, transaction continues | transaction aborted until ROLLBACK |
+| DDL | implicit commit | transactional |
+| Default isolation | REPEATABLE READ | READ COMMITTED |
+| Write conflict at RR | waits, then overwrites (lost update possible) | 40001, retry |
+| SERIALIZABLE | lock-based: readers block writers | SSI: no extra blocking, aborts on conflict cycles |
+| Durability knob | `innodb_flush_log_at_trx_commit` (+ `sync_binlog`) | `synchronous_commit`, settable per transaction |
+
+## Failure cases
+
+| What happens | You see | Fix |
+| --- | --- | --- |
+| Two bare UPDATEs, crash in between | money gone from A, never reached B | wrap the statements in one transaction |
+| MySQL app ignores a statement error and commits | half a transaction committed | ROLLBACK on any error; check every statement's result |
+| Lock wait timeout treated like a deadlock | MySQL transaction left open, holding locks | ROLLBACK explicitly, then retry |
+| Read in the app, compute, write back | wrong totals, no errors (lost update) | atomic UPDATE, FOR UPDATE, or a version check |
+| Rule spanning rows broken under load | "impossible" state (write skew) | lock the rows you checked, or SERIALIZABLE + retry |
+| 40001 / 1213 surface as 500s | random failures under concurrency | a retry loop around the whole transaction |
+| Commit timed out, client retried | duplicate payment | idempotency key in the same transaction |
+| `flush_log_at_trx_commit = 2`, `synchronous_commit = off` + power loss | the last second of acknowledged commits missing | keep the default for money; relax it only where you can lose data |
+| Async replica promoted after a crash | recent commits gone | semi-sync / synchronous standby for critical data |

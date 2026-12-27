@@ -1,0 +1,11 @@
+---
+title: Why can one idle, open transaction slow down a whole database?
+order: 8
+---
+
+<Crux label="Answer">
+Purge (InnoDB) and VACUUM (Postgres) may only remove versions that **no read view** can still need. An
+old open transaction holds a view from long ago, so every version created since must be kept: InnoDB's
+undo history grows and readers walk longer version chains; Postgres tables and indexes bloat with dead
+tuples. Ending that transaction lets cleanup catch up.
+</Crux>

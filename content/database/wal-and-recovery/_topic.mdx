@@ -1,0 +1,162 @@
+---
+title: WAL and Crash Recovery
+slug: wal-and-recovery
+part: transactions
+order: 2.55
+itemsLabel: Questions
+oneLiner: "Write the log first, the pages whenever. After a crash: redo everything, then undo the losers."
+---
+
+## The problem
+
+A transaction can change pages scattered across a 500 GB file. Writing all of them at commit would make
+every commit a burst of random I/O — and a crash halfway through would leave some written and some not.
+
+## The answer: write-ahead logging
+
+Describe every change in a **redo log** — a sequential, append-only file — and make **that** durable:
+
+1. Change the page **in memory** and append a redo record (with a growing **LSN**, log sequence number).
+2. On **COMMIT**, flush (fsync) the log up to the commit record. One sequential write: fast.
+3. Write the changed pages to the data files **later**, in bulk, in any order.
+
+Two rules make this safe:
+
+- **Log before data** (the WAL rule): a page never reaches disk ahead of its log records.
+- **Log before commit returns**: the client hears "committed" only after the log is on disk.
+
+Two freedoms make it fast:
+
+- **No force**: commit doesn't wait for data pages.
+- **Steal**: a page with *uncommitted* changes may be written early (to free memory) — the log can undo it.
+
+**Group commit**: concurrent transactions committing in the same instant share one fsync. That is how a
+database does thousands of commits per second on a disk that does far fewer fsyncs.
+
+### How hard to flush: `innodb_flush_log_at_trx_commit`
+
+| Value | On commit | Lost on a MySQL crash | Lost on an OS / power crash |
+| --- | --- | --- | --- |
+| **1** (default) | write + fsync | nothing | nothing |
+| 2 | write to the OS; fsync once a second | nothing | up to ~1 s of commits |
+| 0 | nothing; write + fsync once a second | up to ~1 s | up to ~1 s |
+
+(Postgres: `synchronous_commit` plays the same role.)
+
+## Recovery: repeat history, then undo
+
+After a crash, the disk holds an inconsistent mixture: committed changes whose pages were never written,
+and uncommitted changes whose pages were (steal). Recovery fixes both with the log:
+
+<Flow title="Crash recovery (ARIES-style)">
+  <Step actor="Analysis" title="Start from the last checkpoint">
+    A **checkpoint** records an LSN before which every change is known to be on disk. Older log is not
+    needed — which is what bounds recovery time and lets the log be reused.
+  </Step>
+  <Step actor="Redo" title="Repeat history">
+    Read the log forward. For each record, if the page on disk is older (page LSN < record LSN), reapply
+    it. Committed and uncommitted alike — the goal is the exact state at the moment of the crash.
+  </Step>
+  <Step actor="Undo" title="Roll back the losers">
+    Every transaction with no COMMIT record is rolled back using its undo information, logging each step
+    (compensation records) so a crash *during* recovery can't undo twice.
+  </Step>
+</Flow>
+
+<DbLab scenario="crash-recovery" />
+
+## Torn pages
+
+### What is a torn page?
+
+The database writes data in **pages**: 16 KB in InnoDB, 8 KB in Postgres. The operating system and the
+disk work in smaller units, typically **4 KB** blocks, and the disk only guarantees that a single 4 KB
+block is written completely or not at all. So one 16 KB page write is really four separate writes:
+
+```
+page 7 in memory (new version):   [ A' | B' | C' | D' ]   16 KB
+                                    4K   4K   4K   4K
+power fails after two blocks ⚡
+page 7 on disk after restart:     [ A' | B' | C  | D  ]   ← half new, half old
+```
+
+The page on disk is now **torn**: half new version, half old. It isn't a valid page, old or new. Inside a
+page everything is linked: the header, the slot array pointing to rows, the free-space pointer and the
+checksum. A slot array from the new version pointing at row data from the old version is garbage.
+
+### Why can't redo fix it?
+
+A redo record is a **small change**, not a copy of the page: *"in page 7, insert this row into slot 5"*,
+or *"in page 7, at offset 2140, write these 8 bytes"*. Replaying a change only works on a page that is
+**intact**, either the whole old version or the whole new one. Applied to a torn page, it's like
+following "fix the typo on line 12" in a book glued together from two editions: the instruction is
+right, but the result is nonsense. The page's LSN in its header may even come from the new half, so
+recovery could skip the page entirely.
+
+So before replaying the log, recovery needs one **known-good full copy** of every page that might be
+torn. The engines keep that copy in different places.
+
+### How does InnoDB protect against it? The doublewrite buffer
+
+Every page is written **twice**: first to a safe scratch area, then to its real place.
+
+1. Write the batch of dirty pages to the **doublewrite area**, one sequential write, then fsync.
+2. Write each page to its **real place** in the table, scattered writes, then fsync.
+
+After a crash, InnoDB checks every page's **checksum**:
+
+| Crash happened during… | Doublewrite copy | Real page | Recovery |
+| --- | --- | --- | --- |
+| step 1 | maybe torn | **old and intact**: step 2 hadn't started | ignore the doublewrite copy; replay redo on the old page |
+| step 2 | **complete**: fsync'd in step 1 | maybe torn | checksum fails → **copy the page back from doublewrite**, then replay redo |
+
+At least one good copy always exists. The cost is writing every page twice, but the extra write is one
+sequential write, so the overhead is a few percent. `innodb_doublewrite = OFF` is safe only on storage
+that guarantees atomic 16 KB writes (e.g. ZFS, some enterprise SSDs).
+
+### How does Postgres protect against it? Full-page images
+
+Postgres keeps the safe copy **in the WAL**. With `full_page_writes` on (the default), **the first time a
+page is changed after a checkpoint**, its WAL record carries a **complete image of the page** instead of
+just the small change. Later changes to the same page, until the next checkpoint, log only the small
+change.
+
+Recovery always starts from the last checkpoint:
+
+```
+checkpoint
+  │
+  ├─ WAL: page 7 FULL IMAGE (after change #1)   ← recovery restores page 7 entirely from this
+  ├─ WAL: page 7 small change #2                ← then replays this
+  ├─ WAL: page 7 small change #3                ← and this
+  ⚡ crash (page 7 on disk may be torn)
+```
+
+Recovery doesn't care what's on disk for page 7. It overwrites the page with the full image from the WAL,
+then replays the later changes, so a torn page is simply replaced.
+
+**Why only the first change after a checkpoint?** Recovery never goes back further than the last
+checkpoint. One full image per page per checkpoint cycle gives every page an intact starting point. The
+cost is a spike in WAL volume right after each checkpoint, when every page touched logs a full 8 KB
+image. More frequent checkpoints mean more full images; `wal_compression` shrinks them.
+
+### InnoDB vs Postgres
+
+| | InnoDB | Postgres |
+| --- | --- | --- |
+| Where the safe copy lives | the **doublewrite** area, separate from the log | in the **WAL** itself |
+| When the copy is made | **every** time a page is written to disk | the **first** change to a page after each checkpoint |
+| How a torn page is found | page checksum | not needed: the page is overwritten from the WAL regardless |
+| Cost | each page written twice (one of them sequential) | a bigger WAL, especially right after checkpoints |
+| Switch | `innodb_doublewrite` | `full_page_writes`. Turning it off risks silent corruption after a power cut |
+
+## Failure cases
+
+| What happens | You see | Protection |
+| --- | --- | --- |
+| Crash with committed, unwritten pages | nothing lost — redo replays them | WAL |
+| Crash with uncommitted, written pages | nothing wrong — undo reverses them | WAL + undo |
+| Power loss mid page write | recovery restores from doublewrite / full page image | doublewrite buffer |
+| `flush_log_at_trx_commit = 0 / 2` + power loss | the last ~second of commits missing | use 1 where data matters |
+| Huge redo log, long time since checkpoint | slow restart | page cleaners keeping up; sized redo |
+| Disk lies about fsync (volatile write cache) | committed data lost despite everything | hardware with power-loss protection |

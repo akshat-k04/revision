@@ -1,0 +1,22 @@
+---
+title: What is lock escalation in SQL Server?
+order: 1
+---
+
+<Crux label="Answer">
+Turning **many small locks into one big lock** to save memory. Every row or page lock costs lock-manager
+memory. When one statement holds about **5,000** row or page locks on a single table (or lock memory
+runs short), SQL Server replaces them with **one table lock** (or one partition lock).
+
+- **Gain:** far less lock memory and bookkeeping.
+- **Cost:** concurrency. A transaction that updated 6,000 rows now locks the **whole table**, so every
+  other writer, and readers under locking isolation, wait for it, even for rows it never touched.
+
+It can be controlled per table: `ALTER TABLE t SET (LOCK_ESCALATION = AUTO | TABLE | DISABLE)`. Big
+batch jobs avoid it by working in chunks of a few thousand rows per transaction.
+
+**MySQL and Postgres never escalate row locks.** InnoDB stores row locks as compact bitmaps per page, and
+Postgres stores them in the row itself (`xmax`). Neither runs short of lock memory. The closest thing in
+Postgres is SERIALIZABLE's SIREAD markers, which get promoted from row to page to whole table when there
+are too many.
+</Crux>

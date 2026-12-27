@@ -2,5 +2,25 @@
 title: Database
 slug: database
 order: 4
-oneLiner: "Indexes, transactions, isolation levels, and how queries actually run."
+oneLiner: "Indexes, transactions, isolation levels, and how queries actually run — with a lab to watch them."
+itemsLabel: Topics
+parts:
+  - id: transactions
+    title: Transactions & ACID
+    blurb: What a transaction promises, and how locks, MVCC and isolation levels keep those promises in MySQL and Postgres.
+  - id: storage
+    title: Storage
+    blurb: Pages, B+trees and the buffer pool.
+  - id: planning
+    title: Planning
+    blurb: What happens between sending a query and getting rows back, how the optimizer chooses a plan, and the lab to watch it.
+  - id: scaling
+    title: Scaling out
+    blurb: Partitioning, sharding and replication — and what CAP says you can't have all at once.
+  - id: beyond-relational
+    title: Beyond relational
+    blurb: MongoDB and ScyllaDB — how they store data and what they guarantee.
+  - id: misc
+    title: Random questions
+    blurb: One-off questions that don't belong to a single topic.
 ---

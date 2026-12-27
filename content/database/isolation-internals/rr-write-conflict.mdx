@@ -1,0 +1,16 @@
+---
+title: Two REPEATABLE READ transactions both read balance ₹500, add in the app (+100, +200) and write back. What's the final balance in MySQL, and in Postgres?
+order: 3
+---
+
+<Crux label="Answer">
+**MySQL: ₹700, a lost update.** The second UPDATE waits for the first transaction's row lock, then
+overwrites the **newest committed** row. InnoDB writes ignore the snapshot, so nobody gets an error.
+
+**Postgres: ₹600, plus an error.** The second UPDATE waits, sees that the row changed after its snapshot
+and fails with **40001 could not serialize access due to concurrent update** (first updater wins). The
+retry re-reads ₹600 and ends at ₹800.
+
+The portable fix is not to read-modify-write in the app at all: `SET balance = balance + 100`, or
+`SELECT … FOR UPDATE` first.
+</Crux>

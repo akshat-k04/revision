@@ -1,0 +1,11 @@
+---
+title: When you COMMIT, are the table's data pages written to disk?
+order: 1
+---
+
+<Crux label="Answer">
+No. Only the **redo log** is flushed (fsync'd) up to the COMMIT record. The changed data pages stay
+dirty in the buffer pool and are written later by the background page cleaner. If the server crashes
+first, recovery rebuilds them from the log. One sequential log write per commit is far cheaper than
+random writes to every changed page.
+</Crux>

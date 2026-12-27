@@ -1,0 +1,27 @@
+---
+title: What is varchar_pattern_ops in Postgres, and when do you need it?
+order: 4
+---
+
+<Crux label="Answer">
+An **operator class** for B-tree indexes on `varchar` columns (`text_pattern_ops` is the same for
+`text`). It makes the index compare strings **character by character**, ignoring the database's
+language collation, so the index can serve **prefix searches**: `LIKE 'abc%'`.
+
+**Why it's needed:** a normal B-tree index sorts strings by the database's **collation** (e.g.
+`en_US.UTF-8`). Under such collations, the strings starting with "abc" don't necessarily form one
+contiguous range, so Postgres can't turn `LIKE 'abc%'` into an index range scan. It falls back to a
+full scan. (If the database uses the `C` collation, a normal index already works.)
+
+```sql
+CREATE INDEX users_email_pattern ON users (email varchar_pattern_ops);
+SELECT * FROM users WHERE email LIKE 'akshat%';   -- can now use the index
+```
+
+Limits:
+
+- It helps only **prefix** patterns. `LIKE '%son'` (a leading wildcard) still can't use it. Use a
+  trigram index (`pg_trgm`) for that.
+- Such an index **can't** serve ordinary `ORDER BY email` or `<` / `>` comparisons in the language
+  order, so you may need both a normal index and a pattern index on the same column.
+</Crux>

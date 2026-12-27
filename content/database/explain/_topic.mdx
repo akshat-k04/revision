@@ -1,0 +1,137 @@
+---
+title: EXPLAIN and ANALYZE
+slug: explain
+part: planning
+order: 8
+itemsLabel: Questions
+oneLiner: "EXPLAIN shows the plan the database chose and what it expects; EXPLAIN ANALYZE runs it and shows what really happened. The gap between the two is where slow queries hide."
+---
+
+## What do EXPLAIN and EXPLAIN ANALYZE do?
+
+For one query there are usually many correct ways to run it: which index, or none; which table first in
+a join; which join method. The **planner** (or optimizer) estimates the cost of the candidates from
+**statistics** about the data, and picks the cheapest. It never tries the alternatives.
+
+| Command | Runs the query? | Shows |
+| --- | --- | --- |
+| `EXPLAIN <query>` | **no** | the chosen plan, with the planner's **estimates**: cost, rows |
+| `EXPLAIN ANALYZE <query>` | **yes** | the same plan, plus the **actual** time and row counts of every step |
+
+`EXPLAIN ANALYZE` really executes the statement. For an `UPDATE` or `DELETE`, wrap it:
+`BEGIN; EXPLAIN ANALYZE UPDATE …; ROLLBACK;`.
+
+**Not to be confused with plain `ANALYZE`** (`ANALYZE TABLE t` in MySQL, `ANALYZE t` in Postgres). That
+doesn't explain anything. It **collects the statistics** the planner relies on: row counts, distinct
+values per column, the most common values, histograms. Autovacuum (Postgres) and InnoDB do it
+automatically after enough changes. Running it by hand after a bulk load or big delete fixes many bad
+plans.
+
+## How do you read a Postgres plan?
+
+A plan is a **tree**. Each node is one step; it reads rows from the nodes indented under it and hands
+rows to the node above. **Read it from the most-indented line outwards**: that's where the work starts.
+
+```
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT c.name, o.amount FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.created_at > now() - interval '1 day';
+
+Hash Join  (cost=12.50..2450.30 rows=900 width=40) (actual time=0.41..18.20 rows=8500 loops=1)
+  Hash Cond: (o.customer_id = c.id)
+  Buffers: shared hit=1210 read=340
+  ->  Index Scan using orders_created_at_idx on orders o
+        (cost=0.43..2300.10 rows=900 width=16) (actual time=0.02..12.80 rows=8500 loops=1)
+        Index Cond: (created_at > (now() - '1 day'::interval))
+  ->  Hash  (cost=10.00..10.00 rows=200 width=36) (actual time=0.35..0.35 rows=200 loops=1)
+        ->  Seq Scan on customers c  (cost=0.00..10.00 rows=200 width=36) (actual ... rows=200 loops=1)
+Planning Time: 0.30 ms
+Execution Time: 19.10 ms
+```
+
+What each part means:
+
+| Part | Meaning |
+| --- | --- |
+| `cost=12.50..2450.30` | estimated cost in abstract units: **startup** (before the first row) `..` **total**. Only useful for comparing plans |
+| `rows=900` (in `cost=…`) | **estimated** rows this node returns |
+| `width=40` | estimated bytes per row |
+| `actual time=0.41..18.20` | real milliseconds: first row `..` last row, **per loop** |
+| `rows=8500` (in `actual`) | **real** rows returned, **per loop** |
+| `loops=1` | how many times this node ran. Multiply time and rows by it (inner side of a nested loop) |
+| `Buffers: shared hit=1210 read=340` | pages found in shared buffers vs read from disk (or the OS cache) |
+| `Rows Removed by Filter` | rows read and then thrown away: a sign the index isn't selective enough, or missing |
+| `Heap Fetches` (Index Only Scan) | heap visits needed despite the index-only scan: VACUUM is behind |
+
+Common nodes:
+
+| Node | What it does |
+| --- | --- |
+| `Seq Scan` | reads the whole table |
+| `Index Scan` | walks an index, fetches each matching row from the heap |
+| `Index Only Scan` | answers from the index alone |
+| `Bitmap Index Scan` → `Bitmap Heap Scan` | collects matches, then reads heap pages in order (see [Pages and Indexes](/database/pages-and-indexes/)) |
+| `Nested Loop` | for each row of the outer input, look up the inner one. Good when the outer side is small and the inner has an index |
+| `Hash Join` | builds a hash table from the smaller input, probes it with the other. Good for large, unsorted inputs |
+| `Merge Join` | walks two inputs already sorted on the join key |
+| `Sort` | sorts. `Sort Method: external merge Disk: …` means it didn't fit in `work_mem` and spilled to disk |
+| `HashAggregate` / `GroupAggregate` | `GROUP BY` by hashing, or over sorted input |
+| `Limit` | stops early. The child's startup cost matters more than its total |
+
+## How do you read a MySQL plan?
+
+Classic `EXPLAIN` prints **one row per table** in the join order:
+
+```
+EXPLAIN SELECT * FROM orders WHERE customer_id = 42 ORDER BY created_at;
+
++----+-------------+--------+------+---------------+--------------+---------+-------+------+----------+----------------+
+| id | select_type | table  | type | possible_keys | key          | key_len | ref   | rows | filtered | Extra          |
++----+-------------+--------+------+---------------+--------------+---------+-------+------+----------+----------------+
+|  1 | SIMPLE      | orders | ref  | idx_customer  | idx_customer | 8       | const |  120 |   100.00 | Using filesort |
++----+-------------+--------+------+---------------+--------------+---------+-------+------+----------+----------------+
+```
+
+| Column | Meaning |
+| --- | --- |
+| `type` | **how** the table is accessed, best to worst: `const` / `eq_ref` (one row by a unique key) → `ref` (index equality) → `range` → `index` (full index scan) → `ALL` (**full table scan**) |
+| `possible_keys` / `key` | indexes it considered / the one it chose. `key = NULL` means no index |
+| `key_len` | how many bytes of the index are used: how many columns of a composite index |
+| `ref` | what's compared with the index: a constant, or a column from an earlier table |
+| `rows` | **estimated** rows examined in this table |
+| `filtered` | estimated % of those rows that survive the rest of the WHERE |
+| `Extra` | `Using index` = covering, no row fetch. `Using where` = filtered after reading. `Using index condition` = filter pushed into the index. `Using filesort` / `Using temporary` = an extra sort or temp table |
+
+Two more formats are worth knowing:
+
+- `EXPLAIN FORMAT=TREE` prints the plan as a tree, like Postgres;
+- `EXPLAIN ANALYZE` (MySQL 8.0.18+) runs the query and adds the real numbers to each tree node:
+  `(actual time=0.05..1.20 rows=118 loops=1)`.
+
+## What should you look for?
+
+| You see | It usually means | Try |
+| --- | --- | --- |
+| estimated rows far from actual rows (10× or more) | stale or missing statistics; the planner chose a plan for data that isn't there | `ANALYZE`; extended statistics for correlated columns |
+| `Seq Scan` / `type = ALL` on a big table, with few rows returned | no usable index for this filter | add an index; check the query can use it (below) |
+| large `Rows Removed by Filter` | the index finds too much, and most is thrown away | a better or composite index |
+| `Nested Loop` with a huge `loops` count | the planner expected a few outer rows and got thousands | fix the estimate; an index on the inner join column |
+| `Sort … Disk` / `Using filesort` on large results | the sort doesn't fit in memory | an index matching the `ORDER BY`; more `work_mem` / `sort_buffer_size` |
+| `Buffers: … read=` large | data isn't cached | expected once; if constant, the working set doesn't fit |
+| `Heap Fetches` high on an Index Only Scan | visibility map out of date | VACUUM more often |
+
+## Why didn't the planner use my index?
+
+| Cause | Example | Fix |
+| --- | --- | --- |
+| Too many matches | `WHERE status = 'ACTIVE'` matches 60% of rows | nothing: the full scan **is** faster. Or a covering index |
+| A function or cast on the column | `WHERE DATE(created_at) = '2026-01-01'`; a string column compared to a number | rewrite as a range: `created_at >= … AND created_at < …`; match types |
+| Not the leftmost column of a composite index | index `(city, status)`, query `WHERE status = ?` | order index columns by how queries filter, or add an index |
+| Leading wildcard | `LIKE '%son'` | a full-text or trigram index |
+| `OR` across different columns | `WHERE a = 1 OR b = 2` | `UNION`, or rely on bitmap OR / index merge |
+| Stale statistics | right after a bulk load | `ANALYZE` |
+
+A composite index `(city, status, created_at)` is sorted by city, then status, then time. It serves
+`city = ?`, `city = ? AND status = ?`, and `city = ? AND status = ? AND created_at > ?`. It can't jump
+to a status without a city, just as a phone book sorted by surname can't find everyone named "Priya".
+Put equality columns first and the range or sort column last.

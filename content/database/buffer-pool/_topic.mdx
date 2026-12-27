@@ -1,0 +1,141 @@
+---
+title: Buffer Pool
+slug: buffer-pool
+part: storage
+order: 4
+itemsLabel: Questions
+oneLiner: "Every read and write happens on a page in memory. The buffer pool decides which pages stay, which go, and when changed pages may reach disk."
+---
+
+## What is the buffer pool, and why does the database need its own cache?
+
+The **buffer pool** is a large area of memory where the database keeps copies of pages. Every query
+reads and changes pages **there**, never on disk directly. A page is read from disk the first time it's
+needed; after that it's a memory access, about a thousand times cheaper. On a healthy OLTP server, more
+than 99% of page requests are **hits**.
+
+The operating system already caches files, so why another cache? Because the database knows things the
+OS doesn't:
+
+- which pages are **index roots and internal pages**, needed by almost every query;
+- which pages are **dirty** and must **not** be written before their log records (the WAL rule, below);
+- which pages a big scan will touch **only once** and shouldn't push out the hot ones.
+
+The two engines split memory differently:
+
+| | MySQL InnoDB | PostgreSQL |
+| --- | --- | --- |
+| Its own cache | the **buffer pool**: usually **50–75% of RAM** (`innodb_buffer_pool_size`) | **shared buffers**: usually **~25% of RAM** (`shared_buffers`) |
+| The OS file cache | **bypassed** (`O_DIRECT`), so pages aren't cached twice | **used** as a second layer: a miss in shared buffers is often a hit in the OS cache |
+
+## What's inside the buffer pool?
+
+The memory is divided into **frames**, slots each the size of one page (16 KB / 8 KB). Around them the
+engine keeps:
+
+- a **page table**, a hash map from *(file, page number)* to *frame*. That's how "is page 7 of the orders
+  table in memory?" is answered instantly;
+- a small **header per frame**:
+
+| Field | Meaning |
+| --- | --- |
+| page id | which page this frame holds |
+| **pin count** | how many threads are using the page right now. A pinned page can't be evicted |
+| **dirty flag** | changed in memory, not yet written to disk |
+| **page LSN** | the last log record that changed this page |
+| usage info | its position in the LRU list (InnoDB) or a usage counter (Postgres), used to pick a page to evict |
+| latch | the [latch](/database/latches/) that protects the page's bytes while a thread reads or changes them |
+
+## What happens when a query needs a page?
+
+1. Look the page up in the **page table**.
+2. **Hit:** pin the frame, latch it, read or change the bytes, unlatch, unpin. Done.
+3. **Miss:** find a frame to use:
+   - take a **free** frame, if any;
+   - otherwise **evict** a page: pick a victim that isn't pinned. If it's **dirty**, it must be written to
+     disk first.
+4. Read the page from disk into the frame, add it to the page table, and carry on as for a hit.
+
+A miss that has to write a dirty victim first costs **two** disk I/Os before the query can continue.
+That's why engines work hard to keep clean, free frames available (below).
+
+## How does the database choose which page to evict?
+
+The basic idea is **least recently used**: evict the page nobody has touched for longest. A plain LRU
+has one big weakness. A single large **table scan** touches every page of the table once, and would push
+the whole working set out of memory. Both engines guard against that.
+
+**InnoDB: an LRU list with a midpoint.**
+
+```
+ young (hot) sublist: ~5/8                  old sublist: ~3/8
+ [ head ─────────────────────── midpoint ────────────────────── tail ]
+                                    ▲                              │
+                    new pages enter here                    evicted from here
+```
+
+- A newly read page enters at the **midpoint**, at the head of the *old* sublist, not at the top.
+- It moves to the *young* end only if it's touched again **more than 1 second later**
+  (`innodb_old_blocks_time`).
+- A table scan reads each page and moves on within milliseconds. Its pages never qualify, stay in the old
+  sublist, and are evicted first. The hot pages in the young sublist survive.
+
+**Postgres: clock sweep.**
+
+- Each frame has a **usage count** (0–5). Every access increments it.
+- To find a victim, a "clock hand" sweeps around the frames. Each one it passes gets its count reduced by 1. The
+  first unpinned frame it finds at **0** is evicted.
+- Big sequential scans, VACUUM and bulk writes use a small **ring buffer** of a few frames, reused over
+  and over, instead of the whole pool. So a full scan can't flush out the hot pages.
+
+## Can a dirty page be written to disk before its transaction commits?
+
+**Yes.** This is called **steal**, and both engines allow it. Without it, one huge transaction could fill
+memory with dirty pages it isn't allowed to write. But there's one rule:
+
+> **The WAL rule:** a dirty page may be written to disk only after the log records describing its changes
+> are on disk, that is, after the log is flushed up to the page's LSN.
+
+If the page reached disk first and the server crashed, the disk would hold a change with no log record,
+and recovery would have no way to undo it. So evicting a page whose LSN is newer than the flushed log
+point **forces a log flush first**. How the log is then used to redo and undo is on
+[WAL and Crash Recovery](/database/wal-and-recovery/).
+
+## Who writes dirty pages to disk?
+
+**Not the committing transaction.** COMMIT flushes only the log. The dirty pages are written later by
+background threads, for two reasons:
+
+- **to keep free frames available**, so a query that misses doesn't have to write a dirty victim first;
+- **for checkpoints**: the log can only be recycled once every page changed by its old records is on
+  disk.
+
+| | MySQL InnoDB | PostgreSQL |
+| --- | --- | --- |
+| Who writes | **page cleaner** threads | the **background writer** (keeps clean frames available) and the **checkpointer** (writes everything dirty at each checkpoint) |
+| Pacing | *adaptive flushing*: writes faster as the redo log fills up | checkpoints spread their writes over `checkpoint_completion_target` (90% of the interval) |
+| When they fall behind | the redo log fills up and InnoDB **stalls writes** to flush synchronously (*sync flush*) | queries must write dirty victims themselves (*backend writes*); a checkpoint is forced early when WAL reaches `max_wal_size` |
+
+## How do you know if the buffer pool is big enough?
+
+Watch the **hit ratio** and how often reads go to disk:
+
+| | MySQL | PostgreSQL |
+| --- | --- | --- |
+| Hit ratio | `Innodb_buffer_pool_reads` (from disk) vs `Innodb_buffer_pool_read_requests` (all), or the hit rate in `SHOW ENGINE INNODB STATUS` | `blks_hit` vs `blks_read` in `pg_stat_database` |
+| What's cached | `information_schema.INNODB_BUFFER_PAGE` | the `pg_buffercache` extension |
+
+A falling hit ratio and rising read latency mean the **working set** (the pages queries actually touch)
+no longer fits. After a restart the pool starts empty, so expect a few minutes of misses. Both engines
+can reload the previously cached pages; see
+[Pages and Indexes](/database/pages-and-indexes/).
+
+## Failure cases
+
+| What happens | You see | Fix |
+| --- | --- | --- |
+| Working set larger than the pool | hit ratio drops; reads hit disk; latency rises sharply | more RAM / a bigger pool, or a smaller hot set (archive old data, better indexes) |
+| Cold restart | slow for minutes until the pool warms up | buffer pool dump/load (MySQL), `pg_prewarm` (Postgres) |
+| A big report evicts the hot pages | OLTP slows during the report | mostly handled by midpoint LRU / ring buffers; run reports on a replica |
+| Page cleaning can't keep up with writes | periodic write stalls (InnoDB sync flush) or backend writes (Postgres) | larger redo log / `max_wal_size`, faster storage, tune the cleaners |
+| Postgres `shared_buffers` set to most of RAM | worse, not better: pages cached twice, too little left for the OS | ~25% of RAM; let the OS cache do the rest |

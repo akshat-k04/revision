@@ -1,0 +1,170 @@
+---
+title: Replication and CAP
+slug: replication-and-cap
+part: scaling
+order: 11
+itemsLabel: Questions
+oneLiner: "Copies of the same data on several machines: what they buy, what replica lag breaks, and how CAP forces a choice between consistency and availability."
+---
+
+## What is replication, and why do it?
+
+**Replication** keeps a full copy of the same data on several machines. One server, the **primary**
+(leader), takes the writes; the others, **replicas**, apply the same changes. Three reasons to pay for it:
+
+- **Read scaling.** A product page gets 50,000 reads per second and 200 writes. One primary and four
+  replicas spread the reads five ways; the primary only handles the writes.
+- **High availability.** The primary's disk dies at 2 a.m. A replica is promoted within seconds and the
+  app keeps working, instead of waiting hours for a restore from backup.
+- **A copy near the users.** A replica in Singapore serves South-East Asian users in 5 ms instead of the
+  60 ms round trip to Mumbai.
+
+Replication copies **all** the data to every node. It does not help when the data outgrows one machine;
+splitting it does: [Sharding](/database/sharding/).
+
+## How does a replica get the changes?
+
+The primary already writes every change to a log for crash recovery. Replication ships that log:
+
+- **MySQL**: the replica pulls the **binlog** into a local relay log and replays the events.
+- **Postgres**: the primary streams its **WAL** to the standby, which replays it byte for byte.
+
+Who is allowed to accept writes decides the shape:
+
+| Shape | Who takes writes | Used by | The catch |
+| --- | --- | --- | --- |
+| Single-leader | one primary | MySQL, Postgres, MongoDB replica sets | the primary is the write bottleneck; failover needed when it dies |
+| Multi-leader | one primary per region | MySQL Group Replication in multi-primary mode, cross-region setups | two regions edit the same row at once: a **conflict** to resolve |
+| Leaderless | any node; client writes to several | Cassandra, ScyllaDB, DynamoDB | correctness depends on quorums; replicas can disagree for a while |
+
+## Synchronous or asynchronous replication?
+
+The core question: does COMMIT return **before** or **after** a replica has the change?
+
+**Asynchronous** (the default in MySQL and Postgres): the primary commits locally and tells the client OK;
+the change reaches replicas a few milliseconds later.
+
+- Good: commits are fast, and a slow or dead replica never slows writes.
+- Bad: **failover can lose commits.** A customer places an order, gets "Order confirmed", and the primary
+  crashes 5 ms later. The promoted replica never received that order. The customer has a confirmation;
+  the database has no order.
+
+**Synchronous**: COMMIT waits until at least one replica has the change.
+
+- Good: no acknowledged commit is lost when the primary dies.
+- Bad: **every commit pays a network round trip**, and a sick replica hurts writes. With the replica in
+  another city, every commit takes 20 ms longer; if that replica hangs, writes hang with it.
+
+The two engines' versions:
+
+- MySQL **semi-synchronous**: COMMIT waits until one replica has **received** the binlog event (not
+  applied it). If no replica answers within `rpl_semi_sync_source_timeout`, it silently falls back to async.
+- Postgres `synchronous_standby_names` with `synchronous_commit = remote_apply`: COMMIT waits until the
+  standby has **applied** the change, so a read there sees it. It never falls back: no standby, no commits.
+
+The usual middle ground: one synchronous replica nearby for no data loss, the rest asynchronous for reads.
+(This is the same "durable on which machine?" question from [ACID Properties](/database/acid/).)
+
+## What is replication lag, and what does it break?
+
+**Replication lag** is how far a replica is behind the primary: usually milliseconds, but seconds or
+minutes during a bulk update or a long-running query on the replica. Watch it with `Seconds_Behind_Source`
+(MySQL `SHOW REPLICA STATUS`) or `replay_lag` in `pg_stat_replication` (Postgres).
+
+Lag breaks two guarantees users take for granted:
+
+- **Read-your-writes.** A user uploads a new profile photo. The write goes to the primary. The page reloads
+  and the read goes to a replica that is 2 seconds behind: the **old photo** appears. The user thinks the
+  upload failed and uploads again.
+- **Monotonic reads.** A user refreshes a comment thread twice. The first read hits a fresh replica and
+  shows 12 comments; the second hits a lagging one and shows 10. Comments appear to **vanish**, and time
+  seems to go backwards.
+
+The fixes, from simplest:
+
+| Fix | How | Cost |
+| --- | --- | --- |
+| Read from the primary after a write | for 10 seconds after a user writes, route **that user's** reads to the primary | more load on the primary |
+| Sticky sessions | pin each user to one replica, so their reads never go back in time | fixes monotonic reads only; uneven load |
+| Wait for the replica's position | remember the write's position; the replica waits until it has applied it | the read may wait |
+
+For the third: MySQL passes the write's GTID to `WAIT_FOR_EXECUTED_GTID_SET(gtid, timeout)` on the replica;
+Postgres compares the replica's `pg_last_wal_replay_lsn()` with the LSN noted after the write.
+
+## What is the CAP theorem?
+
+A distributed data store can promise at most two of three properties **while the network is partitioned**:
+
+- **Consistency (C)**: every read sees the latest completed write, as if there were one copy of the data
+  (**linearizability**).
+- **Availability (A)**: every request that reaches a running node gets a non-error answer.
+- **Partition tolerance (P)**: the system keeps working when messages between nodes are lost.
+
+This C is **not** the C in ACID. ACID's C means constraints hold inside one database; CAP's C means
+replicas agree. See [ACID Properties](/database/acid/).
+
+Networks do fail, so P isn't something you can opt out of. The real choice is what to do **during** a
+partition. Example: three nodes, two in Mumbai and one in Delhi, and the link between the data centres
+goes down. A user in Delhi updates their address.
+
+- **CP** (choose consistency): the Delhi node can't reach a majority, so it **refuses** the write with an
+  error. No node ever returns stale or conflicting data, but Delhi users are down until the link returns.
+- **AP** (choose availability): the Delhi node **accepts** the write. Meanwhile a Mumbai node serves the
+  old address to a delivery agent. Both sides stay up; when the link heals, the two versions must be
+  reconciled.
+
+CAP says nothing about the normal case. **PACELC** fills that in: if **P**artitioned, choose **A** or
+**C**; **E**lse, choose **L**atency or **C**onsistency. Even with a healthy network, waiting for replicas
+to agree costs time, so most systems trade some consistency for speed every day, not just during outages.
+
+## How do you guarantee strong (exact) consistency?
+
+Every technique comes down to one idea: a write and a later read must **meet** on at least one node that
+has the latest value.
+
+- **Read from the leader.** All reads and writes go to the primary, with synchronous replication so a
+  failover doesn't lose acknowledged writes. Replicas are for failover, not for reads.
+- **Quorums.** With **N** copies, a write waits for **W** acks and a read asks **R** nodes. If
+  **R + W > N**, every read set overlaps every write set. With N = 3, W = 2, R = 2: the write lands on
+  nodes A and B; a read asks B and C; B has the new value, and its newer timestamp wins over C's.
+  (On its own, quorum overlap still has edge cases with concurrent writes; Cassandra uses Paxos-based
+  lightweight transactions when it needs a true compare-and-set.)
+- **Consensus for the leader.** Raft (etcd, CockroachDB; MongoDB uses a Raft-like protocol) lets a node
+  become leader only with votes from a **majority**. In the Mumbai/Delhi partition the lone Delhi node can
+  never win, so there are never two leaders accepting conflicting writes (**split brain**).
+
+The price is the same in every case:
+
+- **Latency.** A bank balance read with quorum waits for two of three nodes. If one is in another region,
+  every read and write pays that round trip.
+- **Unavailability.** During the partition the minority side returns errors. A bank accepts this: refusing
+  a withdrawal for a minute is far better than letting the same ₹10,000 be withdrawn in both cities.
+
+## What is eventual consistency, and when is it fine?
+
+**Eventual consistency** promises only this: if writes stop, all replicas **converge** to the same value.
+Until then, different nodes may answer differently.
+
+- **Fine**: like counts, view counts, feeds, "last seen" times. A post showing 1,204 likes on one phone and
+  1,206 on another for two seconds hurts nobody, and the system stays fast and up during failures.
+- **Not fine**: bank balances, inventory, seat booking. Two replicas each see "1 seat left" and each sell
+  it; the conflict is found only after both customers have paid.
+
+When two replicas accepted different writes, something must pick the winner. The common rule is
+**last-write-wins** by timestamp (Cassandra, ScyllaDB): simple, but the losing write is silently dropped.
+Alternatives keep both versions (version vectors) or use data types that merge by design (CRDTs).
+
+## Which systems lean CP, and which AP?
+
+The labels are rough: most systems are tunable, and the setting decides the behaviour.
+
+| System and setting | Leans | During a partition |
+| --- | --- | --- |
+| Postgres / MySQL, single primary, synchronous replica, reads on primary | CP | writes stop if the sync replica is unreachable (MySQL semi-sync falls back to async instead) |
+| Postgres / MySQL with async replicas serving reads | neither cleanly | primary keeps writing; replicas serve stale reads; failover can lose commits |
+| MongoDB, `w: "majority"`, reads from primary with `readConcern: "majority"` | CP | a primary cut off from the majority steps down; that side rejects writes |
+| Cassandra / ScyllaDB, consistency level `ONE` | AP | any reachable replica answers, possibly stale |
+| Cassandra / ScyllaDB, `QUORUM` for reads and writes | closer to CP | requests fail if a quorum of replicas can't be reached |
+
+Cassandra and ScyllaDB set the consistency level **per query**: a payments table can use `QUORUM` while
+a likes counter on the same cluster uses `ONE`.

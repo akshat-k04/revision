@@ -1,0 +1,85 @@
+---
+title: How a Query Runs
+slug: how-a-query-runs
+part: planning
+order: 1
+itemsLabel: Questions
+oneLiner: "SQL in, rows out. Between them: a planner, B+trees, a buffer pool, two logs and a lock manager."
+---
+
+## The parts, once
+
+The engine modelled throughout this section is **InnoDB** (MySQL's storage engine). Where Postgres
+works differently, the pages say so.
+
+| Part | What it is | Why it has to exist |
+| --- | --- | --- |
+| **Parser** | turns SQL text into a tree, resolves table and column names | SQL is text; nothing can execute text |
+| **Optimizer** | chooses *how* to run the query: which index, which join order | the same query can cost 1 page read or 1 million; picking well is most of performance |
+| **Executor** | runs the chosen plan, pulling rows from the storage engine | — |
+| **Page** | the unit of storage and I/O: 16 KB in InnoDB, 8 KB in Postgres | disks and caches move blocks, not rows |
+| **B+tree index** | a balanced tree of pages; leaves sorted by key, linked left to right | find any key in 3–4 page reads, and scan ranges in order |
+| **Clustered index** | InnoDB's table itself: a B+tree on the primary key whose leaves hold the **rows** | the row *is* where the key is — no separate lookup for PK reads |
+| **Buffer pool** | the in-memory cache of pages | RAM is ~1000× faster than disk; every read and write goes through it |
+| **Redo log (WAL)** | an append-only log of every change, flushed on commit | makes commits durable with one sequential write instead of random page writes |
+| **Undo log** | the previous version of every changed row | rollback, and MVCC: older readers keep seeing older versions |
+| **Lock manager** | row and range locks, held until commit | stops two transactions writing the same row at once |
+| **Latch** | a short-lived mutex on a page or in-memory structure | stops two threads corrupting the same page's bytes |
+
+## Life of an UPDATE
+
+`UPDATE accounts SET balance = 0 WHERE id = 50` — every part above, in order.
+
+<Flow title="UPDATE, from SQL to durable">
+  <Step actor="Parser" title="Parse and resolve">
+    Text → tree; `accounts`, `balance`, `id` resolved against the data dictionary.
+  </Step>
+  <Step actor="Optimizer" title="Choose an access path">
+    `id` is the primary key: a point lookup on the clustered index beats everything else.
+  </Step>
+  <Step actor="B+tree + buffer pool" title="Find the row">
+    Root → internal → leaf, each page fetched through the buffer pool (a miss means a disk read) and
+    **latched** briefly while it's read.
+  </Step>
+  <Step actor="Lock manager" title="Lock the row">
+    An **X lock** on id 50, held until commit.
+    <Breaks>Another transaction holds a lock on it: wait — up to `innodb_lock_wait_timeout` (50 s), or until a deadlock is detected.</Breaks>
+  </Step>
+  <Step actor="Undo log" title="Save the old version">
+    The current row goes to undo, so rollback can restore it and older snapshots can still read it.
+  </Step>
+  <Step actor="Redo log + page" title="Log, then change the page in memory">
+    A redo record describing the change is appended to the log buffer; the row on the leaf page is
+    rewritten **in the buffer pool**. The page is now dirty. Nothing is on disk yet.
+  </Step>
+  <Step actor="Commit" title="Flush the log, release the locks">
+    The redo log is fsync'd up to the COMMIT record — that's the moment of durability. Locks released.
+    <Breaks>Crash before this fsync: the change is lost, correctly — it was never committed. Crash after: recovery replays it from the log.</Breaks>
+  </Step>
+  <Step actor="Page cleaner" title="Later: write the page">
+    The dirty page is written to the data file in the background, long after the commit returned.
+  </Step>
+</Flow>
+
+The surprise for most engineers: **a commit writes the log, not the table.** Data pages reach disk
+later, in bulk; the log is what makes that safe.
+
+## Two families: InnoDB and Postgres
+
+| | InnoDB (MySQL) | Postgres |
+| --- | --- | --- |
+| Table storage | **clustered**: rows live in the PK B+tree | **heap**: rows in an unordered file; every index, including the PK, points to a tuple location (ctid) |
+| Secondary index points to | the **primary key** | the tuple's **physical location** |
+| An UPDATE | overwrites the row in place; old version → **undo log** | writes a **new tuple**; old one stays in the table, marked by `xmax` |
+| Old versions cleaned by | **purge** (background) | **VACUUM** |
+| Rollback | apply undo — work proportional to the transaction | mark it aborted — nearly free |
+| Default isolation | REPEATABLE READ | READ COMMITTED |
+
+Neither is "better": InnoDB makes PK lookups and range scans by PK cheap and keeps the table
+compact; Postgres makes updates and rollbacks cheap but needs VACUUM to keep tables from bloating.
+
+## The lab
+
+Everything in this section can be watched happening: the [Database Lab](/database/lab/) runs a small
+real engine — B+trees, buffer pool, redo and undo logs, a lock manager, MVCC — and narrates each step.
+Each page also embeds the scenarios that belong to it.

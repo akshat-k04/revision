@@ -1,0 +1,30 @@
+---
+title: What is two-phase locking (2PL)?
+order: 10
+---
+
+<Crux label="Answer">
+A rule for **when** a transaction may take and release locks. It runs in two phases:
+
+1. **Growing phase**: it takes locks as it needs them, and releases none;
+2. **Shrinking phase**: once it releases **any** lock, it may never take another one.
+
+If every transaction follows this rule, any interleaving of them produces the same result as running
+them one after another (**serializable**). No transaction can see half of another's work, because a
+lock it needs is released only once the holder has taken everything it will ever need.
+
+**Strict 2PL** (what databases actually use) holds every **write** lock until **COMMIT / ROLLBACK**.
+Releasing one earlier would let another transaction read or overwrite a change that might still be
+rolled back, which forces *cascading aborts*. *Rigorous* 2PL holds **all** locks, read and write,
+until the end.
+
+Where you meet it:
+
+- **Write locks** in both Postgres and MySQL follow strict 2PL: taken as rows are reached, released
+  only at the end.
+- **MySQL SERIALIZABLE** is rigorous 2PL: plain SELECTs take S locks and keep them until commit.
+- **Postgres SERIALIZABLE is not 2PL.** It uses snapshots plus SSI: readers take no blocking locks.
+
+The price of 2PL is **waiting and deadlocks**: transactions hold locks longer and can end up waiting on
+each other in a circle.
+</Crux>

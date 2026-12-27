@@ -1,0 +1,112 @@
+---
+title: Sharding
+slug: sharding
+part: scaling
+order: 10
+itemsLabel: Questions
+oneLiner: "Splitting one table's rows across many servers: how to pick a shard key, what you gain, and what you give up."
+---
+
+## What is sharding?
+
+**Sharding** splits a table's rows across several database servers. Each server, a **shard**, is a full,
+independent database holding only some of the rows. No single server has all the data.
+
+Example used on this page: an e-commerce `orders` table with 400 million rows, sharded by `customer_id`
+across **4 servers**. All of customer 1042's orders live on shard 2; shards 1, 3 and 4 have none of them.
+
+[Partitioning](/database/partitioning/) splits a table into pieces inside **one** server; sharding puts the
+pieces on **different** servers. Each shard is usually also replicated for failover
+([Replication and CAP](/database/replication-and-cap/)): replication **copies** the same data, sharding
+**splits** it.
+
+## How do you choose a shard key?
+
+The **shard key** is the column that decides which shard a row goes to. A good key does two things:
+spreads writes evenly, and keeps the rows that one common query needs on one shard.
+
+| Strategy | How it maps a row | What goes wrong |
+| --- | --- | --- |
+| **Range** | `customer_id` 1–100M to shard 1, 100M–200M to shard 2, ... | Range on `created_at` sends **every new order** to the last shard: one shard is hot, three sit idle |
+| **Hash** | `hash(customer_id) % 4` | Even spread, but a range query ("customers 1000 to 2000") hits every shard, and changing 4 to 5 moves most rows |
+| **Directory** | a lookup table maps each key to a shard | Flexible (move one huge customer to its own shard), but every query pays an extra lookup, and that table must be cached and replicated or it takes everything down |
+
+For `orders`, `customer_id` is a good key: the hottest query is the "My orders" page, and it stays on one
+shard. `order_id` would scatter one customer's orders over all 4 shards. `country` would put 90% of the rows
+on the "India" shard.
+
+## How does a query find the right shard?
+
+Something has to turn the shard key into a server:
+
+- **The application**: a library hashes `customer_id` and picks a connection. Simple, but every service must
+  share exactly the same logic.
+- **A proxy** that looks like one database to the app: **Vitess** for MySQL, **Citus** (an extension with a
+  coordinator node) for Postgres.
+- **Built into the database**: MongoDB routes through `mongos`; Cassandra and ScyllaDB let any node forward a
+  request to the owner of the key.
+
+If the query includes the shard key, it goes to **one** shard. If not, the router sends it to **every** shard
+and merges the results. This is called **scatter-gather**.
+
+## What does sharding give you?
+
+**1. Write capacity grows with servers.** Read replicas don't help writes: every replica replays every write.
+If one primary tops out at 10,000 order inserts per second during a sale, 4 shards take about 40,000, because
+each insert lands on only one of them.
+
+**2. The working set fits in memory again.** A 2 TB `orders` table on a server with 256 GB of RAM can't keep
+its `customer_id` index in memory, so lookups go to disk. Split 4 ways, each shard has 500 GB and its hot
+index pages stay cached. Backups, restores and `ALTER TABLE` also run on 500 GB pieces instead of 2 TB.
+
+**3. A failure hurts fewer users.** If shard 3 goes down, the 25% of customers on it can't see their orders.
+The other 75% notice nothing.
+
+## What does it cost?
+
+**1. Queries without the shard key hit every shard.** The finance report "all orders over ₹10,000 yesterday"
+has no `customer_id`, so the router queries all 4 shards, waits for the **slowest**, and merges. With 64
+shards it's 64 queries per report. Joins suffer the same way: if `products` is sharded by `product_id`,
+joining it to `orders` crosses servers. The usual fixes are copying small tables to every shard and sending
+analytics to a separate warehouse.
+
+**2. Transactions across shards lose ACID.** A wallet transfer of ₹500 from customer A (shard 1) to customer B
+(shard 3) can't run in one `BEGIN ... COMMIT`, because a transaction lives on one server. If the debit commits
+on shard 1 and shard 3 crashes before the credit, ₹500 disappears. You either use **two-phase commit** (slow,
+and it blocks if the coordinator dies) or a **saga**: debit, credit, and refund if the credit fails, accepting
+a short window where the books don't balance. The same applies to global rules: "email must be unique" and
+auto-increment IDs only work per shard, so you need a separate lookup table and globally unique IDs.
+
+**3. A hot key can't be split.** A large B2B customer placing 5 million orders lives on one shard. During a
+sale that shard runs at 100% CPU while the others idle, and adding shards doesn't help, since the key still
+maps to one place. Fixes: give that customer its own shard (a directory entry), or spread its rows by adding a
+suffix to the key (`customer_id` plus a bucket 0–7), at the price of reading all 8 buckets for "My orders".
+
+On top of these, you now run 4 databases: 4 sets of backups, monitoring and schema migrations.
+
+## What happens when you need more shards?
+
+**Resharding** moves rows to new servers. With `hash % N`, going from 4 to 5 shards moves about **80%** of the
+rows, because a row stays only when `hash % 4` equals `hash % 5`. The copy runs while writes keep arriving, so
+it means a background copy, replaying the changes made during the copy, and a brief write pause to switch
+routing. It is the riskiest routine operation in a sharded system.
+
+**Consistent hashing** reduces the movement. Shards and keys are placed on a ring of hash values, and a key
+belongs to the next shard clockwise. A new fifth shard takes only the keys between itself and its neighbour,
+about 1/5 of the data. Each server owns many small slices of the ring (**virtual nodes**) so the load stays
+even. Cassandra and ScyllaDB work this way. Vitess and Citus use a related trick: pre-split into many logical
+shards (say 256) mapped onto 4 servers, then move whole logical shards to new servers without rehashing.
+
+## When should you shard?
+
+Last, after the cheaper options are used up:
+
+| Problem | Try first |
+| --- | --- |
+| Slow reads | indexes, caching, read replicas |
+| One huge table, slow maintenance or purges | [partitioning](/database/partitioning/) |
+| Server too small | a bigger server: a single machine with dozens of cores and terabytes of RAM goes a long way |
+| Writes or data exceed the biggest server you can buy | sharding |
+
+If you do shard, choose the key carefully up front. Changing the shard key later means rewriting and moving
+every row.

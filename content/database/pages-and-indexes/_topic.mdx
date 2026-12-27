@@ -1,0 +1,238 @@
+---
+title: Pages and Indexes
+slug: pages-and-indexes
+part: storage
+order: 3
+itemsLabel: Questions
+oneLiner: "Everything is a page. A B+tree finds any key in 3–4 of them; how the table and its indexes are laid out decides how many pages each query touches."
+---
+
+## What is a page, and why does everything count in pages?
+
+Disks and SSDs read and write in blocks, and the cost is mostly **per request**, not per byte. So a
+database never reads "a row". It reads the **page** holding it: 16 KB in InnoDB, 8 KB in Postgres. It
+caches pages, logs page changes, and latches a page while touching it. Every cost on this page is a
+**count of pages read**.
+
+## Why do databases use a B+tree for indexes?
+
+A table needs two things, on data far larger than memory: *find the row with key K*, and *give me the
+keys between A and B, in order*. A B+tree does both:
+
+- **Huge fan-out.** An internal page holds about a thousand (separator key, child page) pairs. Three
+  levels address roughly 100 million rows, four levels about 100 billion.
+- **Always balanced.** Every leaf is at the same depth, so every lookup costs the same. When a page is
+  full, it **splits** in two and pushes a separator up to its parent. The tree grows at the root,
+  never lopsided.
+- **Linked leaves.** Each leaf points to the next one, so a range or an `ORDER BY` is one walk down,
+  then a walk sideways.
+
+A hash index finds one key slightly faster, but can't do ranges or ordering. That's why the B+tree is
+the default index almost everywhere.
+
+## What's the difference between a B-tree and a B+tree?
+
+| | B-tree | B+tree |
+| --- | --- | --- |
+| Where the data / row pointers live | in **every** node, internal ones too | **only in the leaves**. Internal nodes hold just separator keys |
+| Fan-out of an internal node | lower: each entry also carries data | **higher**: keys only, so ~1,000 per page and a shorter tree |
+| Lookup cost | varies: a key may be found high up, or at the bottom | always the same: down to a leaf |
+| Range scan | an in-order walk that keeps going up and down the tree | find the first key, then follow the **leaf links** sideways |
+| Used by | rarely, for database indexes | **InnoDB, Postgres, almost every database** |
+
+The B+tree gives up "sometimes finding a key early" in exchange for a shorter tree and cheap range scans.
+Both matter more on disk. (Postgres calls its index type `btree`, but it is a B+tree.)
+
+## How does InnoDB store a table and its indexes?
+
+**The table *is* the primary-key B+tree** (the *clustered index*). Its leaves hold the full rows, sorted by
+primary key. There's no separate table file.
+
+- A primary-key lookup ends **at the row itself**.
+- A range on the primary key reads rows that sit next to each other on disk.
+- The choice of primary key decides the physical layout of the whole table.
+
+Every other index is a **secondary index**: another B+tree whose leaves hold the indexed columns **plus
+the row's primary key**. `idx_city(city)` stores `(city, id)`. Finding a row by city is **two walks**:
+`idx_city` to get the id, then the clustered index to get the row.
+
+Why store the primary key and not a disk address? Rows move inside the clustered index when pages split.
+An address would go stale, but the primary key never changes.
+
+## How does Postgres store a table and its indexes?
+
+Rows live in an unordered **heap** file. **Every** index, the primary key's included, is a separate
+B+tree whose leaves hold a **ctid**: the row's (page, slot) address in the heap. Postgres has no
+clustered index: every index works the same way, and each lookup is one index walk plus **one heap
+page** read directly by address.
+
+The catch is the other way round from InnoDB. An UPDATE writes a new row version with a **new ctid**, so
+**every index** on the table needs a new entry. The exception is a *HOT* update (heap-only tuple): when
+the new version fits on the same page and no indexed column changed, the indexes are left alone. In
+InnoDB, secondary indexes store the primary key, so they're untouched unless an indexed column changes.
+
+## After a restart, is the index rebuilt, or read from disk?
+
+**Read from disk.** An index is made of pages stored in files, just like the table (InnoDB: inside the
+table's `.ibd` file; Postgres: one file per index). Nothing is rebuilt. What starts empty is the **buffer
+pool**: pages are read from disk the first time a query needs them. That's the **cold start**.
+
+**Can the index on disk be behind the data?** The files can lag, but table and index never disagree once
+the database is open:
+
+- index pages change in the **same transaction** as the row, and every index change is written to the
+  **redo log / WAL**, exactly like a table change;
+- dirty table and index pages reach disk later, at different moments, so after a crash both may be
+  behind;
+- before accepting connections, **crash recovery replays the log**, bringing table and index pages to
+  the same point. After a clean shutdown, everything was flushed first.
+
+To warm up faster, MySQL reloads the list of pages that were cached at shutdown
+(`innodb_buffer_pool_dump_at_shutdown` / `load_at_startup`, on by default), and Postgres has `pg_prewarm`.
+
+## How many pages does one lookup read?
+
+**One page per tree level**, because every search starts at the root. A 16 KB internal page holds about
+1,000 keys and a leaf perhaps 100 rows:
+
+| Tree height | Rows it can hold (roughly) |
+| --- | --- |
+| 2 | ~100 thousand |
+| 3 | ~100 million |
+| 4 | ~100 billion |
+
+Most tables are 3–4 levels deep. For one row on a cold start, with height 3:
+
+| Lookup | InnoDB | Postgres |
+| --- | --- | --- |
+| by primary key | **3**: root → internal → leaf, which holds the row | **4**: 3 index pages + 1 heap page |
+| by a secondary index | **6**: 3 in the secondary index for the primary key, then 3 in the clustered index | **4**: 3 index pages + 1 heap page (every index works alike) |
+
+On a **warm** server, the root and internal pages are small and hot, so they're almost always cached.
+Usually only the leaf can miss: **0–1 disk reads** per walk. For a secondary index matching **N rows**,
+add about **one random page read per row** for the second step (InnoDB: a clustered leaf; Postgres: a
+heap page). That's why an index matching many rows can lose to a full scan.
+
+## How can a query read a table?
+
+### Table scan
+
+Read **every page** of the table, start to finish, and check each row. (InnoDB walks the clustered
+index's leaves; Postgres reads the heap; EXPLAIN calls it `ALL` or `Seq Scan`.) Sequential reads are
+fast per page, so this wins when a query needs a **large share** of the table, often more than a few
+percent of rows.
+
+### Index scan
+
+Walk the index to the first match, read sideways through the matching leaf entries, and for each one
+fetch the row: a clustered lookup in InnoDB, a heap page in Postgres. Best for **few** matches. Each match
+costs a random page read, so it gets expensive fast as matches grow. A **range scan** is the same thing
+over a range of keys: one walk down, then follow the leaf links.
+
+### Index-only scan (covering index)
+
+If **every column the query needs** is in the index, skip the row fetch entirely. In InnoDB, every
+secondary entry already carries the primary key, so `SELECT id … WHERE city = ?` is covered by
+`idx_city` for free. EXPLAIN shows `Using index`. Adding a column or two to an index to cover a hot
+query is one of the cheapest big wins in tuning.
+
+Postgres has one condition. The index has no visibility information (`xmin` / `xmax` are only in the
+heap), so it can skip the heap only for pages the **visibility map** marks *all-visible*. A table VACUUMed
+recently gets true index-only scans; one with many recent changes still visits the heap.
+
+### Bitmap scan (Postgres)
+
+For a **medium** number of matches, too many for an index scan's random reads but too few for a full
+scan:
+
+1. **Bitmap index scan:** walk the index and collect the ctids of all matches into a **bitmap**, one bit
+   per heap page (or per row), without touching the heap yet.
+2. **Bitmap heap scan:** read the marked heap pages **in physical order**, each page once, and re-check the
+   condition on its rows.
+
+Random reads become one ordered pass, and a page holding ten matches is read once, not ten times. Bitmaps
+from **different indexes** can also be combined: `WHERE city = 'Pune' OR age > 60` builds one bitmap per
+index and ORs them (`BitmapOr`), or ANDs them for `AND` (`BitmapAnd`). MySQL's closest equivalents are
+*index merge* (combining several indexes) and *Multi-Range Read* (sorting primary keys before fetching
+rows).
+
+| Matches | Usual choice |
+| --- | --- |
+| a handful | index scan, or index-only scan if covered |
+| hundreds to many thousands | bitmap scan (Postgres) |
+| a large share of the table | table scan |
+
+## Why do random ids (like UUIDv4) hurt a B+tree?
+
+An insert walks down to the leaf where its key belongs. If the leaf is full, it **splits**: half the
+entries move to a new page, and a separator goes up to the parent, which may split too. Where inserts land
+depends entirely on the key:
+
+| Key | Where inserts land | Result |
+| --- | --- | --- |
+| `AUTO_INCREMENT`, or time-ordered (UUIDv7, ULID, Snowflake) | always the **rightmost** leaf | one hot page stays cached; pages fill up completely; splits only at the edge |
+| random (UUIDv4, hashes) | **any** leaf | every insert touches a different page, likely not cached → a disk read; splits happen everywhere and leave pages ~half empty, so the index is bigger; more dirty pages to flush |
+
+In **InnoDB** this hits hardest when the random value is the **primary key**: it scatters the table
+itself, and every secondary index copies the 16-byte key into each entry. In **Postgres** the heap is
+unaffected, because rows are appended wherever there's space. But the primary-key index still gets
+random inserts, and each first touch of a page after a checkpoint writes a full page image to the WAL.
+
+The fix: use a time-ordered id (UUIDv7, ULID) when you need UUIDs, or an integer key with the UUID as a
+secondary column.
+
+## What is a bitmap index?
+
+A different **kind of index**, not to be confused with Postgres's bitmap *scan*. For each distinct value
+of a column, it stores a **bit array with one bit per row**: 1 if the row has that value.
+
+```
+status = 'NEW'      1 0 0 1 0 0 1 0 …
+status = 'PAID'     0 1 0 0 1 0 0 0 …
+status = 'SHIPPED'  0 0 1 0 0 1 0 1 …
+```
+
+- **Great for low-cardinality columns** (status, country, gender) and for combining conditions:
+  `status = 'NEW' AND country = 'IN'` is a bitwise AND of two arrays, which is extremely fast and
+  compresses well.
+- **Terrible for frequent writes.** Changing one row means updating bits in shared, compressed arrays,
+  and locking one bitmap can block many rows.
+
+That's why they live in **analytics** systems (Oracle data warehouses, column stores such as ClickHouse
+and Apache Druid) and **neither MySQL nor Postgres** offers them as a stored index type. Postgres gets
+some of the benefit at query time by building bitmaps on the fly (the bitmap scan above).
+
+## What is a bloom filter?
+
+A small structure that answers **"is this key possibly in the set?"** with either:
+
+- **"definitely not"**: always correct; or
+- **"maybe"**: usually right, sometimes a **false positive**. Never a false negative.
+
+How it works: a bit array of *m* bits and *k* hash functions. Adding a key sets the *k* bits its hashes
+point to. Checking a key looks at those *k* bits: if **any** is 0, the key was never added; if all are
+1, it **may** have been, or those bits were set by other keys. About **10 bits per key** gives roughly a
+1% false-positive rate, whatever the size of the keys.
+
+Where you meet it in databases:
+
+- **LSM-tree stores** (ScyllaDB / Cassandra, RocksDB): data sits in many immutable files (SSTables). Each
+  file has a bloom filter, so a read checks the filters and skips files that definitely don't contain
+  the key, instead of searching every file.
+- **Postgres's `bloom` extension**: an index that stores a small signature per row. It's useful for
+  equality searches on **any combination of many columns**, where a B+tree per combination would be too
+  many indexes. It answers "maybe" and Postgres re-checks the heap. (Postgres 14+ also offers bloom
+  filters inside BRIN indexes.)
+- **Query execution**: some engines build a bloom filter from one side of a join to throw away rows from
+  the other side early.
+
+## Failure cases
+
+| What happens | Why | You see | Fix |
+| --- | --- | --- | --- |
+| Inserts slow down as the table grows | random primary key: splits everywhere, cache misses | rising insert latency, bloated index | time-ordered keys |
+| Secondary indexes are huge (InnoDB) | a wide primary key is copied into every entry | index size ≫ expected | a compact surrogate key |
+| "Index exists but the query is slow" | thousands of matches, each a random row fetch | high rows examined | a covering index, or let it table-scan |
+| Index-only scan still reads the heap (Postgres) | visibility map not up to date | `Heap Fetches` in EXPLAIN ANALYZE | VACUUM more often |
+| Too many indexes | every write updates every index | slow writes, big buffer-pool footprint | drop unused indexes |
+| Postgres updates bloat every index | non-HOT updates: a new ctid needs an entry in every index | index growth on update-heavy tables | avoid indexing frequently updated columns; leave free space with `fillfactor` |

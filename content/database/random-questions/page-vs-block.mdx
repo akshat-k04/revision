@@ -1,0 +1,22 @@
+---
+title: What's the difference between a page and a block in an operating system?
+order: 5
+---
+
+<Crux label="Answer">
+They're units in **two different places**:
+
+| | **Page** | **Block** |
+| --- | --- | --- |
+| Belongs to | **memory**: virtual memory management | **storage**: disks and filesystems |
+| What it is | the unit in which virtual memory is mapped to physical memory (a page goes into a *frame*) | the unit in which a filesystem or device reads and writes data |
+| Typical size | 4 KB (huge pages: 2 MB, 1 GB) | filesystem block 4 KB; device sector 512 B or 4 KB |
+| Managed by | the MMU and page tables: page faults, swapping | the filesystem and the block-device layer |
+
+They meet in the **page cache**: when you read a file, the kernel loads its disk blocks into memory pages.
+With 4 KB on both sides, one block often fills one page, which is why the two words get mixed up.
+
+A **database page** (8 KB in Postgres, 16 KB in InnoDB) is a third thing: the database's own unit,
+spanning several filesystem blocks. That mismatch is why a database page can be written only partly
+during a power cut (a *torn page*; see [WAL and Crash Recovery](/database/wal-and-recovery/)).
+</Crux>

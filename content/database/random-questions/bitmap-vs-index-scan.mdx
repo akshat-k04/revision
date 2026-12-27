@@ -1,0 +1,32 @@
+---
+title: How does Postgres decide between a bitmap heap scan and an index scan?
+order: 3
+---
+
+<Crux label="Answer">
+By **estimated cost**. Two statistics decide most of it:
+
+1. **How many rows match** (selectivity, from `pg_stats`).
+2. **Correlation**: how closely the table's physical order follows the index order (`pg_stats.correlation`,
+   from −1 to 1).
+
+An **index scan** fetches heap rows in **index order**. With few matches, that's a handful of page reads,
+and it keeps the order, which `ORDER BY … LIMIT` loves. With many matches **and low correlation**, it
+jumps randomly around the heap and may read the same page again and again.
+
+A **bitmap scan** first collects all matching row addresses, sorts them by page, then reads each heap
+page **once, in physical order**. It wins when many rows match, scattered across the table. The cost is
+that the output loses index order, it must re-check the condition, and with too little `work_mem` the
+bitmap becomes *lossy* (whole pages, not rows), so every row on those pages is re-checked.
+
+| Situation | Usual plan |
+| --- | --- |
+| few matches, or the query needs index order with a `LIMIT` | index scan |
+| many matches, low correlation (rows scattered) | bitmap heap scan |
+| many matches, high correlation (e.g. an index on an insert-time column) | index scan: its reads are already nearly sequential |
+| combining two indexes with AND / OR | bitmap scan (BitmapAnd / BitmapOr) |
+| a large share of the table | sequential scan |
+
+Settings that shift the decision: `random_page_cost` (lower on SSDs → index scans look cheaper) and
+`effective_cache_size`. See [Pages and Indexes](/database/pages-and-indexes/) for how each scan works.
+</Crux>

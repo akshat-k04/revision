@@ -1,0 +1,374 @@
+---
+title: How Isolation Works in MySQL
+slug: mysql-isolation
+part: transactions
+order: 2.65
+itemsLabel: Questions
+oneLiner: "Same ideas as Postgres — snapshots for reads, locks for writes — built differently: versions in the undo log, locks on index records, and writes that ignore your snapshot."
+---
+
+This page covers only what **MySQL's InnoDB engine does differently**. Read and write locks, why MVCC
+exists, and how snapshots work in general are on [How Isolation Works](/database/isolation-internals/).
+
+## What's different from Postgres, in one table?
+
+| | PostgreSQL | MySQL InnoDB |
+| --- | --- | --- |
+| Where old versions live | in the table, as extra tuples | only the newest in the table; older ones in the **undo log** |
+| An UPDATE… | writes a new tuple next to the old one | changes the row **in place**, after copying the old values to undo |
+| Rollback | flip a status bit: instant | copy the old values back from undo: as slow as the work |
+| Commit log needed for reads | yes (`pg_xact`) | **no** |
+| Row locks stored | in the row (`xmax`) | in a **lock table in memory**, on **index records** |
+| UPDATE / FOR UPDATE reads | the snapshot (RR fails with 40001 if the row changed) | the **newest committed version**, ignoring the snapshot (*current read*) |
+| Range protection | none: the snapshot hides new rows | **gap / next-key locks** block inserts |
+| SERIALIZABLE | SSI: never blocks, aborts on conflict | **plain SELECTs take S locks**: blocks and deadlocks |
+| Default level | READ COMMITTED | **REPEATABLE READ** |
+
+## Where do the versions live?
+
+InnoDB stores the table **as** its primary-key index (the *clustered index*). Each row's record holds
+the **newest** version only, plus two hidden columns:
+
+- **`DB_TRX_ID`**: the transaction that last wrote this record;
+- **`DB_ROLL_PTR`**: a pointer to an **undo record** that holds the previous values.
+
+An UPDATE:
+
+1. copies the old values of the changed columns into an undo record;
+2. overwrites the record in place, and sets `DB_TRX_ID` = my transaction id;
+3. points `DB_ROLL_PTR` at the undo record.
+
+Undo records point to older undo records, so every row has a **version chain**, newest first. Asha after
+transaction 100 inserted her with ₹500, then 101 updated her to ₹600:
+
+```
+clustered index (the table)          undo log
+┌──────────────────────────────┐     ┌──────────────────────────────┐
+│ id 1 · Asha · ₹600           │     │ balance was ₹500             │
+│ DB_TRX_ID = 101              │     │ DB_TRX_ID = 100              │
+│ DB_ROLL_PTR ─────────────────┼────►│ DB_ROLL_PTR → (older, if any)│
+└──────────────────────────────┘     └──────────────────────────────┘
+```
+
+A **DELETE** doesn't remove the record. It sets a **delete-mark** flag; the background **purge** thread
+removes it later, once no transaction can still need it.
+
+## How does a reader find the right version?
+
+Each reader has a **read view**, InnoDB's snapshot. It's built from the list of active transactions:
+
+| Read view field | Meaning | Postgres equivalent |
+| --- | --- | --- |
+| `m_ids` | transactions **active** when the view was made | `xip` |
+| `low_limit_id` | the next transaction id; anything ≥ it started later | `xmax` |
+| `up_limit_id` | the smallest id in `m_ids`; anything below had finished | `xmin` |
+
+To read a row, InnoDB starts at the record in the table and asks: does its `DB_TRX_ID` count for my read
+view? If not, it follows `DB_ROLL_PTR`, rebuilds the previous version from undo, and asks again, until a
+version counts.
+
+A reader whose view has `m_ids = [101]` reads Asha's record. `DB_TRX_ID` is 101, which is active, so it
+doesn't count. The reader follows the pointer to the undo record with `DB_TRX_ID` 100, which counts. It
+gets **₹500**, without waiting for 101.
+
+**Why InnoDB needs no commit log:** a ROLLBACK copies the old values back from undo, so an aborted
+transaction leaves **no versions behind**. Every version a reader finds was written by a transaction
+that either committed or is still running, and the read view alone tells those apart.
+
+## What happens between an UPDATE and its COMMIT?
+
+**The row changes when the UPDATE runs, not at COMMIT.** The primary-key index *is* the table, so an
+UPDATE goes straight to the row in the clustered index:
+
+1. take an **X lock** on the row;
+2. copy the old values into an **undo record**;
+3. change the row **in place**, in its page in the buffer pool (memory). Set `DB_TRX_ID` = me and point
+   `DB_ROLL_PTR` at the undo record;
+4. write a **redo log** record of the change into the in-memory log buffer.
+
+From this point the table already holds the new, **uncommitted** value. If the change touches a column
+in a **secondary index**, that index is updated now too: the old entry is delete-marked and a new one
+inserted.
+
+**COMMIT doesn't touch the row or the index.** It only:
+
+1. flushes the redo log to disk up to the commit record. That's what makes the change durable;
+2. marks the transaction committed, so read views made from now on will see the change;
+3. releases all its locks, waking anyone waiting.
+
+The changed page stays in memory as a *dirty page*, and a background thread writes it to the data file
+later. If the server crashes first, recovery replays the redo log.
+
+**Meanwhile, other transactions:**
+
+| # | T1 (xid 101) | T2: plain SELECT | T3: UPDATE the same row |
+| --- | --- | --- | --- |
+| 1 | `UPDATE … SET balance = 600` → X lock; row is now ₹600, uncommitted | | |
+| 2 | | 101 is in its read view's `m_ids` → follows `DB_ROLL_PTR` to undo → **₹500**, no waiting | |
+| 3 | | | needs an X lock; 101 holds it → **waits** |
+| 4 | `COMMIT` → redo flushed, lock released | | **wakes up**; current read of the newest committed version (₹600); applies its change |
+
+Readers are never blocked: they rebuild the version they're allowed to see from undo. **Writers queue:**
+anyone who wants to update, delete or lock the row (`FOR UPDATE` / `FOR SHARE`) waits until T1 commits
+or rolls back. Then they work on the newest committed version (a *current read*, below). If T1 had
+rolled back instead, its undo would have restored ₹500 first, and T3 would update that.
+
+## How are row locks stored, and when are they released?
+
+- **Stored:** in the **lock system**, an in-memory table with one bitmap per page per transaction, not
+  in the row.
+- **On index records, not rows.** InnoDB locks the index entries a statement **scans** to find its
+  rows. `UPDATE … WHERE email = ?` with an index on `email` locks one entry. With no usable index, the
+  statement scans the whole table and **locks every row it scanned**, even the ones that didn't match.
+- **Taken** as the statement reaches each record; **released** only at COMMIT or ROLLBACK.
+- **Waiting** gives up after `innodb_lock_wait_timeout` (50 s) with **error 1205**, which rolls back
+  **only that statement**. The transaction stays open, still holding its other locks.
+- **Deadlocks** are detected **immediately**, when a wait would close a cycle. The cheaper transaction is
+  rolled back with **error 1213**.
+
+Besides locking rows, InnoDB can lock the **gaps between** them. That's the next question.
+
+## What is a gap lock?
+
+### What problem does it solve?
+
+A row lock protects rows that **exist**. It can't stop someone **inserting a new row** into a range you
+care about. A transaction runs:
+
+```sql
+SELECT * FROM orders WHERE amount BETWEEN 100 AND 200 FOR UPDATE;   -- finds 2 rows, locks them
+```
+
+Another transaction inserts an order with amount 150 and commits. If the first transaction runs the same
+query again, a third row appears: a **phantom**. For plain SELECTs, the read view already hides new
+rows. But locking reads and writes are *current reads* (next question). They see the newest data, so
+the new row would show up and be counted or updated. InnoDB stops this by locking the **empty space**
+where such a row would go.
+
+### What exactly gets locked?
+
+Locks are placed on an **index**, which keeps its keys sorted. Say the index on `amount` holds 80, 120,
+180 and 250. Between and around them are **gaps**:
+
+```
+ (−∞, 80)   80   (80, 120)   120   (120, 180)   180   (180, 250)   250   (250, +∞)
+     gap   key       gap      key       gap      key       gap      key       gap
+```
+
+| Lock | Covers | Blocks |
+| --- | --- | --- |
+| **Record lock** | one index key, e.g. 120 | changes to that row |
+| **Gap lock** | the open space **between** two keys, e.g. (80, 120) | **inserts** into that space only |
+| **Next-key lock** | a record **plus the gap before it**, e.g. (80, 120] | both. This is what range scans take by default |
+
+`WHERE amount BETWEEN 100 AND 200 FOR UPDATE` scans 120 and 180, then stops at 250. It takes next-key
+locks on (80, 120], (120, 180] and the gap (180, 250). An insert of 150 lands in (120, 180) and
+**waits** until the first transaction ends. So does an insert of 90 or 210, even though those values are
+outside BETWEEN 100 AND 200: whole gaps get locked, not exact values.
+
+### How does an insert notice?
+
+Before inserting, a transaction takes an **insert-intention lock** on the gap the new key falls into.
+That conflicts with a gap or next-key lock held by **someone else**, so the insert waits. Two inserts into
+the same gap at different keys don't block each other.
+
+### What surprises people?
+
+- **Gap locks don't conflict with each other.** Two transactions can both hold a gap lock on (120, 180).
+  They only block inserts. That's also a classic deadlock: both hold the gap, both try to insert into
+  it, and each waits for the other.
+- **No usable index → everything is locked.** Without an index on `amount`, the statement scans the
+  whole table, so it locks every row **and every gap**. No one can insert anything until it commits.
+- **Unique lookups skip the gap.** `WHERE id = 5` on a unique index, when the row exists, locks only that
+  record. There's no gap to protect, because no second row with id 5 can be inserted.
+- **Only REPEATABLE READ and SERIALIZABLE take them.** READ COMMITTED takes no gap locks (except for
+  foreign-key and duplicate-key checks). That's why it allows phantoms, and why it blocks far fewer
+  inserts.
+
+### Does Postgres have gap locks?
+
+**No.** Postgres's REPEATABLE READ hides new rows with the snapshot, even for `FOR UPDATE`. Its
+SERIALIZABLE catches range conflicts with SIREAD locks on index pages, which never block. In Postgres an
+insert is never blocked by someone else's range query.
+
+## What is a "current read"?
+
+**The single biggest difference from Postgres.** In InnoDB, two kinds of reads exist side by side:
+
+| | Reads | Locks | Used by |
+| --- | --- | --- | --- |
+| **Consistent read** | the version your **read view** allows | nothing | plain `SELECT` |
+| **Current read** | the **newest committed** version, whatever your read view says | locks what it reads | `UPDATE`, `DELETE`, `INSERT … SELECT`, `SELECT … FOR UPDATE / FOR SHARE` |
+
+Writes **always** use current reads, at every isolation level. A write never fails because the row changed
+after your snapshot: it simply works on the newest version. So in one REPEATABLE READ transaction:
+
+```sql
+SELECT COUNT(*) FROM orders WHERE amount > 100;   -- 3   (read view)
+-- another session inserts a 4th matching order and commits
+UPDATE orders SET flagged = 1 WHERE amount > 100; -- 4 rows affected (current read)
+SELECT COUNT(*) FROM orders WHERE amount > 100;   -- 4   (your own update made them visible)
+```
+
+## How does each isolation level work in MySQL?
+
+### READ UNCOMMITTED
+
+**No read view at all.** A plain SELECT reads whatever version is in the table right now, committed or
+not. Writes lock as usual.
+
+| # | T1 | T2 |
+| --- | --- | --- |
+| 1 | `UPDATE … SET balance = 0` (not committed) | |
+| 2 | | `SELECT balance` → **₹0**: a dirty read |
+| 3 | `ROLLBACK` | the ₹0 T2 saw never existed |
+
+### READ COMMITTED
+
+| Choice | READ COMMITTED |
+| --- | --- |
+| Plain SELECT | a **new read view per statement** |
+| Writes | current read + record locks; **no gap locks**, so inserts into scanned ranges aren't blocked |
+| After waiting for a locked row | current read of the newest version, then update it |
+| Extra | *semi-consistent read*: a scanned row that turns out not to match the WHERE is **unlocked straight away** |
+
+It behaves almost like Postgres READ COMMITTED: reads can change between statements, and
+`SET balance = balance + 200` after a wait correctly builds on the other transaction's committed value.
+With fewer locks held, it's the usual choice for high-concurrency MySQL setups.
+
+### REPEATABLE READ *(the default)*
+
+| Choice | REPEATABLE READ |
+| --- | --- |
+| Plain SELECT | **one read view**, made at the **first consistent read** (not at BEGIN) |
+| Writes | current read + **next-key locks** on the ranges they scan |
+| After waiting for a locked row | current read of the newest version, then **overwrite it**. No error |
+
+**Reads** behave like Postgres: the same SELECT returns the same rows all transaction long.
+
+**Writes** don't. Here's the lost update that Postgres stops with 40001:
+
+| # | T1 | T2 | balance |
+| --- | --- | --- | --- |
+| 1 | `SELECT balance` → ₹500 | | 500 |
+| 2 | | `SELECT balance` → ₹500 | 500 |
+| 3 | `UPDATE … SET balance = 600` (app: 500 + 100) | | 600, uncommitted |
+| 4 | | `UPDATE … SET balance = 700` (app: 500 + 200) → row locked → **waits** | |
+| 5 | `COMMIT` | wakes; current read sees ₹600; overwrites with **₹700** | **700** |
+
+No error, and T1's +100 is gone. The write ignored T2's snapshot. Fix it with
+`SET balance = balance + 200` (computed on the newest version), or `SELECT … FOR UPDATE` before
+deciding.
+
+**Phantoms:** plain SELECTs never see new rows. A locking read **does** see rows committed after the
+read view, as the `orders` example above shows. Its next-key locks then stop any further inserts into
+the range. **Write skew** is not prevented.
+
+### SERIALIZABLE
+
+| Choice | SERIALIZABLE |
+| --- | --- |
+| Plain SELECT | turned into `SELECT … FOR SHARE`: current read + **S locks** (+ next-key locks on ranges). With autocommit **on**, a lone SELECT is still a plain consistent read |
+| Writes | as REPEATABLE READ |
+| On conflict | **wait**; a circle of waits → **deadlock, error 1213** |
+
+This is classic **two-phase locking**: readers block writers. The doctors' write skew becomes a deadlock:
+
+| # | T1 | T2 |
+| --- | --- | --- |
+| 1 | `SELECT … WHERE on_call` → S locks on Alice, Bob | |
+| 2 | | `SELECT … WHERE on_call` → S locks on Alice, Bob |
+| 3 | `UPDATE … Alice off` → needs X on Alice; T2 holds S → **waits** | |
+| 4 | | `UPDATE … Bob off` → needs X on Bob; T1 holds S → **deadlock** → **ERROR 1213**, T2 rolled back |
+| 5 | update goes through; `COMMIT` | |
+
+Bob stays on call; T2 must retry. As with Postgres, **both** transactions must be SERIALIZABLE. A
+REPEATABLE READ transaction reads without S locks and still decides on stale data.
+
+### All four levels side by side
+
+| | Plain SELECT reads | Writes | Gap locks | After waiting on a changed row | Still possible |
+| --- | --- | --- | --- | --- | --- |
+| **READ UNCOMMITTED** | newest, even uncommitted | current read | no | overwrite | everything, including dirty reads |
+| **READ COMMITTED** | read view per statement | current read | no | overwrite | non-repeatable reads, phantoms, lost updates, write skew |
+| **REPEATABLE READ** | read view per transaction | current read | **yes** | overwrite | lost updates, write skew, phantoms in locking reads |
+| **SERIALIZABLE** | **S-locked** current read | current read | **yes** | overwrite (but readers' S locks usually force a wait or deadlock first) | nothing; deadlocks instead |
+
+## What cleans up old versions?
+
+The **purge** thread. It discards undo records no read view can still need, and removes delete-marked
+records. It can't go past the **oldest open read view**, so one long-open transaction makes the undo
+log grow (the **history list length** in `SHOW ENGINE INNODB STATUS`), and every reader walks longer
+version chains. The fix is the same as in Postgres: don't leave transactions open.
+
+## When a statement fails, how do I roll back everything, or just that step?
+
+Both engines are atomic at the **statement** level (a failed statement leaves no partial changes) and at
+the **transaction** level (COMMIT or ROLLBACK applies to everything). They differ in what happens
+**automatically right after an error**:
+
+| | MySQL | Postgres |
+| --- | --- | --- |
+| After a failed statement | that statement is undone; the transaction **continues** | the whole transaction is **aborted**; every later statement fails until you end it |
+| To roll back **everything** | your code must send `ROLLBACK` | automatic; `ROLLBACK` (or even `COMMIT`) just ends it |
+| To undo **one step** and continue | single statement: automatic. Several statements: `SAVEPOINT` | always `SAVEPOINT` + `ROLLBACK TO SAVEPOINT` |
+
+### Roll back everything (MySQL)
+
+Catch the error and roll back. In Go:
+
+```go
+tx, err := db.BeginTx(ctx, nil)
+if err != nil { return err }
+defer tx.Rollback()            // runs on any early return; does nothing after a successful Commit
+
+if _, err := tx.ExecContext(ctx, "UPDATE accounts SET balance = balance - 100 WHERE id = 'A'"); err != nil {
+    return err                 // → deferred Rollback undoes everything
+}
+if _, err := tx.ExecContext(ctx, "UPDATE accounts SET balance = balance + 100 WHERE id = 'B'"); err != nil {
+    return err
+}
+return tx.Commit()
+```
+
+Spring `@Transactional`, Django `transaction.atomic()` and SQLAlchemy `with session.begin():` do the same
+when an exception escapes the block. Inside a stored procedure, use
+`DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;`.
+
+### Undo one step and continue (both engines)
+
+Put a savepoint before the step that may fail, and roll back to it on error:
+
+```sql
+START TRANSACTION;                                             -- BEGIN in Postgres
+INSERT INTO orders VALUES (1, 'Asha', 500);
+
+SAVEPOINT before_bonus;
+UPDATE wallets SET balance = balance + 50 WHERE user_id = 7;   -- ok
+INSERT INTO bonus_log VALUES (7, 50);                          -- fails
+ROLLBACK TO SAVEPOINT before_bonus;                            -- undoes the wallet update too
+
+INSERT INTO audit VALUES ('order 1 placed');                   -- continue
+COMMIT;                                                        -- order + audit kept, no bonus
+```
+
+In MySQL you need the savepoint only when the step has more than one statement. In Postgres you need it
+for every step you want to survive an error. (The Postgres JDBC driver's `autosave=always` puts one
+around every statement for you.)
+
+### Errors MySQL rolls back entirely by itself
+
+| Error | Undone |
+| --- | --- |
+| **1213** deadlock | the **whole** transaction. Retry from BEGIN |
+| **1205** lock wait timeout | only the statement, unless `innodb_rollback_on_timeout = ON` |
+
+### Expected errors: avoid them instead
+
+If "duplicate → skip" or "duplicate → update" is normal business logic, write it into the SQL, so no
+error happens at all:
+
+| Want | MySQL | Postgres |
+| --- | --- | --- |
+| skip duplicates | `INSERT IGNORE …` | `INSERT … ON CONFLICT DO NOTHING` |
+| update on duplicate | `INSERT … ON DUPLICATE KEY UPDATE …` | `INSERT … ON CONFLICT (id) DO UPDATE …` |

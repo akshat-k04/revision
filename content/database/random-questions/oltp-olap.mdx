@@ -1,0 +1,22 @@
+---
+title: What do OLTP and OLAP stand for, and how do they differ?
+order: 2
+---
+
+<Crux label="Answer">
+- **OLTP**: **Online Transaction Processing**. The database behind an application: placing an order,
+  updating a balance, loading a user's profile.
+- **OLAP**: **Online Analytical Processing**. The database behind reports and dashboards: revenue per
+  city per month across five years of orders.
+
+| | OLTP | OLAP |
+| --- | --- | --- |
+| Typical query | read or change **a few rows** by key, thousands of times a second | **scan and aggregate millions** of rows, a few queries at a time |
+| Writes | constant small inserts and updates, transactions | bulk loads (batch or streaming) |
+| Storage layout | **row store**: a whole row together, cheap to fetch or update one row | **column store**: each column together, compressed. A query reading 3 of 50 columns reads only those 3 |
+| Schema | normalized | denormalized: star or snowflake schemas, wide fact tables |
+| Examples | Postgres, MySQL, MongoDB | ClickHouse, Snowflake, BigQuery, Redshift, Druid |
+
+Running heavy reports on the OLTP database slows the application down. That's why analytics usually
+runs on a copy: a replica, or a warehouse fed by ETL or change data capture.
+</Crux>

@@ -1,0 +1,17 @@
+---
+title: SELECT … FOR UPDATE or a version column — how do you choose?
+order: 5
+---
+
+<Crux label="Answer">
+**FOR UPDATE (pessimistic)** makes competitors wait in a queue, and each one's work runs once. Use it for
+hot rows and expensive or multi-step logic: wallet balances, the last item in stock, claiming jobs
+(`SKIP LOCKED`).
+
+**A version column (optimistic)** lets everyone proceed. The losing writer updates 0 rows and retries.
+Use it when collisions are rare, or when the read and the write happen in **different requests** (a form
+open for minutes), since a lock can't outlive its transaction.
+
+Under heavy contention, optimistic turns into a retry storm: 100 racers need about 5,000 attempts.
+If the new value is just `x = x + n`, skip both and use one atomic `UPDATE`.
+</Crux>
