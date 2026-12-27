@@ -1,0 +1,315 @@
+---
+title: Java
+slug: java
+part: lang
+order: 2
+itemsLabel: Questions
+oneLiner: "Bytecode and the JIT, where every object and class lives in memory, how a virtual call is dispatched, GC, and fitting a JVM into a container."
+---
+
+## From source to running code
+
+`javac` does **not** produce machine code. It produces **bytecode**: instructions for an imaginary stack
+machine, the same `.class` file on every OS and CPU. The JVM turns it into machine code later, while the
+program runs.
+
+```mermaid
+flowchart TD
+src["Order.java"] -->|"javac (build time)"| bc["Order.class: bytecode"]
+bc --> cl["Class loader: load, verify, link"]
+cl --> interp["Interpreter: runs bytecode, counts calls, records types and branches"]
+interp -->|"hot: ~200 calls"| c1["C1 JIT: quick compile, keeps profiling"]
+c1 -->|"very hot: thousands of calls"| c2["C2 JIT: aggressive compile from the profile"]
+c2 --> cache["Machine code in the Code Cache"]
+c2 -.->|"assumption broken: deoptimise"| interp
+```
+
+### Why not compile to machine code up front, like C++?
+
+Because the JVM can compile **better code at runtime** than a compiler can at build time, and the bytecode
+stays portable.
+
+| Reason | What it buys |
+| --- | --- |
+| **Portability** | One `.class` / JAR runs on Linux x86, macOS ARM, Windows. Only the JVM is per-platform |
+| **The profile** | The JVM has watched the program run. It knows which branches are taken, which methods are hot and which class actually reaches each call site |
+| **Speculation** | A call site has only ever seen `Dog`, so C2 inlines `Dog.speak()` behind a one-instruction class check. A build-time compiler can't: Java can load a new subclass at any moment (plugins, reflection, proxies) |
+| **The exact CPU** | It uses the instructions of the machine it is on (AVX-512, ARM extensions), not a lowest common denominator |
+| **Safety** | The verifier checks bytecode before it runs: no forged pointers, no stack corruption |
+
+**What it costs:** **warm-up** (the first requests run interpreted and slow), CPU time spent compiling,
+memory for profiles and the Code Cache, and less predictable latency early on.
+
+### What the JIT does
+
+- **Tiered compilation** (the default): interpreter → **C1** (fast compile, still profiling) → **C2**
+  (slow compile, fast code). Only hot code gets compiled; most code never leaves the interpreter.
+- **Inlining**: copies a small callee into its caller. It is the optimisation that unlocks the rest.
+- **Devirtualisation**: a virtual call that has only ever seen one class becomes a direct, inlined call.
+- **Escape analysis**: an object that never leaves its method isn't allocated on the heap (its fields
+  become locals), and locks on it are removed.
+- **Loop optimisations**: unrolling, hoisting work out of the loop, removing array bounds checks.
+- **OSR (on-stack replacement)**: a long-running loop is swapped to compiled code mid-loop.
+- **Deoptimisation**: every speculation is guarded. If a guard fails (a new subclass shows up, a "never
+  taken" branch is taken), the JVM throws that compiled code away, goes back to the interpreter and
+  recompiles later.
+
+### Cutting the warm-up
+
+| Option | How | Trade-off |
+| --- | --- | --- |
+| **CDS / AppCDS** | Stores pre-parsed class metadata in an archive shared between JVMs | Faster start, same peak |
+| **Leyden AOT cache** (JDK 24+) | Records loaded and linked classes, and from JDK 25 method profiles, in a training run | Faster start and warm-up; needs a training run |
+| **CRaC** | Checkpoints a warmed-up JVM and restores it | Needs a supported JDK; secrets and sockets must be handled on restore |
+| **GraalVM native image** | True AOT: one native binary per platform | Starts in milliseconds with low memory; lower peak without PGO; reflection needs configuration |
+
+### Class loading
+
+A class is loaded **lazily**, on first use, in three steps: **load** (read the bytes), **link** (verify,
+prepare static fields, resolve references), **initialise** (run `static` initialisers). Initialisation runs
+once and is thread-safe, which is why the holder-class singleton needs no lock. Loaders delegate to their
+parent first: bootstrap (`java.base`) → platform → application. So your own `java.lang.String` can never
+replace the real one.
+
+## The JVM memory map
+
+```text
+JVM committed = Heap + Non-heap + Native
+  Heap      = Young (Eden + S0 + S1) + Old
+  Non-heap  = Metaspace (incl. Compressed Class Space) + Code Cache
+  Native    = Thread stacks + Direct ByteBuffers + GC structures
+              + JIT arenas + symbol/string tables + native libs
+```
+
+```mermaid
+flowchart TB
+subgraph LIMIT["Container limit (cgroup)"]
+  subgraph JVM["JVM process (its RSS)"]
+    subgraph HEAP["Heap: -Xms / -Xmx, managed by GC"]
+      subgraph YG["Young Gen"]
+        E["Eden"]
+        S0["Survivor S0"]
+        S1["Survivor S1"]
+      end
+      OG["Old Gen (tenured)"]
+    end
+    subgraph NH["Non-heap (JVM managed)"]
+      MS["Metaspace: class metadata, bytecode, constant pool"]
+      CCS["Compressed Class Space"]
+      CC["Code Cache: JIT compiled code"]
+    end
+    subgraph NAT["Native / off-heap"]
+      TS["Thread stacks: -Xss, ~1MB each"]
+      DB["Direct ByteBuffers"]
+      GCS["GC structures"]
+      LIBS["Native libs"]
+    end
+  end
+  FC["Page cache: JARs, logs, configs"]
+end
+```
+
+| Area | Holds | Sized by | Fails with |
+| --- | --- | --- | --- |
+| **Heap** | All objects and arrays | `-Xms`, `-Xmx`, `-XX:MaxRAMPercentage` | `OutOfMemoryError: Java heap space` |
+| **Metaspace** | Class metadata, bytecode, constant pools, vtables. Native memory (replaced PermGen in Java 8) | `-XX:MaxMetaspaceSize` (unlimited by default) | `OutOfMemoryError: Metaspace` |
+| **Code Cache** | JIT-compiled native code | `-XX:ReservedCodeCacheSize` | JIT stops compiling; the app slows down |
+| **Thread stack** | Frames: locals, operand stack, return address | `-Xss` | `StackOverflowError`, or `unable to create native thread` |
+| **Direct buffers** | Off-heap I/O buffers (NIO, Netty) | `-XX:MaxDirectMemorySize` (defaults to ≈ `-Xmx`) | `OutOfMemoryError: Direct buffer memory` |
+| **PC register** | Current bytecode instruction, per thread | — | — |
+
+The rest of native memory, which never shows up in heap graphs:
+
+| Native component | Notes |
+| --- | --- |
+| **GC structures** | Card table, mark bitmaps, remembered sets. G1's remembered sets can take ~10–20% of heap |
+| **JIT arenas** | Scratch memory while compiling |
+| **Native libs** | `libjvm.so`, `libc`, zlib… |
+| **malloc arenas** | glibc arena fragmentation can grow RSS with no heap growth |
+| **mmapped files** | JARs and other memory-mapped files |
+
+To see it: start with `-XX:NativeMemoryTracking=summary`, then `jcmd <pid> VM.native_memory summary`.
+
+### Where does each thing live?
+
+| Item | Location |
+| --- | --- |
+| Local primitive (`int x`) | Thread stack frame |
+| Local reference (`Person p`) | The reference is in the stack frame; the object is on the heap |
+| Object and its fields | Heap |
+| Arrays (even `int[]`) | Heap |
+| `static` fields | With the class's `Class` mirror object, on the heap |
+| String literals | String pool (on the heap since Java 7) |
+| Class metadata, method code, vtable | Metaspace |
+| JIT-compiled code | Code Cache |
+| An object that never escapes its method | The JIT may skip the heap entirely (escape analysis, scalar replacement) |
+
+### Object layout (64-bit, compressed oops)
+
+```text
+| mark word 8B (hash, GC age, lock bits) | klass pointer 4B | fields... | padding to 8B |
+                 12-byte header
+```
+
+So `new Integer(5)` costs 16 bytes against 4 for a raw `int` — and a `List<Integer>` adds a reference per
+element on top. That's why `int[]` beats `List<Integer>` for big numeric data.
+
+### Stack frames
+
+Each method call pushes a frame (locals, operand stack, return address); return pops it. Recursion that is
+too deep overflows the fixed-size thread stack: `StackOverflowError`.
+
+## How a virtual call is dispatched
+
+```java
+class Animal { void speak() { System.out.println("..."); } }
+class Dog extends Animal { @Override void speak() { System.out.println("Woof"); } }
+
+Animal a = new Dog();   // reference type = Animal, object type = Dog
+a.speak();              // Woof — decided at RUNTIME from the actual object
+```
+
+**In Java every instance method is virtual by default.** No keyword needed. A method is *not* dispatched
+dynamically only if it is `private`, `static`, `final`, or a constructor — those are bound at compile time.
+
+```mermaid
+flowchart LR
+subgraph STACK["Thread stack"]
+  ref["Animal a (reference)"]
+end
+subgraph HEAP["Heap"]
+  obj["Dog object<br/>mark word | klass ptr | fields"]
+end
+subgraph META["Metaspace"]
+  k["Dog Klass (class metadata)"]
+  vt["Dog vtable<br/>slot 0: toString from Object<br/>slot 1: speak from Dog"]
+end
+ref --> obj
+obj -->|"klass pointer in object header"| k
+k --> vt
+vt --> code["Dog.speak() bytecode or JIT code"]
+```
+
+Steps for `a.speak()`:
+
+1. The bytecode is `invokevirtual Animal.speak`. The vtable slot of `speak` is fixed when the class is linked.
+2. At runtime the JVM follows `a` to the object, then the header's **klass pointer**, then the class's **vtable**.
+3. It jumps to the function in that slot. A `Dog` object has `Dog.speak` there.
+4. Interface calls use `invokeinterface` and an **itable** search — slightly slower.
+5. The JIT removes the cost in the common case: if a call site only ever sees one class (monomorphic), it
+   inlines the method behind a cheap class check.
+
+## Java passes by value — the reference is the value
+
+```java
+void change(Person p) {
+    p.name = "B";            // mutates the shared object: caller SEES it
+    p = new Person("C");     // re-points only the local copy: caller does NOT see it
+}
+```
+
+```mermaid
+flowchart LR
+subgraph CS["Caller stack"]
+  p1["Person p"]
+end
+subgraph CE["Callee stack"]
+  p2["Person p (copy of the reference)"]
+end
+subgraph H["Heap"]
+  A["Person name=A then B"]
+  C["Person name=C"]
+end
+p1 --> A
+p2 --> A
+p2 -.->|"p = new Person(C)"| C
+```
+
+## Generational GC
+
+```mermaid
+flowchart LR
+new["new Object()"] --> Eden
+Eden -->|"minor GC: live"| S0["Survivor (age 1)"]
+S0 -->|"minor GC: age++, copy S0 ↔ S1"| S1["Survivor (age n)"]
+S1 -->|"age ≥ threshold or survivor full"| Old["Old Gen"]
+Old -->|"major / mixed / full GC"| Free["Reclaimed"]
+Eden -->|"dead"| Free
+```
+
+**Generational hypothesis:** most objects die young, so collecting Young is cheap (copy out the few
+survivors, wipe the rest) and can run often. Old is collected rarely.
+
+| GC | Notes |
+| --- | --- |
+| Serial / Parallel | Stop-the-world. Parallel favours throughput |
+| **G1** (default since Java 9) | Region-based; aims for a pause target (`-XX:MaxGCPauseMillis`) |
+| **ZGC / Shenandoah** | Concurrent, sub-millisecond pauses. ZGC is generational in recent Java |
+
+## Everything extends Object
+
+```mermaid
+classDiagram
+class Object {
+  +equals(o) boolean
+  +hashCode() int
+  +toString() String
+  +getClass() Class
+  +wait()
+  +notify()
+  +notifyAll()
+}
+Object <|-- String
+Object <|-- Number
+Number <|-- Integer
+Number <|-- Double
+Object <|-- Throwable
+Throwable <|-- Exception
+Throwable <|-- Error
+Exception <|-- RuntimeException
+Object <|-- Enum
+Object <|-- Record
+Object <|-- ArrayList
+```
+
+- Every object inherits `equals`, `hashCode`, `toString`, `getClass`, `clone`, `wait/notify/notifyAll` (and the deprecated `finalize`).
+- Arrays are objects (`int[]` is an `Object`); `int` itself is not.
+- Interfaces have no superclass, but an interface-typed reference can still call `Object` methods.
+- A class that extends nothing implicitly extends `Object`.
+
+## Running the JVM in a container
+
+Kubernetes doesn't see "heap". It sees the cgroup's numbers, and evicts on the **working set**:
+
+```text
+Container working set = cgroup usage − inactive file cache
+                      ≈ anon RSS + active file cache
+
+JVM RSS    = the resident (touched) part of ALL memory the JVM uses
+Committed  = memory the JVM has asked the OS for
+Resident   = pages actually touched. Linux hands out physical pages lazily,
+             so RSS grows gradually and stays below committed until pages are used
+```
+
+| Term | Meaning |
+| --- | --- |
+| **Reserved** | Address space set aside (e.g. a thread's 1 MB `-Xss`). No RAM used yet |
+| **Committed** | Memory the JVM has requested from the OS |
+| **Resident (RSS)** | Pages actually in physical RAM, because they were touched |
+| **Active file cache** | Kernel page cache for recently used files (JARs, logs). Reclaimable, but not instantly under fast heap growth — so it inflates the working set |
+| `-XX:+AlwaysPreTouch` | Touches every heap page at startup, so RSS jumps to the heap size immediately |
+
+
+### Sizing it
+
+```text
+container limit  ≥  Xmx
+                  + Metaspace + Code Cache
+                  + (threads × Xss)
+                  + direct buffers
+                  + GC structures + other native
+```
+
+Start around `-XX:MaxRAMPercentage=65` to `75`. The JVM is container-aware, so a percentage follows the
+limit when it changes; a hard-coded `-Xmx` doesn't. Setting `-Xmx` equal to the limit is the classic
+OOM-kill: the heap fits, the native memory around it doesn't.

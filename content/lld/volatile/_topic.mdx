@@ -2,23 +2,77 @@
 title: volatile
 slug: volatile
 part: lang
-order: 3
+order: 5
 itemsLabel: Questions
 oneLiner: "Fixes visibility and reordering between threads — not atomicity. Use it for flags and safe publication; atomics or locks for counters."
 ---
 
-## Why the problem exists
+## Is volatile a Java-only keyword?
 
-Modern CPUs and the JIT optimise aggressively:
+No, but the word means different things in different languages. Only the JVM languages and C# use it for
+threads.
 
-- Each core has its own **registers, store buffers and caches**. A thread may keep a variable in a
-  register and never re-read memory.
-- The **JIT** can hoist a read out of a loop: `while (!flag)` becomes `while (true)`.
-- The compiler and the CPU may **reorder** instructions that look independent.
+| Language | Has it? | What it means |
+| --- | --- | --- |
+| **Java** | `volatile` | Visibility + ordering between threads, and atomic 64-bit reads/writes. This page |
+| **Kotlin** | `@Volatile` | Compiles to a Java volatile field: same meaning |
+| **C#** | `volatile` | Acquire/release ordering. Weaker than Java's: a volatile write followed by a volatile read can still swap |
+| **C / C++** | `volatile` | Only "don't optimise this access away" — for memory-mapped hardware registers and signal handlers. **No** atomicity, **no** ordering between threads. For threads use `std::atomic<T>` |
+| **Go** | No | `sync/atomic` (`atomic.Bool`, `atomic.Int64`), channels or a `sync.Mutex` |
+| **Rust** | No keyword | `std::sync::atomic` with an explicit `Ordering`; `ptr::read_volatile` is the C meaning |
 
-The Java Memory Model (JMM) promises **nothing** about thread B seeing thread A's write unless there is a
-**happens-before** edge between them. `volatile`, `synchronized`/locks, `Thread.start`/`join` and `final`
-fields are what create those edges.
+## Why CPUs and the JIT cache and reorder at all
+
+Memory is slow compared with the core. A register read is free, L1 takes about 1 ns, and main memory about
+100 ns: a few hundred instructions' worth of waiting. Hardware and compilers hide that wait:
+
+```mermaid
+flowchart TB
+subgraph C1["Core 1"]
+  R1["Registers"]
+  SB1["Store buffer"]
+  L11["L1 / L2 cache"]
+end
+subgraph C2["Core 2"]
+  R2["Registers"]
+  SB2["Store buffer"]
+  L12["L1 / L2 cache"]
+end
+R1 --> SB1 --> L11
+R2 --> SB2 --> L12
+L11 <-->|"coherence protocol (MESI)"| L3["Shared L3"]
+L12 <-->|"coherence protocol (MESI)"| L3
+L3 <--> RAM["Main memory, ~100 ns"]
+```
+
+| Who | Trick | Effect another thread can see |
+| --- | --- | --- |
+| **JIT / compiler** | Keeps a field in a **register**, hoists a read out of a loop (`while (!flag)` → `while (true)`), drops a repeated write | The value never reaches memory, or is never re-read |
+| **JIT / compiler** | **Reorders** statements that look independent | Writes appear in a different order |
+| **CPU** | Puts a write in the **store buffer** and keeps going instead of waiting for the cache line | The write is invisible to other cores for a while |
+| **CPU** | **Out-of-order execution**: runs later instructions while an earlier one waits on memory | Reads and writes complete out of program order |
+
+Nothing here is random. Each optimisation is deterministic. What varies is the **timing** between
+threads (scheduling, which core, what is in cache), so the outcome *looks* random.
+
+**The trade-off the JMM made:** forcing every read and write to memory in program order would make all
+code several times slower, to protect the small fraction of data that threads actually share. So the
+Java Memory Model (JMM) gives plain fields **no** cross-thread guarantee, and you pay for ordering only
+where you ask for it. Thread B is guaranteed to see thread A's write only if a **happens-before** edge
+links them. `volatile`, `synchronized`/locks, `Thread.start`/`join` and `final` fields create those edges.
+
+## Why this doesn't break ordinary code
+
+- **Within one thread nothing changes (as-if-serial).** A thread always sees its own actions in program
+  order. The JIT and CPU only reorder what that thread cannot observe: `x = 1; y = x + 1;` always gives
+  `y == 2`, because `y` depends on `x`.
+- **Caches don't hold stale values forever.** The coherence protocol (MESI) invalidates other cores' copies
+  of a cache line before a write to it completes. Stale values come from **registers** and **store
+  buffers**, and that is exactly what volatile's barriers deal with. So "volatile flushes the cache to RAM"
+  is a myth: it never needs to go to RAM.
+- **Race-free programs behave as if nothing was reordered.** The JMM guarantees that if every shared
+  access is ordered by happens-before (locks, volatile, atomics), the program acts sequentially consistent.
+  Only code with a **data race** can observe the reordering.
 
 ## Problem 1: visibility — the stop flag
 
@@ -37,7 +91,7 @@ participant M as Main thread (core 1)
 participant R as Memory
 participant W as Worker thread (core 2)
 W->>R: read running = true (kept in a register)
-M->>M: running = false (sits in core 1's cache / store buffer)
+M->>M: running = false (sits in core 1's store buffer)
 Note over M,W: No happens-before, so no guarantee W ever sees false
 W->>W: keeps looping on a stale true
 ```
@@ -63,6 +117,15 @@ volatile boolean ready = false;
 data = 42;                        while (!ready) {}
 ready = true;   // volatile       print(data);   // guaranteed 42 (piggybacking)
 ```
+
+**What it compiles to.** The JIT stops caching the field in a register and emits barriers around it:
+
+| | x86-64 | ARM64 |
+| --- | --- | --- |
+| Volatile read | A plain load (x86 never reorders a load with later accesses) | `ldar` (load-acquire) |
+| Volatile write | Store, then a full fence (`lock addl`) that drains the store buffer | `stlr` (store-release) |
+
+That is why a volatile read is nearly free on x86, while a volatile write costs a few tens of cycles.
 
 ## Problem 2: reordering — broken double-checked locking
 
@@ -146,9 +209,6 @@ must change together (an invariant like `low <= high`), or you check-then-act. U
 
 ## Extra facts
 
-- **C++ `volatile` is different.** It only stops the compiler optimising accesses away (for hardware
-  registers). It gives **no** inter-thread visibility or ordering. In C++ use `std::atomic<T>`.
-- A volatile read is slower than a plain read (no register caching, barriers) but far cheaper than a lock.
 - `volatile` on a reference makes the **reference** visible — not later writes to the fields of the
   object it points to.
 - `final` fields get their own safe-publication guarantee once the constructor finishes (as long as

@@ -1,0 +1,16 @@
+---
+title: "On 64-bit, what is sizeof an empty class, and of a class with one int and one virtual function?"
+order: 1
+---
+
+```cpp
+struct Empty {};
+struct V { int x; virtual void f(); };
+```
+
+<Crux label="Answer">
+- `sizeof(Empty)` is **1**, not 0: two distinct objects must have distinct addresses. (As a base class it
+  can take 0 bytes: the empty base optimisation.)
+- `sizeof(V)` is **16**: an 8-byte **vptr** + a 4-byte `int` + 4 bytes of padding to keep the 8-byte
+  alignment. The vtable itself is per class, so it adds nothing per object.
+</Crux>
