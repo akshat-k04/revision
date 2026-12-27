@@ -4,28 +4,123 @@ slug: type-internals
 part: basics
 order: 3
 itemsLabel: Questions
-oneLiner: "One type, two or three memory layouts. Small values are packed flat; big ones get real data structures. Redis switches for you."
+oneLiner: "A type is what you can do; a layout is how the bytes sit in RAM. Small keys are packed into one block, big ones get real data structures, and Redis switches for you."
 ---
 
-## The problem: pointers cost more than small data
+## Start here: a type is a promise, a layout is how it's kept
 
-Everything in Redis lives in RAM, and RAM is what you pay for. The textbook structures — a hash table, a
-linked list — are generous with memory: every element is a separate allocation with one or more 8-byte
-pointers and allocator overhead around it. An entry in a hash table easily costs **50+ bytes before the
-data itself**.
+When you make `user:42` a **hash**, Redis promises you a set of operations: get a field, set a field,
+delete a field, count the fields. That promise is the **type**.
 
-For big collections that overhead is the price of fast lookups. But most keys in a real workload are
-**small**: a user hash with 10 fields, a set of 20 tags. For those, the overhead is several times the
-data.
+It says nothing about how the bytes sit in RAM. There are many ways to keep that promise, and that choice is
+the **layout** (Redis calls it the *encoding*).
 
-## The solution: a compact layout for small, a real structure for big
+An everyday version: you keep a contact list, and the promise is "tell me Ravi's number".
 
-For a handful of elements, a **flat block of memory scanned from start to end** is about as fast as a
-hash lookup — the whole thing sits in one or two CPU cache lines — and has almost no overhead.
+- With **5 contacts**, you write them on a sticky note and read it top to bottom. It's tiny, and reading 5
+  lines takes no time.
+- With **5,000 contacts**, reading top to bottom is too slow. You buy an **indexed address book**: jump to
+  "R", find Ravi. It's much faster, but it's a thick book with mostly empty pages and tabs.
 
-So each collection type has **two (or three) layouts**, and Redis switches between them by size. You never
-choose and never see the difference in behaviour: the type, and every operation on it, stay the same.
-Only the memory layout changes.
+Both keep the same promise. The sticky note is the right choice when the list is short, and the indexed book
+when it's long. **Redis does exactly this for every type**: a small key is a sticky note, a big key is an
+indexed book, and Redis swaps one for the other as the key grows. You keep using the same commands and get
+the same answers. Only the memory changes.
+
+That's all "two or three layouts per type" means. The rest of this page explains why it's worth doing and
+what each layout looks like.
+
+## Why bother: in Redis, RAM is the bill
+
+A database keeps data on disk and only caches some of it in RAM. Redis keeps **everything** in RAM, and RAM
+is the most expensive part of the machine. So the question that matters for Redis is not just "how fast?"
+but also "how many bytes per thing I store?"
+
+Take one small hash and store it both ways:
+
+```text
+user:42 → { name: "Asha", city: "Pune", plan: "pro" }        actual data: 23 bytes
+```
+
+### Layout A: a real hash table, the indexed book
+
+The textbook hash table, as it sits in memory:
+
+```text
+bucket array (one slot per possible position, each slot an 8-byte pointer)
+[  •  |  •  |  ∅  |  •  ]                                     4 × 8  = 32 bytes
+   │     │           │
+   ▼     ▼           ▼
+ entry  entry       entry     each entry = 3 pointers:          3 × 24 = 72 bytes
+ key•val•next ...             → its field, → its value, → next entry in the same slot
+   │    │
+   ▼    ▼
+ "name" "Asha"  "city" "Pune"  "plan" "pro"
+  each string is its own small allocation with a header      6 × ~10 = ~64 bytes
++ the table's own bookkeeping struct                                   ~50 bytes
+                                                              ───────────────────
+                                                     total ≈ 200+ bytes for 23 bytes of data
+```
+
+Two terms explain where the bytes go:
+
+- A **pointer** is the 8-byte address of something stored elsewhere in memory. A hash table is built from
+  pointers: the slot points to an entry, the entry points to its field, its value and the next entry.
+- An **allocation** is a separate chunk of memory requested from the allocator. Each one carries some
+  overhead, and the allocator rounds its size up (ask for 13 bytes, get 16).
+
+What you get for that memory: finding `city` costs one hash computation and a jump, which is O(1) no matter
+whether the hash has 3 fields or 3 million.
+
+### Layout B: one packed block, the sticky note
+
+The same hash with everything written back to back into **one** chunk of memory:
+
+```text
+[ size | count=6 | 4 name | 4 Asha | 4 city | 4 Pune | 4 plan | 3 pro | end ]
+  └──── 7 bytes ───┘ └───── each entry: length + bytes + 1 byte to walk back ─────┘
+                                                              total ≈ 42 bytes
+```
+
+There are no pointers and one allocation. Each entry carries its own length, so Redis can step from one
+entry to the next. This layout is called a **listpack**.
+
+What it costs: to find `city`, Redis starts at the front and compares each field in turn. That's **O(N)**,
+a linear scan.
+
+### Which one wins?
+
+| | Hash table | Packed block |
+| --- | --- | --- |
+| memory for this 3-field hash | ≈ 200+ bytes | ≈ 42 bytes |
+| find a field when the hash has 3 fields | one jump | 3 comparisons, effectively the same speed |
+| find a field when the hash has 100,000 fields | one jump | up to 100,000 comparisons, **far too slow** |
+
+For **small** keys the packed block wins outright. It's about 5× smaller, and scanning a handful of entries
+that sit next to each other in memory is about as fast as a hash lookup, because the CPU loads them all in
+one go. For **big** keys the scan becomes the bottleneck and the hash table wins.
+
+Most keys in real systems are small: a user profile with 10 fields, a post with 20 tags. So the saving is
+large across millions of keys.
+
+## The solution: start packed, switch when it grows
+
+Redis therefore stores each new collection in the **compact** layout, and **automatically rebuilds it** in the
+big layout the moment it crosses a size limit: by default more than 128 elements, or any single value longer
+than 64 bytes. From then on, lookups stay fast at any size.
+
+Why some types have **three** layouts instead of two: a few types have a special case cheaper than even the
+packed block, or need something more than a plain hash table when big.
+
+- **Sets of only integers** (user ids, for example) get an even cheaper first layout: a sorted array of
+  plain numbers with no strings at all. A set goes *integers array → packed block → hash table*.
+- **Strings** have three: a whole number is stored inside the value's header itself, short text goes in the
+  same allocation as the header, and long text gets its own allocation.
+- **Sorted sets**, when big, need **two** structures at once: one for "score of X" and one for keeping
+  everything in order (explained [below](#sorted-sets-two-structures-at-once)).
+- **Lists**, when big, become a chain of packed blocks rather than one giant block.
+
+The full picture, with the default limits:
 
 | Type | Small layout | Big layout | Switches when (defaults) |
 | --- | --- | --- | --- |
@@ -35,7 +130,7 @@ Only the memory layout changes.
 | Set | intset (integers only) → listpack | hashtable | a non-integer member / more than 512 integers / more than 128 members / a member over 64 bytes |
 | Sorted set | listpack | skiplist + hashtable | more than 128 members, or a member over 64 bytes |
 
-The thresholds are configurable. Try it — grow a key and watch the layout change, then shrink it again:
+The limits are configurable. Try it: pick a type, drag the sliders to grow the key, and watch the layout change. Then shrink it again.
 
 <EncodingDemo />
 
@@ -89,9 +184,9 @@ On top of that, a string value picks one of three layouts:
 Why exactly 44: 16 bytes of value header + 3 bytes of string header + 44 bytes + 1 terminating byte = 64,
 the allocator's size class.
 
-## Listpack: the compact layout
+## Listpack: a closer look at the packed block
 
-A listpack is **one contiguous block**:
+The packed block from the start of this page, in a little more detail:
 
 ```text
 [ total bytes | element count | entry | entry | entry | … | end marker ]
