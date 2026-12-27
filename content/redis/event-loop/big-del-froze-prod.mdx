@@ -1,0 +1,27 @@
+---
+title: DEL on a 10M-member set froze production for seconds. Why, and what should you have run?
+order: 2
+---
+
+A cleanup job ran `DEL tracking:visitors`, a set with ten million members. Every client timed out for
+several seconds. `DEL` is "just a delete" — why did it take so long?
+
+<Crux label="Answer">
+Deleting the key is O(1); **freeing the value** is O(N). Ten million members means ten million small
+allocations to release, and `DEL` does all of it on the main thread before returning. Nothing else runs
+meanwhile.
+
+Use **`UNLINK`** instead. It removes the key from the keyspace immediately (so it's gone for every
+reader), then hands the value to a background (BIO) thread to free. Small values are still freed inline
+because handing them off would cost more.
+
+Related switches that make the server do the same thing for deletes it initiates:
+
+- `lazyfree-lazy-user-del yes` — make plain `DEL` behave like `UNLINK`;
+- `lazyfree-lazy-expire` / `lazyfree-lazy-eviction` — when a huge key expires or is evicted;
+- `lazyfree-lazy-server-del` — implicit deletes, e.g. `SET` or `RENAME` overwriting a big key;
+- `FLUSHALL ASYNC` / `FLUSHDB ASYNC`.
+
+The real fix is upstream: a 10M-member key is a "big key". Find them with `redis-cli --bigkeys` and split
+them, because `SMEMBERS`, migrating a slot in Cluster, and replicating it are all equally painful.
+</Crux>

@@ -1,0 +1,21 @@
+---
+title: Why does a big sorted set keep both a skiplist and a hash table?
+order: 2
+---
+
+Isn't storing every member twice a waste? Pick one.
+
+<Crux label="Answer">
+The two answer different questions, and a sorted set must answer both quickly:
+
+| Question | Command | skiplist alone | dict alone |
+| --- | --- | --- | --- |
+| score of member X? | `ZSCORE`, and every `ZADD` to find the old score | O(N) — ordered by score, not name | **O(1)** |
+| top 10 / score range / rank | `ZRANGE`, `ZRANK` | **O(log N + M)** | no order: O(N log N) sort |
+
+And the member strings aren't stored twice: both structures point at the **same** SDS string, so the
+extra cost is the dict entries, not a copy of the data.
+
+`ZADD` with an existing member uses the dict to find the old score in O(1), then removes and reinserts
+the node in the skiplist at the new position (or updates it in place if the order wouldn't change).
+</Crux>

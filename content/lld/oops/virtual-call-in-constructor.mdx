@@ -1,0 +1,15 @@
+---
+title: A base constructor calls an overridden method. Which version runs — in Java, and in C++?
+order: 3
+---
+
+<Crux label="Answer">
+They differ.
+
+- **C++** runs the **base** version. While the base constructor runs, the object's vptr still points at
+  the base vtable; it is switched to the derived vtable only when the derived constructor starts.
+- **Java** runs the **child** version — the object's class is the child from the moment it is allocated.
+  But the child's constructor hasn't run yet, so the overridden method sees its fields at default values
+  (`null`, `0`). That is why calling an overridable method from a constructor is a known bug source:
+  make such methods `private` or `final`.
+</Crux>

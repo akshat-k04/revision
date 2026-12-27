@@ -1,0 +1,24 @@
+---
+title: A teammate runs HGETALL on a 1M-field hash. What happens, and to whom?
+order: 2
+---
+
+A hash `feature-flags:all` has grown to a million fields. A dashboard calls `HGETALL` on it every few
+seconds. Only the dashboard is slow — right?
+
+<Crux label="Answer">
+Every client is slow. Redis executes commands one at a time on one thread, and `HGETALL` is O(N): it
+builds a reply with two million strings (fields and values) before it can move on. For that whole time
+no other command on that instance runs.
+
+The damage stacks up:
+
+- the reply is tens of MB, held in the **client output buffer** until the socket drains — memory spikes,
+  and if it crosses `client-output-buffer-limit` the client is disconnected;
+- in a cluster, all of it sits on **one shard**, so one node is hot while others idle;
+- deleting or expiring the key later is another O(N) stall unless it is `UNLINK`ed.
+
+Fix the shape, not the call: read with `HSCAN` in pages of a few hundred, fetch only the fields you need
+with `HMGET`, or split the hash into buckets (`flags:{0..99}`). `SLOWLOG GET` and
+`redis-cli --bigkeys` find this kind of key before it finds you.
+</Crux>

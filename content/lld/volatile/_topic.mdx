@@ -1,0 +1,155 @@
+---
+title: volatile
+slug: volatile
+part: lang
+order: 3
+itemsLabel: Questions
+oneLiner: "Fixes visibility and reordering between threads — not atomicity. Use it for flags and safe publication; atomics or locks for counters."
+---
+
+## Why the problem exists
+
+Modern CPUs and the JIT optimise aggressively:
+
+- Each core has its own **registers, store buffers and caches**. A thread may keep a variable in a
+  register and never re-read memory.
+- The **JIT** can hoist a read out of a loop: `while (!flag)` becomes `while (true)`.
+- The compiler and the CPU may **reorder** instructions that look independent.
+
+The Java Memory Model (JMM) promises **nothing** about thread B seeing thread A's write unless there is a
+**happens-before** edge between them. `volatile`, `synchronized`/locks, `Thread.start`/`join` and `final`
+fields are what create those edges.
+
+## Problem 1: visibility — the stop flag
+
+```java
+class Worker {
+    private boolean running = true;                  // NOT volatile
+
+    void run()  { while (running) { /* work */ } }   // may loop forever
+    void stop() { running = false; }                 // called from another thread
+}
+```
+
+```mermaid
+sequenceDiagram
+participant M as Main thread (core 1)
+participant R as Memory
+participant W as Worker thread (core 2)
+W->>R: read running = true (kept in a register)
+M->>M: running = false (sits in core 1's cache / store buffer)
+Note over M,W: No happens-before, so no guarantee W ever sees false
+W->>W: keeps looping on a stale true
+```
+
+**Fix:** `private volatile boolean running = true;`. Every read of a volatile is a fresh read the JIT
+can't hoist, and a volatile write becomes visible to every later read of it.
+
+## What volatile guarantees
+
+| Guarantee | Meaning |
+| --- | --- |
+| **Visibility** | A write to a volatile *happens-before* every later read of that same variable |
+| **Ordering** | Reads/writes **before** a volatile write can't move **after** it; reads/writes **after** a volatile read can't move **before** it (memory barriers) |
+| **Piggybacking** | Everything written before the volatile write is visible to the thread that reads the volatile — ordinary fields ride along |
+| **Atomic single read/write** | Even for 64-bit `long` and `double`, which could otherwise tear on 32-bit JVMs |
+| **NOT atomic compound ops** | `count++`, `x = x + 1`, check-then-act are not protected |
+
+```java
+int data = 0;                     // plain field
+volatile boolean ready = false;
+
+// Thread A                       // Thread B
+data = 42;                        while (!ready) {}
+ready = true;   // volatile       print(data);   // guaranteed 42 (piggybacking)
+```
+
+## Problem 2: reordering — broken double-checked locking
+
+```java
+class Singleton {
+    private static Singleton instance;           // BROKEN without volatile
+    static Singleton get() {
+        if (instance == null) {                  // 1st check, no lock
+            synchronized (Singleton.class) {
+                if (instance == null)            // 2nd check
+                    instance = new Singleton();  // the problem line
+            }
+        }
+        return instance;
+    }
+}
+```
+
+`instance = new Singleton()` is three steps: **(1)** allocate, **(2)** run the constructor, **(3)** store
+the address in `instance`. The JIT/CPU may do **1, 3, 2**. Another thread's first check then sees
+`instance != null` — outside the lock — and uses a **half-constructed object**.
+
+```mermaid
+sequenceDiagram
+participant A as Thread A
+participant S as instance
+participant B as Thread B
+A->>A: 1. allocate memory
+A->>S: 3. publish reference (reordered early)
+B->>S: first check: not null, return it
+B->>B: reads uninitialised fields (BUG)
+A->>A: 2. run constructor (too late)
+```
+
+**Fix:** `private static volatile Singleton instance;` — the volatile write forbids steps 1 and 2 from
+moving after step 3.
+
+## Problem 3: atomicity — a volatile counter is still broken
+
+```java
+volatile int count = 0;
+count++;     // read, add 1, write: three steps
+```
+
+```mermaid
+sequenceDiagram
+participant T1 as Thread 1
+participant V as count (volatile)
+participant T2 as Thread 2
+T1->>V: read 5
+T2->>V: read 5
+T1->>V: write 6
+T2->>V: write 6
+Note over V: Expected 7, got 6. Lost update: visible, but not atomic.
+```
+
+**Fix:** `AtomicInteger.incrementAndGet()` (CAS), `LongAdder` under heavy contention, or a lock.
+
+## When volatile is enough
+
+| Use case | Why it's enough |
+| --- | --- |
+| **Stop / shutdown flag** | One thread writes, others read; no read-modify-write |
+| **Status flag** (`initialized`, `ready`) | Single assignment, published to readers |
+| **Double-checked locking singleton** | Prevents the construction/publication reorder |
+| **Safe publication of an immutable object** | `volatile Config cfg;` — swap the whole reference; readers always see a complete object |
+| **One writer, many readers** (heartbeat, latest price) | No contention on writes |
+
+**Not enough when** the new value depends on the old (`count++`, `balance += x`), several variables
+must change together (an invariant like `low <= high`), or you check-then-act. Use atomics or locks.
+
+## volatile vs synchronized vs Atomic
+
+| | `volatile` | `synchronized` / Lock | `Atomic*` (CAS) |
+| --- | --- | --- | --- |
+| Visibility | Yes | Yes | Yes |
+| Atomic compound ops | No | Yes (mutual exclusion) | Yes, for the one variable |
+| Blocks threads | No | Yes | No (retries in a loop) |
+| Several variables together | No | Yes | No (use `AtomicReference` to an immutable holder) |
+| Cost | Very low | Higher under contention | Low |
+
+## Extra facts
+
+- **C++ `volatile` is different.** It only stops the compiler optimising accesses away (for hardware
+  registers). It gives **no** inter-thread visibility or ordering. In C++ use `std::atomic<T>`.
+- A volatile read is slower than a plain read (no register caching, barriers) but far cheaper than a lock.
+- `volatile` on a reference makes the **reference** visible — not later writes to the fields of the
+  object it points to.
+- `final` fields get their own safe-publication guarantee once the constructor finishes (as long as
+  `this` didn't escape during construction).

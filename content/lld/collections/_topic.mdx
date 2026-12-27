@@ -1,0 +1,375 @@
+---
+title: Java Collections for C++ Developers
+slug: collections
+part: lang
+order: 5
+itemsLabel: Questions
+oneLiner: "The STL → Java map, how the interfaces stack up, what HashMap and TreeMap do inside, and iterators without the traps."
+---
+
+## STL → Java cheat sheet
+
+| C++ | Java | Notes |
+| --- | --- | --- |
+| `vector<int>` | `ArrayList<Integer>` | Resizable array. Elements must be objects (`Integer`, not `int`) |
+| `list<int>` | `LinkedList<Integer>` | Doubly linked. Rarely the best choice |
+| `deque<int>` | `ArrayDeque<Integer>` | Use it for stack and queue too |
+| `stack<int>` | `Deque<Integer>` (`ArrayDeque`) | Avoid the legacy `Stack` class |
+| `queue<int>` | `Queue<Integer>` (`ArrayDeque`) | `offer`, `poll`, `peek` |
+| `priority_queue<int>` | `PriorityQueue<Integer>` | **Min-heap by default** (C++ is max). Max: `new PriorityQueue<>(Collections.reverseOrder())` |
+| `map<K,V>` | `TreeMap<K,V>` | Red-black tree, `O(log n)` |
+| `unordered_map<K,V>` | `HashMap<K,V>` | Hash table, `O(1)` average |
+| `set<T>` / `unordered_set<T>` | `TreeSet<T>` / `HashSet<T>` | |
+| `multiset` / `multimap` | none | `TreeMap<K,Integer>` of counts, or `Map<K, List<V>>` |
+| `pair<A,B>` | none built in | `Map.Entry`, `record Pair(int a, int b) {}` (Java 16+), or `int[]{a, b}` |
+| C array | `int[]` | Fixed size; `.length` is a field, not a method |
+| `string` | `String` | Immutable; build with `StringBuilder` |
+| `sort(v.begin(), v.end())` | `Collections.sort(list)` / `Arrays.sort(arr)` | |
+| `lower_bound(x)` (first `≥ x`) | `TreeSet.ceiling(x)` / `TreeMap.ceilingKey(x)` | |
+| `upper_bound(x)` (first `> x`) | `TreeSet.higher(x)` / `TreeMap.higherKey(x)` | |
+| last `< x` / last `≤ x` | `TreeSet.lower(x)` / `TreeSet.floor(x)` | |
+
+No `lower_bound` on a list or array: use `Collections.binarySearch` / `Arrays.binarySearch`. It returns
+the index if found, otherwise `-(insertionPoint) - 1`.
+
+## How the interfaces stack up
+
+```mermaid
+classDiagram
+class Iterable {
+  <<interface>>
+}
+class Collection {
+  <<interface>>
+}
+class List {
+  <<interface>>
+}
+class Set {
+  <<interface>>
+}
+class Queue {
+  <<interface>>
+}
+class Deque {
+  <<interface>>
+}
+class Map {
+  <<interface>>
+}
+Iterable <|-- Collection
+Collection <|-- List
+Collection <|-- Set
+Collection <|-- Queue
+Queue <|-- Deque
+List <|.. ArrayList
+List <|.. LinkedList
+Deque <|.. ArrayDeque
+Deque <|.. LinkedList
+Queue <|.. PriorityQueue
+Set <|.. HashSet
+Set <|.. LinkedHashSet
+Set <|.. TreeSet
+Map <|.. HashMap
+Map <|.. LinkedHashMap
+Map <|.. TreeMap
+```
+
+`Map` is **not** a `Collection` — it's a separate hierarchy. `ArrayList` is at once a `List`, a
+`Collection` and an `Iterable`; that's why `for (x : list)`, `Collections.sort(list)` and
+`new HashSet<>(list)` all work. Concrete classes extend skeletal bases (`AbstractList`, `AbstractMap`)
+that implement the repetitive methods on top of `iterator()`.
+
+The interfaces, simplified from the JDK (`default` methods have a body; the rest are abstract). For the
+real thing: the [Java SE 21 API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/package-summary.html)
+and the [OpenJDK source](https://github.com/openjdk/jdk/tree/master/src/java.base/share/classes/java/util).
+
+<Code>
+
+```java
+public interface Iterable<T> {
+    Iterator<T> iterator();                       // the ONLY abstract method: this is what for-each needs
+    default void forEach(Consumer<? super T> action) { for (T t : this) action.accept(t); }
+}
+
+public interface Iterator<E> {
+    boolean hasNext();
+    E next();                                     // NoSuchElementException if none
+    default void remove() { throw new UnsupportedOperationException(); }  // removes the LAST next()
+}
+
+public interface Collection<E> extends Iterable<E> {
+    int size();  boolean isEmpty();  boolean contains(Object o);
+    boolean add(E e);                             // false if nothing changed (duplicate in a Set)
+    boolean remove(Object o);
+    boolean addAll(Collection<? extends E> c);  boolean removeAll(Collection<?> c);
+    void clear();
+    default boolean removeIf(Predicate<? super E> filter) { /* uses iterator.remove() */ }
+    default Stream<E> stream() { /* ... */ }
+}
+
+public interface List<E> extends Collection<E> {  // ordered, indexed, duplicates allowed
+    E get(int index);  E set(int index, E element);
+    void add(int index, E element);
+    E remove(int index);                          // NOTE: remove(int index) vs Collection.remove(Object)
+    int indexOf(Object o);
+    List<E> subList(int from, int to);            // a VIEW, not a copy
+    ListIterator<E> listIterator();
+    static <E> List<E> of(E... elements) { /* immutable */ }
+}
+
+public interface Set<E> extends Collection<E> {}  // same methods; contract: add(e) on a duplicate returns false
+
+public interface NavigableSet<E> extends SortedSet<E> {   // TreeSet
+    E lower(E e);    // greatest <  e
+    E floor(E e);    // greatest <= e
+    E ceiling(E e);  // least    >= e   (lower_bound)
+    E higher(E e);   // least    >  e   (upper_bound)
+    E pollFirst();  E pollLast();
+    NavigableSet<E> descendingSet();
+}
+
+public interface Queue<E> extends Collection<E> {
+    boolean offer(E e);  E poll();  E peek();      // return false / null
+    boolean add(E e);    E remove(); E element();  // throw
+}
+
+public interface Deque<E> extends Queue<E> {
+    void addFirst(E e);  void addLast(E e);  boolean offerFirst(E e);  boolean offerLast(E e);
+    E pollFirst();  E pollLast();  E peekFirst();  E peekLast();
+    void push(E e);   // = addFirst
+    E pop();          // = removeFirst
+    Iterator<E> descendingIterator();
+}
+
+public interface Map<K, V> {                      // NOT a Collection
+    V get(Object key);                            // null if absent
+    V put(K key, V value);                        // returns the previous value or null
+    V remove(Object key);
+    boolean containsKey(Object key);
+    Set<K> keySet();  Collection<V> values();  Set<Map.Entry<K, V>> entrySet();   // live views
+    default V getOrDefault(Object key, V def) { /* ... */ }
+    default V putIfAbsent(K key, V value) { /* ... */ }
+    default V computeIfAbsent(K key, Function<? super K, ? extends V> f) { /* ... */ }
+    default V merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> f) { /* ... */ }
+    interface Entry<K, V> { K getKey(); V getValue(); V setValue(V value); }
+}
+
+public interface NavigableMap<K, V> extends SortedMap<K, V> {   // TreeMap
+    K lowerKey(K k);  K floorKey(K k);  K ceilingKey(K k);  K higherKey(K k);
+    Map.Entry<K, V> firstEntry();  Map.Entry<K, V> lastEntry();  Map.Entry<K, V> pollFirstEntry();
+    NavigableMap<K, V> headMap(K toKey);  NavigableMap<K, V> tailMap(K fromKey);
+}
+
+public interface Comparable<T> { int compareTo(T other); }   // the class's own natural order
+
+@FunctionalInterface
+public interface Comparator<T> {                             // an external order, passed in
+    int compare(T a, T b);
+    default Comparator<T> reversed() { /* ... */ }
+    static <T, U extends Comparable<? super U>> Comparator<T> comparing(Function<? super T, ? extends U> key) { /* ... */ }
+}
+```
+
+</Code>
+
+**Queue / Deque method pairs** — the throw-or-null split is asked often:
+
+| Operation | Throws on failure | Returns `null` / `false` |
+| --- | --- | --- |
+| Insert | `add(e)` | `offer(e)` |
+| Remove head | `remove()` | `poll()` |
+| Examine head | `element()` | `peek()` |
+
+Same pattern on `Deque` with `First` / `Last`: `addFirst`/`offerFirst`, `removeFirst`/`pollFirst`,
+`getFirst`/`peekFirst`.
+
+## ArrayList (= vector)
+
+```java
+List<Integer> list = new ArrayList<>();
+list.add(10);                     // push_back
+list.add(0, 5);                   // insert at index, O(n)
+list.get(2);  list.set(2, 99);
+list.remove(1);                   // removes at INDEX 1
+list.remove(Integer.valueOf(10)); // removes the VALUE 10
+Collections.sort(list);           // or list.sort(comparator)
+List<Integer> copy = new ArrayList<>(list);
+```
+
+- A resizable `Object[]` that grows by ~**1.5×** when full (`vector` usually doubles).
+- `get/set` `O(1)`; `add` at the end amortised `O(1)`; insert/remove in the middle `O(n)`; `contains` `O(n)`.
+- `List.of(...)` is immutable and `Arrays.asList(...)` is fixed-size — `add` throws `UnsupportedOperationException`.
+- **Boxing:** `List<int>` is illegal, and `list.get(i) == list.get(j)` compares *references* — true for
+  small values (the `Integer` cache, −128..127), false for large ones. Use `.equals()`.
+
+## HashMap (= unordered_map)
+
+```java
+Map<String, Integer> map = new HashMap<>();
+map.put("a", 1);
+map.get("a");                              // null if missing (m.at throws, m[] inserts)
+map.getOrDefault("b", 0);
+map.merge("a", 1, Integer::sum);           // m[k] += 1 — word-count idiom
+map.computeIfAbsent("k", k -> new ArrayList<>()).add(5);   // Map<K, List<V>> idiom
+for (Map.Entry<String, Integer> e : map.entrySet()) { e.getKey(); e.getValue(); }
+```
+
+```mermaid
+flowchart LR
+key["put(key, value)"] --> h["hash = key.hashCode(), high bits spread in"]
+h --> idx["index = hash & (n - 1)"]
+idx --> B["table: array of buckets, default 16"]
+B --> b3["bucket 3: Node(k1) → Node(k2) → Node(k3)"]
+b3 -->|"chain ≥ 8 and table ≥ 64"| tree["red-black tree, O(log n)"]
+```
+
+- An array of buckets; index `hash & (n−1)` (capacity is always a power of two). Collisions chain as a
+  **linked list**, which becomes a **red-black tree** at 8 nodes (if the table has ≥ 64 buckets — otherwise
+  it resizes instead).
+- **Load factor 0.75**: when `size > 0.75 × capacity`, the table **doubles** and entries are redistributed.
+- **equals/hashCode contract:** equal objects must have equal hash codes. Override both together on any
+  key class, and keep keys immutable — a key mutated after insertion lands in the wrong bucket and is lost.
+- One `null` key allowed. Not thread-safe (use `ConcurrentHashMap`).
+- `LinkedHashMap` keeps insertion order — or **access order**, which makes it an LRU cache in a few lines.
+
+## TreeMap / TreeSet (= map / set)
+
+```java
+TreeSet<Integer> ts = new TreeSet<>(List.of(10, 20, 30, 40));
+ts.ceiling(25);  // 30  (≥)        ts.higher(30);  // 40  (>)
+ts.floor(25);    // 20  (≤)        ts.lower(20);   // 10  (<)
+ts.first();  ts.last();  ts.pollFirst();
+ts.headSet(30);  // < 30           ts.tailSet(30); // ≥ 30
+
+TreeMap<Integer, String> tm = new TreeMap<>();
+tm.ceilingKey(25);  tm.floorEntry(25);  tm.firstKey();  tm.lastEntry();
+```
+
+Red-black tree, `O(log n)`. Keys must be `Comparable` or you pass a `Comparator`. `HashSet` is a
+`HashMap` underneath; `TreeSet` is a `TreeMap`.
+
+## Deque and PriorityQueue
+
+```java
+Deque<Integer> stack = new ArrayDeque<>();   stack.push(1); stack.pop(); stack.peek();
+Queue<Integer> q = new ArrayDeque<>();        q.offer(1); q.poll(); q.peek();
+PriorityQueue<int[]> pq = new PriorityQueue<>((a, b) -> Integer.compare(a[0], b[0]));
+```
+
+Prefer `Integer.compare(a, b)` over `a - b` in comparators: the subtraction overflows for values of
+opposite sign and silently breaks the order.
+
+## Choosing quickly
+
+| Need | Use |
+| --- | --- |
+| Dynamic array | `ArrayList` |
+| Key → value | `HashMap` |
+| Sorted keys, nearest-key queries | `TreeMap` / `TreeSet` |
+| Unique elements | `HashSet` |
+| Keep insertion order | `LinkedHashMap` / `LinkedHashSet` |
+| Stack / queue / deque | `ArrayDeque` |
+| Min or max heap | `PriorityQueue` |
+| Thread-safe map | `ConcurrentHashMap` |
+| Thread-safe list, rare writes | `CopyOnWriteArrayList` |
+| Producer–consumer | `BlockingQueue` |
+
+| Operation | ArrayList | LinkedList | HashMap | TreeMap |
+| --- | --- | --- | --- | --- |
+| get by index / key | `O(1)` | `O(n)` | `O(1)` avg | `O(log n)` |
+| add / put | `O(1)` amortised at end | `O(1)` at ends | `O(1)` avg | `O(log n)` |
+| remove in the middle | `O(n)` | `O(1)` once the node is found | `O(1)` avg | `O(log n)` |
+| iteration order | insertion | insertion | none | sorted |
+
+## Iterators
+
+An `Iterator` is a cursor that remembers its own position — the C++ `begin()`/`end()` pair wrapped in
+one object.
+
+| C++ | Java |
+| --- | --- |
+| `v.begin()` | `list.iterator()` |
+| `it != v.end()` | `it.hasNext()` |
+| `*it` then `++it` | `it.next()` — returns the element **and** advances |
+| `v.erase(it)` | `it.remove()` — removes the element last returned by `next()` |
+| `rbegin()` | `ListIterator.previous()`, `descendingIterator()` |
+| `it + 3` | not available; use `list.get(i)` |
+| Invalidation (UB) | **Fail-fast**: `ConcurrentModificationException` |
+
+### for-each is just an iterator
+
+```java
+for (String s : names) { ... }
+
+// the compiler rewrites it to:
+for (Iterator<String> it = names.iterator(); it.hasNext(); ) {
+    String s = it.next();
+    ...
+}
+```
+
+Works on anything `Iterable`. Arrays aren't `Iterable` — for them it compiles to an index loop.
+
+### Removing while iterating
+
+```java
+List<Integer> list = new ArrayList<>(List.of(1, 2, 3, 4));
+for (int x : list)
+    if (x == 2) list.remove(Integer.valueOf(x));   // throws ConcurrentModificationException
+
+Iterator<Integer> it = list.iterator();            // safe
+while (it.hasNext()) if (it.next() % 2 == 0) it.remove();
+
+list.removeIf(x -> x > 3);                         // safe, shorter
+```
+
+**Why it throws:** `ArrayList` keeps a `modCount` that increments on every structural change. Each
+iterator remembers the `modCount` it started with and checks it in `next()`; a mismatch means someone
+changed the list behind its back. Concurrent collections never throw: `CopyOnWriteArrayList` iterates a
+**snapshot**; `ConcurrentHashMap` iterators are **weakly consistent** (may or may not see concurrent
+updates).
+
+### Maps, ListIterator, reverse
+
+```java
+for (Map.Entry<String, Integer> e : map.entrySet())   // C++: for (auto& [k, v] : m)
+    e.setValue(e.getValue() + 1);                      // writes through to the map
+map.entrySet().removeIf(e -> e.getValue() > 3);        // keySet/values/entrySet are live VIEWS
+map.forEach((k, v) -> System.out.println(k + "=" + v));
+
+ListIterator<String> li = names.listIterator();        // List only: set, add, previous
+while (li.hasNext()) {
+    String s = li.next();
+    if (s.isEmpty()) li.set("N/A");                    // replace the element just returned
+}
+while (li.hasPrevious()) li.previous();                // walk backwards
+
+dq.descendingIterator();  ts.descendingSet();  Collections.reverse(list);
+```
+
+### Your own Iterable
+
+```java
+class Range implements Iterable<Integer> {             // [start, end)
+    private final int start, end;
+    Range(int start, int end) { this.start = start; this.end = end; }
+
+    @Override public Iterator<Integer> iterator() {
+        return new Iterator<>() {
+            private int cur = start;                   // each iterator has its OWN position
+            @Override public boolean hasNext() { return cur < end; }
+            @Override public Integer next() {
+                if (!hasNext()) throw new NoSuchElementException();
+                return cur++;
+            }
+        };
+    }
+}
+
+for (int x : new Range(1, 5)) System.out.print(x + " ");   // 1 2 3 4
+```
+
+This is exactly the **Iterator pattern** (Behavioural page). Rules: a new iterator per traversal (they
+can't be reset), `hasNext()` before `next()`, `remove()` at most once per `next()`, and never modify the
+collection during iteration except through the iterator.

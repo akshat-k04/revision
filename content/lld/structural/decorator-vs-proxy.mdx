@@ -1,0 +1,11 @@
+---
+title: Decorator and Proxy have the same class diagram. What actually differs?
+order: 1
+---
+
+<Crux label="Answer">
+**Intent and who builds it.** A Decorator *adds* behaviour, and the client composes the stack
+(`new Mocha(new Milk(...))`), possibly several layers deep. A Proxy *controls access* to one real object
+— lazy creation, permission checks, caching, remoting — and usually creates or locates that object
+itself, so the client doesn't know it isn't talking to the real thing.
+</Crux>

@@ -1,0 +1,11 @@
+---
+title: You put an object in a HashSet, change one of its fields, and contains() now returns false. Why?
+order: 1
+---
+
+<Crux label="Answer">
+The bucket was chosen from the `hashCode()` **at insertion time**. Changing a field that `hashCode()`
+uses gives a different hash, so `contains` looks in a different bucket and doesn't find it — and
+`remove` can't remove it either; it is stuck in the set. Keys and set elements must be immutable (or at
+least never change the fields used by `equals`/`hashCode`).
+</Crux>

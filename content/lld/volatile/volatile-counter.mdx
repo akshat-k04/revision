@@ -1,0 +1,10 @@
+---
+title: Ten threads each do count++ a thousand times on a volatile int. Is the result 10,000?
+order: 2
+---
+
+<Crux label="Answer">
+Usually not. `count++` is read → add → write; two threads can read the same value and both write
+value + 1, losing an update. `volatile` makes each read and write visible, not the three steps atomic.
+Use `AtomicInteger.incrementAndGet()` (or `LongAdder` under heavy contention) or a lock.
+</Crux>

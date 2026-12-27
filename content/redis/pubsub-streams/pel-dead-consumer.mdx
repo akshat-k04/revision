@@ -1,0 +1,20 @@
+---
+title: A stream consumer crashed holding 50 entries. Who processes them?
+order: 2
+---
+
+Worker `c1` in group `billing` read 50 entries with `XREADGROUP … >` and was killed before `XACK`ing
+any. `c2` and `c3` are healthy and still reading with `>`.
+
+<Crux label="Answer">
+Nobody, until someone claims them. The 50 entries are in the group's **PEL**, owned by `c1`. `>` only
+returns entries never delivered to the group, so `c2` and `c3` will never see them. Redis has no
+rebalance — unlike Kafka, a dead consumer's work isn't reassigned for you.
+
+Two ways out:
+
+- `c1` comes back with the same name and reads its own pending list with ID `0`.
+- A live worker runs `XAUTOCLAIM orders billing c2 <min-idle-ms> 0` periodically, taking over entries
+  idle longer than the threshold. Each claim bumps the delivery count — past a limit, treat the entry as
+  poison, move it to a dead-letter stream and `XACK` it.
+</Crux>

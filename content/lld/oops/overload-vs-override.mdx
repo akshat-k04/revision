@@ -1,0 +1,18 @@
+---
+title: "Animal a = new Dog(); print(a); — which overload runs?"
+order: 1
+---
+
+```java
+void print(Animal a) { System.out.println("animal"); }
+void print(Dog d)    { System.out.println("dog"); }
+
+Animal a = new Dog();
+print(a);
+```
+
+<Crux label="Answer">
+It prints **animal**. *Which overload* is chosen at **compile time**, from the declared type of the
+argument (`Animal`). Only *which override* runs is decided at runtime, from the object. Overloading is
+static polymorphism; overriding is dynamic.
+</Crux>

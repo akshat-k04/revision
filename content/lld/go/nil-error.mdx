@@ -1,0 +1,10 @@
+---
+title: A function returns a nil *MyErr as error. Why is err != nil true?
+order: 2
+---
+
+<Crux label="Answer">
+An interface value is two words: **(type, data)**. Returning a typed nil pointer gives
+`(type=*MyErr, data=nil)` — the type word is set, so the interface isn't nil. It's nil only when both
+words are nil. Return a literal `nil` on the success path.
+</Crux>

@@ -1,0 +1,23 @@
+---
+title: If Redis is single-threaded, why does my 8-core box matter?
+order: 1
+---
+
+Your Redis instance runs on 8 vCPUs and `top` shows one core near 100% and the rest nearly idle. Did
+you overpay? What are the other cores for?
+
+<Crux label="Answer">
+Command execution uses **one core**, so one instance cannot use eight cores for commands. The others
+are not wasted, though:
+
+- **Fork children.** `BGSAVE`, `BGREWRITEAOF` and full syncs for replicas run in a separate process
+  on another core — and while they run, copy-on-write needs spare **memory**, not just CPU.
+- **BIO threads** do `fsync`, file closes and lazy frees.
+- **I/O threads**, if enabled, spread socket reads and writes. This is what helps when the hot core
+  is spending its time in syscalls rather than in commands.
+- The **kernel's** network stack and interrupts need CPU too.
+
+If the main thread is genuinely CPU-bound on commands, the answer is more instances, not more cores:
+shard with [Cluster](/redis/cluster), or run several instances on the box. A 2–4 core machine with
+enough RAM for fork headroom is usually the better buy.
+</Crux>

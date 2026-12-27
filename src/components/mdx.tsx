@@ -7,6 +7,10 @@ import { RebalanceDemo } from "@/components/rebalance-demo";
 import { DbLab } from "@/components/db-lab/db-lab";
 import { IsolationLab, CommitCrash } from "@/components/db-lab/acid-demos";
 import { VisibilityLab } from "@/components/db-lab/visibility-lab";
+import { Mermaid } from "@/components/mermaid";
+import { VendingMachineDemo } from "@/components/vending-machine-demo";
+import { EvictionDemo } from "@/components/eviction-demo";
+import { HashSlotDemo } from "@/components/hash-slot-demo";
 import { Flow, Step, Breaks, Sequence, Msg, Event, Cluster, Broker, R } from "@/components/diagrams";
 
 /* ------------------------------------------------------------------ *
@@ -297,4 +301,8 @@ export const mdxComponents: MDXComponents = {
   IsolationLab,
   CommitCrash,
   VisibilityLab,
+  Mermaid,
+  VendingMachineDemo,
+  EvictionDemo,
+  HashSlotDemo,
 };

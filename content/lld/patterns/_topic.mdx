@@ -1,0 +1,129 @@
+---
+title: Design Patterns and SOLID
+slug: patterns
+part: patterns
+order: 6
+itemsLabel: Questions
+oneLiner: "The three categories, one line per pattern, which smell calls for which pattern — and the SOLID principles underneath them."
+---
+
+Stars rate how often a pattern comes up in LLD rounds: ⭐⭐⭐ must know, ⭐⭐ good to know, ⭐ know the
+one-liner.
+
+## The three categories
+
+| Category | One-liner | Patterns |
+| --- | --- | --- |
+| **Creational** | Control **how objects are created**, so code doesn't depend on concrete classes or messy constructors. | Singleton ⭐⭐⭐, Factory Method ⭐⭐⭐, Builder ⭐⭐⭐, Abstract Factory ⭐⭐, Prototype ⭐ |
+| **Structural** | Control **how classes and objects are composed** into larger structures, keeping them flexible. | Decorator ⭐⭐⭐, Adapter ⭐⭐, Facade ⭐⭐, Proxy ⭐⭐, Composite ⭐⭐, Bridge ⭐, Flyweight ⭐ |
+| **Behavioural** | Control **how objects communicate and share responsibility** at runtime. | Strategy ⭐⭐⭐, Observer ⭐⭐⭐, State ⭐⭐⭐, Command ⭐⭐, Chain of Responsibility ⭐⭐, Template Method ⭐⭐, Iterator ⭐, Mediator ⭐, Memento ⭐, Visitor ⭐, Interpreter ⭐ |
+
+## One line per pattern
+
+| Pattern | Stars | One-liner | Example used on its page |
+| --- | --- | --- | --- |
+| Singleton | ⭐⭐⭐ | Exactly one instance, global access point | Logger |
+| Factory Method | ⭐⭐⭐ | A factory decides which concrete class to create | Notification (Email/SMS/Push) |
+| Builder | ⭐⭐⭐ | Build a complex object step by step | HttpRequest |
+| Abstract Factory | ⭐⭐ | Create a *family* of related objects | Light/Dark UI theme |
+| Prototype | ⭐ | Create objects by cloning an existing one | Game enemy |
+| Decorator | ⭐⭐⭐ | Add behaviour by wrapping | Coffee with add-ons |
+| Adapter | ⭐⭐ | Make an incompatible interface fit | Legacy payment SDK |
+| Facade | ⭐⭐ | One simple interface over a complex subsystem | Order checkout |
+| Proxy | ⭐⭐ | Stand-in that controls access (cache, auth, lazy) | Cached report service |
+| Composite | ⭐⭐ | Treat single objects and groups the same (tree) | File system |
+| Bridge | ⭐ | Separate abstraction from implementation so both vary | Remote × Device |
+| Flyweight | ⭐ | Share common state to save memory | Glyphs in a text editor |
+| Strategy | ⭐⭐⭐ | Swap algorithms at runtime | Payment methods |
+| Observer | ⭐⭐⭐ | Notify many dependents when one object changes | Order status updates |
+| State | ⭐⭐⭐ | Behaviour changes with internal state | Vending machine |
+| Command | ⭐⭐ | Wrap a request as an object (queue, undo) | Editor undo/redo |
+| Chain of Responsibility | ⭐⭐ | Pass a request along handlers until handled | ATM cash dispenser |
+| Template Method | ⭐⭐ | Fixed algorithm skeleton, steps overridden | Data importer |
+| Iterator | ⭐ | Traverse without exposing internals | Playlist |
+| Mediator | ⭐ | A central object coordinates peers | Chat room |
+| Memento | ⭐ | Save and restore object state | Editor snapshots |
+| Visitor | ⭐ | Add operations to a hierarchy without changing it | Cart tax/discount |
+| Interpreter | ⭐ | Evaluate sentences of a small grammar | Expression evaluator |
+
+## Which pattern for which smell
+
+| You see… | Think |
+| --- | --- |
+| `if/else` or `switch` on a type to pick an algorithm | **Strategy** |
+| `if/else` on a *state* that changes over time | **State** |
+| Many objects must react when one changes | **Observer** |
+| A constructor with 8 optional parameters | **Builder** |
+| `new ConcreteClass()` scattered everywhere | **Factory** |
+| Combinable optional features (toppings, add-ons) | **Decorator** |
+| A third-party class with the wrong interface | **Adapter** |
+| Undo/redo, job queue, macros | **Command** (+ **Memento**) |
+| A request escalating through levels (L1 → L2 → L3) | **Chain of Responsibility** |
+| A part–whole tree | **Composite** |
+| Exactly one shared instance | **Singleton** |
+
+## Typical LLD problems
+
+| Problem | Patterns |
+| --- | --- |
+| Parking lot | Strategy (pricing, slot allocation), Factory (vehicle/slot), Singleton (lot) |
+| Elevator | State, Strategy (scheduling), Command |
+| Vending machine | **State** |
+| Splitwise | Strategy (split types), Observer |
+| Logger framework | Singleton, Chain of Responsibility, Strategy (appenders) |
+| Notification service | Observer, Factory, Strategy |
+| BookMyShow | Singleton, Observer, Strategy (+ per-seat locking) |
+| Chess | Factory (pieces), Command / Memento (undo), Strategy (moves) |
+| Text editor | Command, Memento, Composite |
+| LRU cache | Strategy (eviction policy), Singleton |
+| Ride sharing | Strategy (matching, fare), Observer, State (trip status) |
+
+## How to run an LLD round
+
+Patterns are the vocabulary, not the starting point. A machine-coding round goes:
+
+1. **Requirements** — pin down the use cases and what's out of scope; ask about scale and concurrency.
+2. **Entities** — nouns become classes, verbs become methods. Put each piece of state in one owner.
+3. **Relationships** — IS-A vs HAS-A, and composition vs aggregation (OOP page).
+4. **Variation points** — wherever "there are several kinds of X" or "X may change later", put an
+   interface. This is where the patterns appear.
+5. **Concurrency** — name the shared mutable state and choose the cheapest safe tool (Concurrency page).
+6. **Code the happy path end to end** first, then edge cases. Running code beats a perfect diagram.
+
+## SOLID
+
+| | Principle | One-liner | Smell | Fix |
+| --- | --- | --- | --- | --- |
+| **S** | Single Responsibility | A class has **one reason to change**. | `Invoice` computes tax, prints a PDF and saves to the DB | Split into `TaxCalculator`, `InvoicePrinter`, `InvoiceRepository`; a Facade can tie them together |
+| **O** | Open/Closed | **Open for extension, closed for modification** — add behaviour as new code, don't edit tested code. | `if (type == UPI) … else if (type == CARD) …` grows with every payment type | Strategy / Decorator / Factory: add a `WalletPayment` class, touch nothing else |
+| **L** | Liskov Substitution | A subclass must work **anywhere its parent is expected**. | `Ostrich extends Bird` but `fly()` throws; `Square extends Rectangle` breaks `setWidth/setHeight` | Split `Bird` and `FlyingBird`; prefer composition when IS-A isn't strictly true |
+| **I** | Interface Segregation | Don't force clients to depend on methods they don't use. | `Worker` has `work()` and `eat()`, so `Robot` must implement `eat()` | Split into `Workable` and `Eatable` |
+| **D** | Dependency Inversion | High-level code depends on **abstractions**, not concrete low-level classes. | `OrderService` does `new MySqlDatabase()` inside | Depend on a `Database` interface; pass the implementation in (constructor injection) |
+
+```mermaid
+classDiagram
+class OrderService {
+  -Database db
+  +OrderService(db)
+  +placeOrder(order)
+}
+class Database {
+  <<interface>>
+  +save(order)
+}
+class MySqlDatabase {
+  +save(order)
+}
+class MongoDatabase {
+  +save(order)
+}
+OrderService --> Database : depends on abstraction
+Database <|.. MySqlDatabase
+Database <|.. MongoDatabase
+```
+
+Both `OrderService` (high level) and `MySqlDatabase` (low level) depend on the `Database` interface.
+Switching to Mongo — or to a fake in a unit test — needs no change in `OrderService`.
+
+Dependency **Inversion** is the principle (depend on abstractions). Dependency **Injection** is one
+technique for it (pass dependencies in from outside).

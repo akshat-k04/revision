@@ -1,0 +1,230 @@
+---
+title: "Memory: JVM vs C++"
+slug: memory
+part: lang
+order: 2
+itemsLabel: Questions
+oneLiner: "Where every variable, object and class lives in a JVM inside a container, how GC moves them, and the much simpler C++ layout."
+---
+
+## How container memory is counted
+
+Kubernetes doesn't see "heap". It sees the cgroup's numbers, and evicts on the **working set**:
+
+```text
+Container working set = cgroup usage − inactive file cache
+                      ≈ anon RSS + active file cache
+
+JVM RSS    = the resident (touched) part of ALL memory the JVM uses
+Committed  = memory the JVM has asked the OS for
+Resident   = pages actually touched. Linux hands out physical pages lazily,
+             so RSS grows gradually and stays below committed until pages are used
+```
+
+| Term | Meaning |
+| --- | --- |
+| **Reserved** | Address space set aside (e.g. a thread's 1 MB `-Xss`). No RAM used yet |
+| **Committed** | Memory the JVM has requested from the OS |
+| **Resident (RSS)** | Pages actually in physical RAM, because they were touched |
+| **Active file cache** | Kernel page cache for recently used files (JARs, logs). Reclaimable, but not instantly under fast heap growth — so it inflates the working set |
+| `-XX:+AlwaysPreTouch` | Touches every heap page at startup, so RSS jumps to the heap size immediately |
+
+### What makes up JVM memory
+
+```text
+JVM committed = Heap + Non-heap + Native
+  Heap      = Young (Eden + S0 + S1) + Old
+  Non-heap  = Metaspace (incl. Compressed Class Space) + Code Cache
+  Native    = Thread stacks + Direct ByteBuffers + GC structures
+              + JIT arenas + symbol/string tables + native libs
+```
+
+| Native component | Notes |
+| --- | --- |
+| **Thread stacks** | About 1 MB reserved per thread (`-Xss`); only touched pages are resident |
+| **Direct ByteBuffers** | Off-heap I/O buffers, enable zero-copy I/O. Capped by `-XX:MaxDirectMemorySize` |
+| **GC structures** | Card table, mark bitmaps, remembered sets. G1's remembered sets can take ~10–20% of heap |
+| **JIT arenas** | Scratch memory while compiling |
+| **Native libs** | `libjvm.so`, `libc`, zlib… |
+| **malloc arenas** | glibc arena fragmentation can grow RSS with no heap growth |
+| **mmapped files** | JARs and other memory-mapped files |
+
+To see it: start with `-XX:NativeMemoryTracking=summary`, then `jcmd <pid> VM.native_memory summary`.
+
+## The JVM memory map
+
+```mermaid
+flowchart TB
+subgraph LIMIT["Container limit (cgroup)"]
+  subgraph JVM["JVM process (its RSS)"]
+    subgraph HEAP["Heap: -Xms / -Xmx, managed by GC"]
+      subgraph YG["Young Gen"]
+        E["Eden"]
+        S0["Survivor S0"]
+        S1["Survivor S1"]
+      end
+      OG["Old Gen (tenured)"]
+    end
+    subgraph NH["Non-heap (JVM managed)"]
+      MS["Metaspace: class metadata, bytecode, constant pool"]
+      CCS["Compressed Class Space"]
+      CC["Code Cache: JIT compiled code"]
+    end
+    subgraph NAT["Native / off-heap"]
+      TS["Thread stacks: -Xss, ~1MB each"]
+      DB["Direct ByteBuffers"]
+      GCS["GC structures"]
+      LIBS["Native libs"]
+    end
+  end
+  FC["Page cache: JARs, logs, configs"]
+end
+```
+
+| Area | Holds | Sized by | Fails with |
+| --- | --- | --- | --- |
+| **Heap** | All objects and arrays | `-Xms`, `-Xmx`, `-XX:MaxRAMPercentage` | `OutOfMemoryError: Java heap space` |
+| **Metaspace** | Class metadata, bytecode, constant pools, vtables. Native memory (replaced PermGen in Java 8) | `-XX:MaxMetaspaceSize` (unlimited by default) | `OutOfMemoryError: Metaspace` |
+| **Code Cache** | JIT-compiled native code | `-XX:ReservedCodeCacheSize` | JIT stops compiling; the app slows down |
+| **Thread stack** | Frames: locals, operand stack, return address | `-Xss` | `StackOverflowError`, or `unable to create native thread` |
+| **Direct buffers** | Off-heap I/O buffers (NIO, Netty) | `-XX:MaxDirectMemorySize` (defaults to ≈ `-Xmx`) | `OutOfMemoryError: Direct buffer memory` |
+| **PC register** | Current bytecode instruction, per thread | — | — |
+
+### Where does each thing live?
+
+| Item | Location |
+| --- | --- |
+| Local primitive (`int x`) | Thread stack frame |
+| Local reference (`Person p`) | The reference is in the stack frame; the object is on the heap |
+| Object and its fields | Heap |
+| Arrays (even `int[]`) | Heap |
+| `static` fields | With the class's `Class` mirror object, on the heap |
+| String literals | String pool (on the heap since Java 7) |
+| Class metadata, method code, vtable | Metaspace |
+| JIT-compiled code | Code Cache |
+| An object that never escapes its method | The JIT may skip the heap entirely (escape analysis, scalar replacement) |
+
+### Object layout (64-bit, compressed oops)
+
+```text
+| mark word 8B (hash, GC age, lock bits) | klass pointer 4B | fields... | padding to 8B |
+                 12-byte header
+```
+
+So `new Integer(5)` costs 16 bytes against 4 for a raw `int` — and a `List<Integer>` adds a reference per
+element on top. That's why `int[]` beats `List<Integer>` for big numeric data.
+
+### Stack frames
+
+Each method call pushes a frame (locals, operand stack, return address); return pops it. Recursion that is
+too deep overflows the fixed-size thread stack: `StackOverflowError`.
+
+## Generational GC
+
+```mermaid
+flowchart LR
+new["new Object()"] --> Eden
+Eden -->|"minor GC: live"| S0["Survivor (age 1)"]
+S0 -->|"minor GC: age++, copy S0 ↔ S1"| S1["Survivor (age n)"]
+S1 -->|"age ≥ threshold or survivor full"| Old["Old Gen"]
+Old -->|"major / mixed / full GC"| Free["Reclaimed"]
+Eden -->|"dead"| Free
+```
+
+**Generational hypothesis:** most objects die young, so collecting Young is cheap (copy out the few
+survivors, wipe the rest) and can run often. Old is collected rarely.
+
+| GC | Notes |
+| --- | --- |
+| Serial / Parallel | Stop-the-world. Parallel favours throughput |
+| **G1** (default since Java 9) | Region-based; aims for a pause target (`-XX:MaxGCPauseMillis`) |
+| **ZGC / Shenandoah** | Concurrent, sub-millisecond pauses. ZGC is generational in recent Java |
+
+## Java passes by value — the reference is the value
+
+```java
+void change(Person p) {
+    p.name = "B";            // mutates the shared object: caller SEES it
+    p = new Person("C");     // re-points only the local copy: caller does NOT see it
+}
+```
+
+```mermaid
+flowchart LR
+subgraph CS["Caller stack"]
+  p1["Person p"]
+end
+subgraph CE["Callee stack"]
+  p2["Person p (copy of the reference)"]
+end
+subgraph H["Heap"]
+  A["Person name=A then B"]
+  C["Person name=C"]
+end
+p1 --> A
+p2 --> A
+p2 -.->|"p = new Person(C)"| C
+```
+
+## Sizing a JVM in a container
+
+```text
+container limit  ≥  Xmx
+                  + Metaspace + Code Cache
+                  + (threads × Xss)
+                  + direct buffers
+                  + GC structures + other native
+```
+
+Start around `-XX:MaxRAMPercentage=65` to `75`. The JVM is container-aware, so a percentage follows the
+limit when it changes; a hard-coded `-Xmx` doesn't. Setting `-Xmx` equal to the limit is the classic
+OOM-kill: the heap fits, the native memory around it doesn't.
+
+## C++ memory layout
+
+```mermaid
+flowchart TB
+K["Kernel space"]
+ST["Stack: locals, call frames. Grows DOWN. ~8MB per thread on Linux"]
+MM["mmap region: shared libs, large allocations, thread stacks"]
+HP["Heap: new / malloc. Grows UP"]
+BSS[".bss: uninitialised globals and statics (zeroed)"]
+DATA[".data: initialised globals and statics"]
+RO[".rodata: string literals, constants, vtables"]
+TX[".text: machine code"]
+K --- ST --- MM --- HP --- BSS --- DATA --- RO --- TX
+```
+
+| Segment | Example | Lifetime |
+| --- | --- | --- |
+| Stack | `int x = 5;` `Dog d;` `Dog* p` (the pointer itself) | Until the scope ends |
+| Heap | `new Dog()`, `malloc`, a `vector`'s buffer | Until `delete` / `free` (or a smart pointer does it) |
+| .data / .bss | `static int count;`, globals | Whole program |
+| .rodata | `"hello"`, vtables | Whole program |
+
+```cpp
+void f() {
+    int a = 10;              // stack
+    Dog d;                   // object on the stack; destructor runs at scope end
+    Dog* p = new Dog();      // pointer on the stack, Dog on the heap
+    vector<int> v(1000);     // vector header on the stack, 1000 ints on the heap
+    delete p;                // YOU free it (or use unique_ptr)
+}
+```
+
+- **RAII** — tie a resource's lifetime to an object's scope: the constructor acquires, the destructor releases.
+- **Smart pointers** — `unique_ptr` (sole owner), `shared_ptr` (ref-counted), `weak_ptr` (non-owning, breaks cycles).
+- **Pass by value copies the whole object** (copy constructor). Pass `&` or `*` to avoid the copy or to mutate.
+- Bugs the language lets you write: leak, dangling pointer, double free, buffer overflow.
+
+## JVM vs C++
+
+| | Java (JVM) | C++ |
+| --- | --- | --- |
+| Where objects live | Always the heap (the JIT may optimise it away) | Stack, heap or static — your choice |
+| Freeing | Garbage collector | Manual, or RAII / smart pointers |
+| Object header | 12 bytes (mark + klass) | None (plus a vptr only if virtual) |
+| Passing an object | Copy of the reference | Full copy unless `&` or `*` |
+| Layout complexity | Generations, Metaspace, code cache, native | Simple segments |
+| Typical bug | Leak via lingering references, GC pauses, OOM | Dangling pointer, double free, leak, UB |
+| Fragmentation | GC compacts the heap | Allocator fragmentation possible |
