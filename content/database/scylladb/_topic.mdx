@@ -4,31 +4,816 @@ slug: scylladb
 part: beyond-relational
 order: 13
 itemsLabel: Questions
-oneLiner: "A Cassandra-compatible, leaderless wide-column store: query-first tables, append-only storage, tunable consistency, and the costs of each."
+oneLiner: "A leaderless wide-column store: why there is no primary, what consistency levels really guarantee, how writes become SSTables, and how to model tables around queries."
 ---
 
 ## What is ScyllaDB, and why does it exist?
 
-A **wide-column**, **leaderless**, **write-optimized** distributed database. It speaks Cassandra's CQL,
-uses the same data model and file format, and works with Cassandra drivers; the engine is a C++ rewrite
-on the **Seastar** framework instead of Cassandra's JVM.
+A **wide-column**, **leaderless**, **write-optimized** distributed database. It speaks CQL (Cassandra's
+query language) and works with Cassandra drivers; the engine is written in C++ on the **Seastar**
+framework.
 
-It exists for workloads one Postgres or MySQL primary can't absorb: hundreds of thousands of writes per
-second, tens of terabytes, several data centres, no failover pauses. Three choices, each with a price:
+It exists for workloads a single primary database can't absorb: hundreds of thousands of writes per
+second, tens of terabytes, several data centres, and no pause when a machine dies. Three choices, each
+with a price:
 
 - **Wide-column**: tables are split into **partitions** of **sorted** rows. Efficient queries read one
   partition or a slice of it; no joins, no arbitrary `WHERE`.
 - **Leaderless**: every replica accepts writes. No primary to fail over, and none to order conflicting
   writes either.
-- **Write-optimized**: writes are appends (an LSM tree, not a B+tree). Reads pay for that.
+- **Write-optimized**: a write is an append (an LSM tree). Reads pay for that.
 
-Typical data (chat messages at Discord, feeds, time series, IoT readings) is huge, append-heavy, and
-always read by a known key.
+Typical data (chat messages, feeds, time series, IoT readings) is huge, append-heavy, and always read by
+a known key.
 
-## How is data modeled?
+## Why is there no primary, and what does that change?
+
+In a leader-based database one node orders every write and the others copy it. ScyllaDB has no such node:
+**every replica of a partition is equal**, and a write goes to all of them at once. Losing a node needs no
+election and no failover; requests simply get one fewer replica answering. The price is that nobody puts
+writes in one order, so replicas can disagree for a while, and something else must decide which write wins.
+The rest of this section is those consequences.
+
+### With no leader, how does a write find its nodes?
+
+There is no master to ask "where does this row go?". Instead, **every node and every driver can work it
+out alone**, because the answer is a pure calculation from the row's partition key and the cluster's
+layout, which everyone keeps a copy of. A write takes four steps:
+
+1. The **driver** in your app already holds a map of the cluster: which nodes exist and which token
+   ranges each owns.
+2. It hashes the row's **partition key** to a **token**.
+3. It looks the token up in the map to get the row's **replicas**: RF nodes.
+4. It sends the request to **one of those replicas**, which becomes the **coordinator** for this request
+   and forwards it to the other replicas.
+
+The next three questions take these steps one at a time.
+
+### How does the driver know the cluster?
+
+You give the driver two or three node addresses (**contact points**). It connects to one, reads the
+cluster's system tables, and learns every node: its address, data centre, rack and token ranges. It
+then keeps a connection to each node and subscribes to **topology events**: node up, node down, node
+added. So the map in your app stays current without a central service.
+
+The nodes share the same layout among themselves: through gossip in older releases, and in tables
+managed by Raft in newer ones, so every node agrees on who owns what.
+
+### How are a partition's replicas chosen?
+
+**Step 1: partition key → token.** The partition key is hashed with Murmur3 to a 64-bit **token**. Same
+key, same token, on every machine.
+
+**Step 2: token → replicas.** All possible tokens form a **ring**, cut into ranges, each owned by a node.
+To keep the numbers small, pretend tokens run from 0 to 99 and six nodes own one range each:
+
+```
+          A: 0–16    B: 17–33    C: 34–50    D: 51–66    E: 67–83    F: 84–99
+
+chat_id = 7f3a…  ──Murmur3──►  token 40  ──►  falls in C's range
+RF = 3: start at C, walk clockwise:   C, D, E   ← the three replicas
+another chat     ──Murmur3──►  token 90  ──►  F, A, B
+```
+
+The first replica is the owner of the range the token falls in; the rest are the next nodes clockwise.
+With **racks** configured, the walk skips nodes on a rack it already used, so the three copies never sit
+on the same rack (one power or switch failure can't take all of them).
+
+None of the three is special: C is not a leader for token 40, just the first node on the walk.
+
+**In a real cluster each node owns many small ranges**, not one, scattered around the ring. Older
+clusters use 256 per node (**vnodes**); newer ScyllaDB releases split each table into **tablets**, small
+ranges whose replicas are listed explicitly and moved between nodes one at a time. Either way, different
+partitions get different sets of three nodes, so load spreads evenly, and a new node takes over a slice of
+many ranges instead of one big one.
+
+### Which node does the driver send the request to?
+
+To **one of the replicas**, chosen by the driver's **token-aware** policy: usually a replica in the local
+data centre, rotating among the three to spread load, skipping any marked down. Drivers are also
+**shard-aware**: they connect straight to the CPU core on that node that owns the token (see
+shard-per-core below).
+
+That replica is the **coordinator** for this one request. It:
+
+1. writes the row locally (it is a replica),
+2. sends the write to the other replicas in parallel,
+3. answers the client once enough replicas have confirmed (how many is the **consistency level**, below),
+4. keeps a **hint** for any replica that is down, to replay later.
+
+The next write to the same partition may go to a different replica, which coordinates that one. That's
+what "leaderless" means: the coordinator is chosen per request, and any replica can do it.
+
+A driver that isn't token-aware sends to any node. That node coordinates too, but isn't a replica, so it
+forwards to all three, costing an extra network hop.
+
+<Sequence title="Where an INSERT goes, RF = 3" actors="App + driver, Node C, Node D, Node E">
+  <Msg from="App + driver" to="App + driver">hash chat_id → token 40 → replicas C, D, E (from its map)</Msg>
+  <Msg from="App + driver" to="Node C">INSERT (C picked as coordinator)</Msg>
+  <Msg from="Node C" to="Node C">write locally</Msg>
+  <Msg from="Node C" to="Node D">write</Msg>
+  <Msg from="Node C" to="Node E">write</Msg>
+  <Msg from="Node D" to="Node C" reply>done</Msg>
+  <Msg from="Node C" to="App + driver" reply>ok (CL = QUORUM: C and D have it)</Msg>
+  <Msg from="Node E" to="Node C" reply>done (a little later)</Msg>
+</Sequence>
+
+### What changes with several data centres?
+
+RF is set **per data centre**: `{'mumbai': 3, 'singapore': 3}` means three replicas in each, six in
+total. The walk around the ring is done separately in each DC. The coordinator sends to its three local
+replicas directly, and to **one** node in the other DC, which forwards to the replicas there, so the write
+crosses the slow inter-region link once instead of three times.
+
+### What does the coordinator do when a replica is down?
+
+Nothing dramatic: there is no election, because there is no leader to replace. The driver stops picking
+the dead node as coordinator, and coordinators keep writing to the replicas that are up. If enough of
+them answer for the consistency level, the write succeeds; the dead replica gets a hint replayed when it
+returns.
+
+<Sequence title="A write at QUORUM, RF = 3, replica E down" actors="App + driver, Node C, Node D, Node E">
+  <Msg from="App + driver" to="Node C">INSERT (CL = QUORUM)</Msg>
+  <Msg from="Node C" to="Node C">write locally</Msg>
+  <Msg from="Node C" to="Node D">write</Msg>
+  <Msg from="Node C" to="Node E" lost>write</Msg>
+  <Msg from="Node D" to="Node C" reply>done</Msg>
+  <Event tone="good">2 of 3 replicas have it: QUORUM reached</Event>
+  <Msg from="Node C" to="App + driver" reply>ok</Msg>
+  <Event at="Node E" tone="bad">down: C keeps a hint for E, replayed when E returns</Event>
+</Sequence>
+
+### With no primary, which write wins?
+
+Every value carries a **write timestamp** (microseconds, normally set by the client driver). Values are
+stored per **cell** (one column of one row), and when two versions of the same cell meet, on a read, in a
+repair or in compaction, the one with the **newer timestamp wins**: last-write-wins.
+
+- Two users rename a group chat at the same moment, one write reaching replica B first and the other
+  reaching D first. Both replicas end up with the name that has the later timestamp, whatever order they
+  saw them in.
+- Updates to **different** columns of a row never conflict: one user changes the chat's name, another
+  its photo, and both survive, because each cell has its own timestamp.
+- The losing write is **dropped silently**. Nothing reports a conflict.
+
+Because the winner is chosen by clock, **clock skew loses data**. If one app server's clock runs 2 s
+fast, its writes beat every write made in the next 2 s, even ones that came later. NTP on every client
+and node is not optional.
+
+### What happens when some replicas have a write and others don't?
+
+It's normal: a replica was down, slow, or dropped a message. There is no rollback. A write that reached
+one replica stays there and spreads. Three mechanisms catch up the others, each covering what the
+previous one misses:
+
+| Mechanism | When it runs | What it fixes | What it misses |
+| --- | --- | --- | --- |
+| **Hinted handoff** | the coordinator saves writes for a down replica as **hints** and replays them when it returns | short outages | replicas down longer than the hint window (3 hours by default), or a coordinator that dies with its hints |
+| **Read repair** | a read that finds replicas disagreeing writes the newest value back to the stale ones | data someone reads | data nobody reads |
+| **Repair** | a scheduled job (ScyllaDB Manager) compares replicas range by range and streams the differences | everything | nothing, but it costs disk and network I/O, so it runs on a schedule |
+
+Repair is not optional either. Deletes depend on it (see tombstones under storage).
+
+## What is a consistency level?
+
+The one setting that decides how fresh and how durable your data is. **Each request** carries a
+consistency level (CL): **how many replicas must answer before the coordinator replies**. For a write,
+"answer" means the replica has appended the write to its commit log and memtable. For a read, it means the
+replica has returned its data.
+
+With RF = 3 in one data centre:
+
+| CL | Replicas that must answer | Survives |
+| --- | --- | --- |
+| `ONE` | 1 | two replicas down |
+| `QUORUM` | 2 (a majority of all replicas, across all DCs) | one replica down |
+| `LOCAL_QUORUM` | 2 in the coordinator's DC | one replica down per DC; never waits on another region |
+| `ALL` | 3 | nothing: one replica down fails every request |
+| `ANY` (writes only) | none; a stored hint is enough | everything, but the data may be readable from no replica yet |
+| `EACH_QUORUM` (writes only) | a majority in **every** DC | one replica down per DC, but every write waits on every region |
+
+### How do I make reads see the latest write?
+
+Pick CLs where the replicas a write waited for and the replicas a read asks **overlap**: **R + W > RF**.
+
+```
+RF = 3, write at QUORUM (W = 2), read at QUORUM (R = 2):  2 + 2 = 4 > 3
+
+write landed on:   B  D  .
+read asks:         .  D  F     ← D is in both, so the read sees the write
+```
+
+`ONE` for both is fast, and wrong for anything a user just changed: a user posts a message, the write is
+acknowledged by B, the refresh reads from F, and the message isn't there.
+
+With two data centres of RF = 3 each, `QUORUM` is 4 of 6, so every request waits on the other region.
+That is why multi-DC clusters use `LOCAL_QUORUM` for both reads and writes: overlap within the local DC,
+no cross-region wait, and the other DC catches up asynchronously.
+
+### What does a read at QUORUM actually do?
+
+The coordinator does not fetch the full row from every replica:
+
+<Sequence title="A read at QUORUM that finds a stale replica" actors="Client, Coordinator, Replica D, Replica F">
+  <Msg from="Client" to="Coordinator">SELECT chat name (CL = QUORUM)</Msg>
+  <Msg from="Coordinator" to="Replica D">full data</Msg>
+  <Msg from="Coordinator" to="Replica F">digest only (a hash of the data)</Msg>
+  <Msg from="Replica D" to="Coordinator" reply>name = "Trip 2027" @ ts 120</Msg>
+  <Msg from="Replica F" to="Coordinator" reply>digest that doesn't match</Msg>
+  <Msg from="Coordinator" to="Replica F">full data</Msg>
+  <Msg from="Replica F" to="Coordinator" reply>name = "Trip" @ ts 90</Msg>
+  <Event at="Coordinator" tone="info">newest timestamp wins: "Trip 2027"</Event>
+  <Msg from="Coordinator" to="Replica F">write "Trip 2027" @ ts 120 (read repair)</Msg>
+  <Msg from="Coordinator" to="Client" reply>"Trip 2027"</Msg>
+</Sequence>
+
+When the digests match, which is almost always, the read costs one full fetch plus one small hash.
+
+### What does a timeout mean?
+
+Two different errors, and the difference matters:
+
+- **Unavailable**: before sending anything, the coordinator already knew too few replicas were alive for
+  the CL. **Nothing was written.** Safe to retry or give up.
+- **Write timeout**: the write was sent, but not enough replicas answered in time. It **may have been
+  applied** on some replicas, and it is not undone: hints and repair will spread it. Treat it as
+  "outcome unknown".
+
+Retrying a timed-out write is safe for a plain `INSERT` or `UPDATE`: writing the same values again just
+writes the same cells. It is **not** safe for a counter increment or a list append, which would apply
+twice.
+
+### Is an acknowledged write on disk?
+
+Not necessarily. Each replica appends to its **commit log**, but by default syncs it to disk only **every
+10 seconds**, so a replica that loses power can lose its last few seconds of writes. Durability comes from
+**several replicas** rather than one disk: a write acknowledged at `QUORUM` is on two machines, lost only if
+both fail within those seconds. How the commit log works, and what happens on a crash, is under storage
+("Why is there a commit log?").
+
+### Does QUORUM make ScyllaDB strongly consistent?
+
+For a single partition and no concurrent writers, a `QUORUM` write followed by a `QUORUM` read sees the
+write. It still isn't a transaction:
+
+- **Concurrent writes** to the same cell are settled by timestamp; one is silently lost.
+- **Read-then-write is not atomic.** Two app servers read a seat as free at `QUORUM` and both write
+  "booked"; both succeed, and the later timestamp wins. Checking and writing as one step needs a
+  lightweight transaction (next).
+
+## What is atomic, and what are lightweight transactions?
+
+### What does "atomic" mean here?
+
+**One write to one partition is applied completely or not at all**, and nobody reads it half-done.
+
+```sql
+UPDATE chats SET name = 'Goa trip', photo = 'goa.jpg' WHERE chat_id = ?;
+```
+
+No reader ever sees the new name with the old photo. The same holds for a batch whose statements all
+hit **one** partition.
+
+It stops at the partition boundary. Saving a message to `messages` (partition `chat_id`) and to
+`messages_by_sender` (partition `sender_id`) is two writes to two partitions, usually on different
+nodes: one can succeed while the other fails, and a reader can see one without the other.
+
+### What problem does that leave?
+
+**Check, then write.** Two users try to book seat F12 at the same moment:
+
+| Time | App server 1 (Riya) | App server 2 (Kabir) |
+| --- | --- | --- |
+| t1 | `SELECT booked_by` → null, the seat is free | |
+| t2 | | `SELECT booked_by` → null, the seat is free |
+| t3 | `UPDATE … SET booked_by = 'riya'` → ok | |
+| t4 | | `UPDATE … SET booked_by = 'kabir'` → ok |
+
+Both writes succeed, and both users are told "booked". The replicas keep whichever write has the later
+timestamp (Kabir's), and Riya's booking disappears without an error. `QUORUM` doesn't help: each step was
+correct, but the check and the write were two separate steps, and the other user's write slipped in
+between.
+
+What's needed is "write this **only if** the seat is still free", decided as one step. In a database
+with a leader, the leader would decide. Here there is none, so the **replicas must agree among
+themselves** on which write comes first. That agreement is a **lightweight transaction** (LWT).
+
+### How do I write one?
+
+Add an `IF` condition:
+
+```sql
+UPDATE seats SET booked_by = 'riya'  WHERE show_id = ? AND seat = 'F12' IF booked_by = null;
+INSERT INTO users_by_email (email, user_id) VALUES (?, ?) IF NOT EXISTS;
+```
+
+The answer has an `[applied]` column. `true` means the condition held and the write happened. `false`
+means it didn't, and the answer includes the current value, so the loser sees `booked_by = 'riya'` and
+can show "seat taken".
+
+### How do the replicas agree?
+
+With **Paxos**, a voting protocol run among the partition's replicas (C, D, E). The coordinator needs a
+**majority** (2 of 3) at each round:
+
+1. **Prepare.** The coordinator picks a **ballot**, a unique number that grows with time, and asks the
+   replicas: "promise to ignore any proposal for this partition with a lower ballot than mine". Each
+   replica that promises also sends back the row's current value.
+2. **Check and propose.** With a majority of promises, the coordinator checks the `IF` against the current
+   value. If it fails, it stops and returns `[applied] = false`. If it holds, it asks the replicas to
+   **accept** the new value under its ballot.
+3. **Commit.** Once a majority has accepted, the coordinator tells the replicas to apply the value as a
+   normal write.
+
+Riya and Kabir booking at the same moment:
+
+<Sequence title="Two bookings of seat F12 race" actors="Riya's coordinator, Replicas C D E, Kabir's coordinator">
+  <Msg from="Riya's coordinator" to="Replicas C D E">prepare, ballot 7</Msg>
+  <Msg from="Replicas C D E" to="Riya's coordinator" reply>promise 7; booked_by = null</Msg>
+  <Msg from="Kabir's coordinator" to="Replicas C D E">prepare, ballot 8</Msg>
+  <Msg from="Replicas C D E" to="Kabir's coordinator" reply>promise 8 (ballot 7 is now ignored)</Msg>
+  <Msg from="Riya's coordinator" to="Replicas C D E" fail>accept booked_by = riya, ballot 7</Msg>
+  <Event at="Riya's coordinator" tone="info">rejected: a higher ballot exists; retry from prepare</Event>
+  <Msg from="Kabir's coordinator" to="Replicas C D E">accept booked_by = kabir, ballot 8</Msg>
+  <Msg from="Kabir's coordinator" to="Replicas C D E">commit</Msg>
+  <Event at="Kabir's coordinator" tone="good">[applied] = true</Event>
+  <Msg from="Riya's coordinator" to="Replicas C D E">prepare, ballot 9</Msg>
+  <Msg from="Replicas C D E" to="Riya's coordinator" reply>promise 9; booked_by = kabir</Msg>
+  <Event at="Riya's coordinator" tone="bad">IF booked_by = null fails: [applied] = false</Event>
+</Sequence>
+
+Whichever order the messages arrive in, only one booking can be accepted by a majority, and the other
+coordinator finds the seat already taken when it retries.
+
+### What does an LWT cost, and what are the rules?
+
+- **About three round trips between replicas** instead of one, so roughly three times the latency of a
+  plain write. Many LWTs on the **same** partition keep outbidding each other's ballots and retrying.
+  Use them for rare invariants (one booking per seat, one account per email), not for every write.
+- **Two consistency levels.** `SERIAL` (a majority of all replicas) or `LOCAL_SERIAL` (a majority in the
+  local DC) for the voting rounds; the statement's normal level (`QUORUM`, `LOCAL_QUORUM`) for the
+  commit.
+- **Don't mix LWT and plain writes on the same cells.** A plain `UPDATE seats SET booked_by = null`, from
+  an admin script say, skips the vote and the `IF` entirely, and wins or loses purely on timestamp: it can
+  silently undo a booking the LWT protected.
+- **A timeout means "unknown".** The booking may or may not have been accepted. Read the row with
+  consistency `SERIAL`, which finishes any half-done round first, and decide from what it shows; don't
+  blindly retry.
+
+### What is a batch?
+
+**Not a transaction, and not a speed-up.**
+
+- **Single-partition batch**: atomic and isolated, like one write. Useful for writing several rows of one
+  partition together.
+- **Logged multi-partition batch**: the coordinator first records the batch in a **batch log**, so every
+  statement is **eventually** applied even if the coordinator dies midway. There is **no isolation**: a
+  reader can see some statements applied and not others. Typical use: writing a message to `messages`
+  and to `messages_by_sender` so the two tables don't drift apart permanently.
+- **Unlogged multi-partition batch**: no guarantee at all, and slower than sending the writes in parallel,
+  because one coordinator must fan out to many nodes instead of the driver sending each write straight
+  to its replicas.
+
+Moving ₹500 between two accounts in different partitions has no correct implementation here: there is no
+way to debit one and credit the other as one isolated step.
+
+## How does ScyllaDB store data?
+
+Each replica keeps its partitions in an **LSM tree** (log-structured merge tree). First why, then the
+pieces, following one chat's messages through them.
+
+### Why not update rows in place?
+
+The classic way to store rows is a B-tree of fixed-size pages, changed in place. To update one message:
+find the page that holds it, **read** that page from disk if it isn't in memory, change it, and later
+**write** the page back, at wherever it sits on disk. Every write costs a read and a random write. At
+200,000 writes a second, the disk spends its time jumping between pages.
+
+An LSM tree makes the opposite choice: **never read before writing, and never change data already on
+disk.** Writes are collected in memory, kept sorted, and written out together as one large file in a
+single sequential pass.
+
+- **Writes become cheap**: a sequential append and an insert into memory, no reads.
+- **Reads pay**: a row may be spread over several files that must be merged, and a background process
+  must keep merging files so that number stays small.
+
+That trade suits ScyllaDB's workload: huge write volume, reads by a known key.
+
+### What is an LSM tree?
+
+Four parts working together:
+
+| Part | Lives in | Job |
+| --- | --- | --- |
+| **Commit log** | disk, append-only | so a crash doesn't lose writes still only in memory |
+| **Memtable** | memory, sorted by key | absorbs every write; holds the newest data |
+| **SSTables** | disk, immutable sorted files | everything flushed so far; newer files hold newer data |
+| **Compaction** | background process | merges SSTables, throwing away overwritten and deleted data |
+
+```
+                 write
+                   │
+        ┌──────────┴──────────┐
+        ▼                     ▼
+   commit log            memtable (RAM, sorted)
+   (disk, append)             │  full → flush
+                              ▼
+                       SSTable 3    ← newest
+                       SSTable 2   ─┐
+                       SSTable 1   ─┴─ compaction ──►  one merged SSTable
+```
+
+Three rules make it work:
+
+1. **Files on disk are never modified.** New data always goes into a new file.
+2. **The newest version of a cell wins.** An update doesn't replace the old value; it adds a newer one.
+3. **Merging happens later**, in the background.
+
+The name is those rules: **log-structured** (only ever appended, like a log) and **merge** (compaction).
+
+### What happens on a write?
+
+On each replica:
+
+1. **Commit log**: the write is appended to a log file on disk.
+2. **Memtable**: it is inserted into the memtable, sorted by token, partition key and clustering key.
+3. The replica acknowledges. Nothing on disk was read or changed.
+4. **Flush**: when the memtable is full, it is written out in one sequential pass as a new **SSTable**,
+   and the part of the commit log it covered is deleted.
+
+An update is a new cell with a newer timestamp. A delete is a **tombstone**, a marker saying "deleted as
+of this timestamp". Both are just more appends.
+
+Follow chat 42:
+
+```
+Mon 10:00  INSERT chat 42, m1 "hi"          → memtable → flushed into SSTable 1
+Tue 09:00  INSERT chat 42, m2 "lunch?"      → memtable → flushed into SSTable 2
+Tue 09:05  UPDATE chat 42, m1 = "hi all"    → memtable (not flushed yet)
+```
+
+Chat 42 now lives in **three places**, and nothing was overwritten:
+
+```
+memtable    chat 42:  m1 "hi all"  @ Tue 09:05
+SSTable 2   chat 42:  m2 "lunch?"  @ Tue 09:00
+SSTable 1   chat 42:  m1 "hi"      @ Mon 10:00     ← old version, still on disk
+```
+
+If the node crashes now, the memtable is lost, but on restart the commit log is replayed and rebuilds it.
+
+**Does the memtable keep duplicates?** No. Inside the memtable, a write to a cell that is already there
+is merged: the newer timestamp wins and the older value is dropped from memory. Had the `"hi all"` update
+arrived before SSTable 1 was flushed, the memtable would have held only `"hi all"`, and so would the
+SSTable. Duplicates exist only **across** places (the memtable and SSTables, or two SSTables), because a
+file already on disk is never changed. The commit log, being append-only, still records both writes.
+
+### Why is there a commit log?
+
+**Because the memtable lives in RAM.** It is flushed to an SSTable only when it is full, which can be
+hundreds of MB and several minutes of writes. If the node crashes before that, every acknowledged write
+in the memtable is gone. The commit log is the on-disk copy of exactly those writes: everything in the
+memtable that isn't in an SSTable yet.
+
+**How it is used.** Only in two moments, never for queries:
+
+1. **After a flush**, the commit log segments covering that memtable are no longer needed and are deleted
+   or reused. So the commit log stays small: it only ever covers the unflushed memtable.
+2. **After a crash**, on restart, ScyllaDB reads the remaining segments, replays each write into a fresh
+   memtable, and flushes it.
+
+**Why not write straight to SSTables?** An SSTable must be sorted and never changed, but writes arrive in
+random key order: chat 42, then chat 7, then chat 9001. Writing each one into an SSTable means either a
+new tiny file per write (millions of files, every read checking thousands of them) or inserting into an
+existing sorted file (changing a file in place, the cost the LSM tree exists to avoid). So the work is
+split: the **memtable** sorts writes in memory so they become one big SSTable in one pass, and the
+**commit log** keeps them safe meanwhile, in the cheapest way a disk write can be done, an unsorted
+append to the end of one file. A memtable alone loses data on a crash; a commit log alone can't answer
+reads, since it is unsorted; SSTables alone can't take random writes. Each covers what the others can't.
+
+### Does every write wait for the disk?
+
+**No.** Every write does end up in the commit log on disk, but not one disk write per request:
+
+1. The write is copied into the commit log's **memory buffer**, and the memtable is updated.
+2. The replica acknowledges.
+3. Separately, the buffer is written to disk in **large sequential chunks**, each holding thousands of
+   writes, and synced (fsync) every **10 seconds** in the default `periodic` mode.
+
+| | Update in place (B-tree) | Commit log append |
+| --- | --- | --- |
+| Read before writing | yes, the page holding the row | none |
+| Where it writes | wherever that page sits: random | the end of one file: sequential |
+| Writes per disk operation | one page per change | thousands, batched |
+
+### What if a node crashes before the buffer is synced?
+
+**That node loses those writes**: up to the last ~10 seconds, from the buffer and the memtable alike.
+On restart it replays only what reached disk.
+
+It is accepted on purpose because the coordinator sends every write to **all** replicas, whatever the
+consistency level:
+
+```
+10:00:03  write W → C, D, E; acknowledged at QUORUM by C and D (E gets it too)
+10:00:05  C loses power; W was only in C's buffer → lost on C
+          D and E still have W
+10:00:40  C restarts without W; read repair or the next scheduled repair copies W back to C
+```
+
+The client was told "ok", and W still exists on two nodes. It is lost for good only if **every replica
+that had it** fails within the same few seconds: a power cut taking out the whole rack or data centre
+(which is why replicas are spread across racks or zones), or a write that reached only one replica
+(CL `ONE` while the other two were down) whose node then crashes.
+
+If that risk is unacceptable, `batch` mode makes each replica acknowledge only after an fsync. It still
+groups writes that arrive close together into one fsync, but every write now waits for the disk. In
+short: `periodic` makes **several machines** responsible for the last few seconds; `batch` makes **each
+disk** responsible.
+
+### With majority writes, can't replicas replace the commit log entirely?
+
+Part of the idea is right, and is what `periodic` mode already does: it skips waiting for the disk on
+each write and trusts the other replicas for the newest few seconds. Turning the commit log off
+completely is even possible per keyspace (`durable_writes = false`), but it is meant only for data you
+can afford to lose, because replication alone fails in four common cases:
+
+1. **Some failures hit every replica at once.** A data centre loses power, and C, D and E all lose their
+   memtables together: minutes of writes, maybe gigabytes, with no other copy anywhere. With a commit
+   log, each node loses at most its last few seconds.
+2. **A restarted node doesn't know what it lost.** With a commit log, C replays its own file and is back
+   in seconds. Without one, C only knows "whatever was in my memtable is gone", not which partitions, so
+   it must compare **all** of its data with D and E (a full repair of every range it owns) before it can
+   be trusted. On a big node that takes hours.
+3. **Every routine restart becomes a failure.** Upgrades and config changes restart each node in turn.
+   Each restart would throw away a memtable and need that full repair, and while C is repairing, a
+   restart of D leaves the newest writes on E alone.
+4. **Not every write is a majority write.** The consistency level is chosen per request; a write at `ONE`,
+   or one written while two replicas were down, may exist on a single node.
+
+Meanwhile the commit log costs a memory copy per write plus an occasional large sequential append shared
+by thousands of writes, about the cheapest disk I/O there is. Replicas cover the last few seconds on any
+one node; the commit log covers everything else.
+
+### What is an SSTable?
+
+A **Sorted String Table**: a file of rows **sorted by key**, written once and **never changed**. Both
+properties are deliberate.
+
+**Why sorted?** Rows are ordered by token, then partition key, then clustering key:
+
+```
+SSTable 2, Data.db (simplified)
+
+token    partition   clustering (sent_at)    cells
+-6201    chat 97     Tue 08:40               body = "ok"       @ Tue 08:40
+-4123    chat 42     Tue 09:00               body = "lunch?"   @ Tue 09:00
+ 7781    chat 13     Tue 08:55               body = "brb"      @ Tue 08:55
+```
+
+- A partition's rows sit together, already in clustering order, so "latest 50 messages in chat 42" is one
+  seek and one sequential read.
+- Merging several SSTables is the merge step of merge sort: walk all of them in key order at once, in
+  one sequential pass.
+- A small sampled index is enough to find any key: look up the nearest sample, then scan forward.
+
+**Why never changed?**
+
+- Reads need no locks: nobody can modify a file while you read it.
+- A crash can't leave a half-overwritten file: a new SSTable either finished writing or is discarded.
+- Files can be compressed as a whole, cached freely, and copied to another node as they are (repair,
+  adding a node).
+
+On disk one SSTable is a set of component files:
+
+```
+me-3gdp_0x5k_1b2c-big-Data.db          the rows, sorted as above, compressed
+me-3gdp_0x5k_1b2c-big-Index.db         partition key → offset in Data.db
+me-3gdp_0x5k_1b2c-big-Summary.db       every Nth entry of Index.db, kept in memory
+me-3gdp_0x5k_1b2c-big-Filter.db        bloom filter: "is this partition possibly in this file?"
+me-3gdp_0x5k_1b2c-big-Statistics.db    min/max timestamps, tombstone counts, …
+me-3gdp_0x5k_1b2c-big-Scylla.db        ScyllaDB-specific metadata (which shard owns it, …)
+me-3gdp_0x5k_1b2c-big-TOC.txt          the list of component files
+```
+
+### What happens on a read?
+
+Reading chat 42 on one replica:
+
+1. **Row cache**, then the **memtable**: the memtable has m1 `"hi all"` @ Tue 09:05.
+2. **Bloom filters**: each SSTable's filter (kept in memory) answers "could chat 42 be in this file?".
+   SSTables 1 and 2 say maybe; an SSTable holding only other chats says no and is skipped without
+   touching the disk. A bloom filter can wrongly say "maybe", never wrongly "no".
+3. **Summary → Index → Data**: for SSTables 1 and 2, the in-memory summary points into the index, the
+   index gives chat 42's offset in `Data.db`, and its rows are read.
+4. **Merge cell by cell**, newest timestamp winning:
+
+```
+m1:  "hi all" @ Tue 09:05 (memtable)   beats   "hi" @ Mon 10:00 (SSTable 1)   → "hi all"
+m2:  "lunch?" @ Tue 09:00 (SSTable 2)                                          → "lunch?"
+```
+
+The write touched one place; the read touched three. The more SSTables a partition is spread over, the
+slower its reads (**read amplification**). Keeping that number low is compaction's job.
+
+### What is compaction?
+
+**Compaction** reads several SSTables in key order, merges them the same way a read does, and writes
+one new SSTable holding only the winners. Then it deletes the old files.
+
+```
+SSTable 1:  chat 42 m1 "hi"     @ Mon
+SSTable 2:  chat 42 m2 "lunch?" @ Tue        ──►   SSTable 4:  chat 42 m1 "hi all", m2 "lunch?"
+SSTable 3:  chat 42 m1 "hi all" @ Tue
+            (the memtable, flushed)
+```
+
+Chat 42 is now in one file instead of three, and the old `"hi"` is gone for good.
+
+### Which files does compaction merge, and when?
+
+That choice is the table's **compaction strategy**. It matters because compaction juggles three costs,
+and no strategy keeps all three low:
+
+| Cost | Means | Felt as |
+| --- | --- | --- |
+| **Read amplification** | how many SSTables one read must check | slow reads |
+| **Write amplification** | how many times each byte is rewritten by merges | disk busy with compaction, less left for queries |
+| **Space amplification** | extra disk used by old versions and by merges in progress | disk fills up |
+
+Each strategy picks which cost to pay.
+
+### What is size-tiered compaction (STCS)?
+
+**Merge files of similar size once there are enough of them.** Flushes produce small files; when four
+of about the same size exist, they become one file four times bigger; four of those become one bigger
+still:
+
+```
+flushes:   [100MB] [100MB] [100MB] [100MB]   → merge → [400MB]
+later:     [400MB] [400MB] [400MB] [400MB]   → merge → [1.6GB]
+later:     [1.6GB] ×4                         → merge → [6.4GB]
+```
+
+- **Cheap writes**: each byte is rewritten only once per tier, so a handful of times in total.
+- **Slow reads for updated data**: chat 42, updated week after week, ends up with a piece in the
+  6.4 GB file, one in a 1.6 GB file, one in a 400 MB file and a few in the small files. A read checks all
+  of them.
+- **Needs free disk**: the old files are deleted only after the merged one is fully written. Merging four
+  100 GB files briefly needs another ~400 GB, up to twice the data size at the biggest merge.
+
+**Use it for** data that is written once and rarely updated: logs, events, messages.
+
+### What is leveled compaction (LCS)?
+
+**Keep data in levels of small files whose key ranges never overlap.** Each level holds ten times more
+data than the one above it, split into files of about 160 MB, each covering its own slice of the key
+range:
+
+```
+L0:  fresh flushes (may overlap)
+L1:  [a–f] [g–m] [n–s] [t–z]                                  ~10 files
+L2:  [a–b] [c–d] [e–f] [g–h] … [y–z]                          ~100 files
+L3:  ~1000 files
+```
+
+Within one level, a partition key falls in exactly **one** file. So a read checks at most one file per
+level, about four in total, however often the data was updated.
+
+- **Fast, predictable reads**, and old versions are merged away quickly, so little wasted disk.
+- **Heavy writes**: moving one L1 file down means merging it with the roughly ten L2 files that cover
+  the same key range, rewriting all of them. Every byte is rewritten about ten times per level. On a
+  write-heavy table, compaction can use most of the disk's capacity.
+
+**Use it for** read-heavy tables with frequent updates: user profiles, a product catalogue, settings.
+
+### What is time-window compaction (TWCS)?
+
+**Group files by when their data was written, and never merge across windows.** With a one-day window,
+all of Monday's flushes are merged into one Monday file; once Monday is over, that file is never
+touched again:
+
+```
+[Mon] [Tue] [Wed] [Thu] [Fri] [today: flushes still being merged into one]
+```
+
+- **Expiry is free**: with a 30-day TTL on `sensor_readings`, once every row in a day's file has
+  expired, the whole file is deleted. No merge, no tombstones to read past.
+- **Reads of recent data** ("the last hour") touch one or two windows.
+- **Breaks if old data changes**: an update to Monday's reading written on Friday lands in Friday's
+  window. Monday's file can no longer be dropped on schedule, and a read must merge both. Back-filling old
+  data does the same.
+
+**Use it for** time series with a TTL that are written once and never updated: metrics, sensor readings.
+
+### What is incremental compaction (ICS)?
+
+**Size-tiered, but each big file is stored as a chain of small fragments** (about 1 GB each). During a
+merge, as soon as a fragment of input has been fully copied into the output, it is deleted. So a merge
+never needs a full second copy of its inputs: extra disk stays small instead of up to 2×.
+
+**Use it for** the same workloads as size-tiered when disk is tight.
+
+### So which one should I pick?
+
+| Your table | Strategy | Because |
+| --- | --- | --- |
+| written once, rarely updated | size-tiered, or incremental if disk is tight | cheapest writes |
+| read often, updated often | leveled | a read checks ~one file per level |
+| time series with a TTL, never updated | time-window | whole files expire at once |
+
+### What is a tombstone?
+
+SSTables are never modified, so a delete can't remove anything. Instead it **writes** a marker, a
+**tombstone**: "this cell, row or range is deleted as of timestamp T". Expired TTL data becomes one too.
+
+Writing it costs the same as an update: one small append to the commit log and the memtable. Reads merge
+it like an update too: it is a newer entry, so it hides the older data, and the read returns nothing for
+that row.
+
+### If a delete is written like an update, why is it expensive?
+
+The write is cheap. The cost comes **afterwards**, in two ways an update doesn't have.
+
+**1. An old update version is thrown away at the next compaction; a tombstone must be kept for 10 days.**
+
+After an update, compaction keeps only the newest value:
+
+```
+before compaction:  m1 "hi" @ Mon,  m1 "hi all" @ Tue
+after compaction:   m1 "hi all"                         ← "hi" is gone
+```
+
+That is safe even if some replica missed the update: it still has `"hi"`, but when repair compares
+replicas, `"hi all"` has the newer timestamp and wins. **The newer value is its own proof.**
+
+A tombstone **is** the newer value: it is the only proof that the delete happened. Suppose compaction
+dropped it while replica E had missed the delete:
+
+```
+replica A:  (nothing: data and tombstone both compacted away)
+replica D:  (nothing)
+replica E:  m1 "hi all"        ← never received the delete
+repair:     A and D have nothing, E has a row, nothing says it was deleted
+            → the row is copied back to A and D. The deleted row is back (a "zombie").
+```
+
+So compaction may drop the deleted **data**, but must keep the **tombstone** for `gc_grace_seconds`
+(10 days by default), through every compaction in that time, long enough for repair to reach every
+replica.
+
+| After compaction | Update | Delete |
+| --- | --- | --- |
+| Old data | dropped | dropped |
+| The new entry | the new value: useful data | the tombstone: kept **10 days**, holds no data |
+
+**2. Every read steps over tombstones and gets nothing for it.** Reading updated rows returns rows: the
+work produced results. Reading deleted rows means reading each tombstone just to learn the row is gone,
+and that keeps happening for the 10 days the tombstone lives.
+
+One delete is harmless. A **pattern** that deletes constantly is not. A table used as a **job queue**:
+
+```
+partition queue_id = 'emails':   200,000 finished jobs, deleted → 200,000 tombstones (kept 10 days)
+                                 50 pending jobs
+
+worker, every poll:  SELECT … WHERE queue_id = 'emails' LIMIT 10
+                     → reads past 200,000 tombstones to find 10 live rows
+```
+
+Milliseconds become seconds, then timeouts. The deleted jobs are **invisible but still read**. Use a
+real message queue, or bucket the partition by time so old buckets are never read again. For data that
+should expire, a TTL with time-window compaction deletes whole files instead of row by row.
+
+### What does repair have to do with deletes?
+
+The 10 days are a deadline. A tombstone is kept for `gc_grace_seconds` so that **repair** can copy it to
+any replica that missed the delete. If repair doesn't run in that time, the zombie above happens: node E
+is down for 5 hours while a row is deleted, its hint expires, nobody repairs for two weeks, the other
+replicas compact the tombstone away, and the next repair copies E's row back everywhere.
+
+So every range must be repaired **within `gc_grace_seconds`**. Alternatively,
+`WITH tombstone_gc = {'mode': 'repair'}` replaces the timer: a tombstone is purged only after a repair
+has confirmed every replica has it.
+
+### How does one node use all its cores?
+
+Inside a node ScyllaDB splits the data again: a 32-core machine runs **32 shards**, one thread pinned to
+each core. Each shard owns a slice of the node's tokens with its own memory, memtables, cache and
+SSTables (its own LSM tree), and shares nothing with the others, so there are no locks between cores. A request that arrives
+on the wrong core is passed as a message to the owner; **shard-aware** drivers send it to the right core
+directly.
+
+ScyllaDB also bypasses the operating system's page cache: it reads files with direct I/O into its own
+cache and schedules its own disk and CPU work, so compaction and repair can be throttled to protect query
+latency. Being C++ rather than JVM-based, it has no garbage-collection pauses.
+
+## How do you model and query data?
+
+### What are the partition key and the clustering key?
 
 A **keyspace** (a database plus its replication settings) holds **tables**. The primary key has two parts:
-the **partition key** decides **which nodes** store the row (rows sharing it live together), and the
+the **partition key** decides **which nodes** store the row, and rows sharing it are stored together; the
 **clustering key** sets the **sort order** of rows inside the partition, on disk.
 
 ```sql
@@ -41,190 +826,115 @@ CREATE TABLE chat.messages (
 ) WITH CLUSTERING ORDER BY (sent_at DESC);
 ```
 
+### Which queries are allowed?
+
+A query must name the **whole partition key** with `=` (or `IN`), and may then restrict clustering
+columns **in order**, with a range only on the last one used:
+
 ```sql
 -- One partition, already sorted newest first: fast.
 SELECT * FROM chat.messages WHERE chat_id = ? LIMIT 50;
 -- Next page: a slice of the same partition.
 SELECT * FROM chat.messages WHERE chat_id = ? AND sent_at < ? LIMIT 50;
--- Rejected: no partition key, so ScyllaDB would have to scan every partition on every node.
+-- Rejected: no partition key, so every partition on every node would have to be scanned.
 SELECT * FROM chat.messages WHERE sender_id = ?;
 ```
 
-Adding `ALLOW FILTERING` makes the last query run, as a full cluster scan: a red flag. The fix is
-**query-first modeling**: one table per query. A `messages_by_sender` table with
-`PRIMARY KEY ((sender_id), sent_at)` is written alongside `messages` for every message. Data is
-**duplicated on purpose**: disk is cheap, a cross-partition query at this scale is not. Secondary indexes
-and materialized views keep such a copy for you, but each is another table underneath, with its own write
-cost.
+Large results come back in **pages** (a few thousand rows at a time); the driver passes a paging state to
+fetch the next page.
 
-Two traps:
+### What is ALLOW FILTERING?
 
-- **Writes are upserts.** `INSERT` never checks whether the row exists. With `sent_at timestamp`
-  instead of `timeuuid`, two messages sent in the same millisecond have the same key, and the second
-  silently overwrites the first.
-- **Large partitions.** A group chat with 40 million messages is one partition on the same 3 replicas
-  forever: those nodes run hot, and compaction, repair and reads choke on it. A `sensor_readings` table
-  keyed only by `sensor_id` grows the same way. Fix: **bucket** the key, e.g.
-  `PRIMARY KEY ((sensor_id, day), reading_at)`; "the last hour" may now read two buckets. Rule of thumb:
-  keep partitions well under 100 MB.
+A table is like a phone book sorted by name: finding a name is fast, but finding who owns a given number
+means reading every page. ScyllaDB's "sorted by" is the primary key. Rows are stored by `chat_id`:
 
-## How is data spread across nodes?
-
-The partition key is hashed with **Murmur3** to a 64-bit **token** on a ring; each node owns many small
-ranges (**vnodes**): consistent hashing with virtual nodes, as in [Sharding](/database/sharding/). Newer
-ScyllaDB releases replace vnodes with **tablets**, small ranges of one table that the cluster moves
-between nodes individually, so new nodes take traffic sooner.
-
-With **replication factor** RF = 3 (set per data centre), each partition lives on 3 nodes. Any node can
-act as **coordinator** for any request: it forwards to the replicas and collects their answers
-(token-aware drivers send straight to a replica). With no primary, a dead node means no election and no
-failover, just one fewer replica answering.
-
-### What is shard-per-core?
-
-Inside a node ScyllaDB splits again: a 32-core machine runs **32 shards**, one thread pinned per core,
-each owning a slice of the node's tokens with its own memory, memtables, cache and SSTables. A request on
-the wrong core is passed as a message to the owner (shard-aware drivers pick the right core). Why: in Postgres or MySQL, all workers share one buffer pool and lock table guarded by
-[latches](/database/latches/), so at high core counts cores wait on each other. Shared nothing means
-nothing to lock. ScyllaDB also bypasses the OS page cache and schedules its own disk and CPU work, which
-keeps tail latency predictable.
-
-## What happens on a write?
-
-The coordinator sends the write to **all** RF replicas. Each appends it to the **commit log** (sequential,
-for crash recovery, like a [WAL](/database/wal-and-recovery/)), inserts it into the **memtable** (sorted,
-in memory) and acknowledges. Nothing on disk was read or changed in place. A full memtable is flushed as
-an immutable, sorted **SSTable**. By default the commit log is fsynced **every 10 seconds**, not per
-write: durability comes mostly from having several replicas, not from one disk.
-
-| | InnoDB / Postgres | ScyllaDB |
-| --- | --- | --- |
-| Before the write | walk the B+tree to the leaf page, read it if not cached | nothing: append blindly |
-| The change | modify the page in place (InnoDB) or add a new row version (Postgres) | new cell in the memtable; old value stays in older SSTables |
-| Index upkeep | every secondary index, page splits | none (unless the table has indexes or views) |
-| Disk pattern | random page writes at checkpoint | sequential appends and flushes |
-
-Every cell carries a **write timestamp**. When versions of the same cell meet later, the newest timestamp
-wins (last-write-wins, see [Replication and CAP](/database/replication-and-cap/)).
-
-## What happens on a read?
-
-One partition's rows may be spread over the memtable and several SSTables: Monday's messages flushed in
-one file, Tuesday's in another, an edit in a third. A read checks the **row cache** and the memtable, then
-each SSTable: its **bloom filter** ([Pages and Indexes](/database/pages-and-indexes/)) skips files that
-can't hold the partition; for the rest, the **partition summary** and **partition index** give the offset
-in the data file. Finally it **merges** all versions cell by cell (newest timestamp wins) and drops
-deleted data.
-
-A write touches one place; a read may touch five. The more SSTables a partition spans, the slower the read
-(**read amplification**). Keeping that number low is compaction's job.
-
-## What is compaction, and which strategy should you use?
-
-**Compaction** merges SSTables, keeping the newest version of each cell and dropping expired deletions:
-disk I/O now for faster reads and less space later. Strategies differ in which files they merge:
-
-| Strategy | How it merges | Good for | Cost |
-| --- | --- | --- | --- |
-| Size-Tiered (STCS) | similar-sized SSTables together | write-heavy, rarely updated | a partition spans many files (read amp); big merges need up to 2x free disk (space amp) |
-| Leveled (LCS) | small non-overlapping files per level; a partition is in at most one file per level | read-heavy, frequent updates | rewrites data many times (write amp) |
-| Time-Window (TWCS) | only files from the same time window (e.g. one day) | time series with TTL, never updated | out-of-order or updated data breaks it |
-| Incremental (ICS, ScyllaDB) | like STCS, but in fixed-size fragments | STCS workloads short on disk | reclaims space incrementally, so far less free disk needed |
-
-With TWCS and a 30-day TTL on `sensor_readings`, expiry is nearly free: once a day's SSTable has fully
-expired, the whole file is deleted.
-
-## Why are deletes dangerous?
-
-SSTables are immutable, so a delete writes a **tombstone**: "this cell, row or range is deleted as of
-timestamp T". Reads merge tombstones like other data; TTL expiry creates them too. A tombstone is dropped
-only after `gc_grace_seconds` (default 864000, 10 days) **and** a compaction covering the data it shadows.
-
-The classic failure is a table used as a **queue**: jobs go into partition `queue_id = 'emails'` and are
-deleted once done. After a busy day it holds 200,000 tombstones and 50 live jobs, and the worker's
-`SELECT ... LIMIT 10` reads past all of them: milliseconds become seconds, then timeouts (Cassandra fails
-the read outright at 100,000 tombstones by default). Fix: use a message queue, or bucket by time so old
-buckets are never read.
-
-## How consistent is a read?
-
-You choose a **consistency level (CL)** per query: how many replicas must answer before the coordinator
-replies. With RF = 3:
-
-| CL | Replicas that must answer | Typical use |
-| --- | --- | --- |
-| `ONE` | 1 | likes, view counts, sensor writes |
-| `QUORUM` | 2 of all replicas (across all DCs) | single-DC reads and writes that must not be stale |
-| `LOCAL_QUORUM` | 2 in the coordinator's DC | the usual choice with several DCs |
-| `ALL` | 3 | rarely: one node down fails every request |
-
-`QUORUM` writes and reads satisfy R + W > N, so a read sees the latest acknowledged write
-([Replication and CAP](/database/replication-and-cap/)). `ONE` for both is fast, and a user can post a
-message and not see it on refresh. With two DCs of RF = 3, `QUORUM` is 4 of 6, so every request waits on
-the other region; hence `LOCAL_QUORUM`. A write that **times out** is not rolled back: it may have reached
-one replica and will spread from there. Retrying is safe because writes are idempotent upserts.
-
-### How do replicas get back in sync?
-
-Three mechanisms, each covering a gap the previous one leaves:
-
-- **Hinted handoff**: the coordinator stores a write for a down replica as a **hint** and replays it when
-  the replica returns, but only within a window (3 hours by default).
-- **Read repair**: a read that finds replicas disagreeing writes the newest value back to the stale ones.
-  It only fixes data someone reads.
-- **Anti-entropy repair**: a scheduled job (`nodetool repair`, ScyllaDB Manager) compares replicas range
-  by range and streams the differences. It fixes everything, at a cost in I/O.
-
-Repair must cover every range **within `gc_grace_seconds`**, or deletes undo themselves. Node C is down
-5 hours while a row is deleted; A and B get the tombstone, C's hint expires. Ten days later A and B
-compact the tombstone away, C still has the row, and the next repair copies it back: a **zombie**.
-ScyllaDB can drop tombstones after repair instead of on a timer: `WITH tombstone_gc = {'mode': 'repair'}`.
-
-## What about transactions?
-
-No multi-partition ACID transactions. A write (or batch) to **one partition** is atomic and isolated:
-all-or-nothing, never seen half-done. For a check-then-write there are **lightweight transactions
-(LWT)**: a compare-and-set on one partition, agreed among the replicas with **Paxos**.
-
-```sql
-INSERT INTO users_by_email (email, user_id) VALUES (?, ?) IF NOT EXISTS;
-UPDATE orders SET status = 'paid' WHERE order_id = ? IF status = 'pending';
+```
+Node A                      Node B                      Node C
+chat 7:  Riya "hi"          chat 42: Kabir "lunch?"     chat 13: Riya "brb"
+         Kabir "hey"                 Meera "yes"                 Arjun "ok"
+chat 9:  Meera "ok"         chat 51: Riya "done"        chat 88: Kabir "?"
 ```
 
-LWT costs several round trips plus a read (several times a plain write), and LWTs on one partition
-contend and retry. Keep it for rare invariants like a unique email; don't mix LWT and plain writes on the
-same rows.
+- `WHERE chat_id = 42`: the key says "node B, that partition". Read one partition. Fast.
+- `WHERE sender_id = 'riya'`: nothing says where Riya's messages are (chats 7, 51 and 13, on three
+  nodes). The only way is to **read every partition on every node** and keep the matches.
 
-**Batches are not transactions.** A logged batch across partitions guarantees every statement is
-eventually applied, with no isolation: a reader can see the debit before the credit. Nor are batches a
-speed-up: one coordinator fans out to many nodes, slower than parallel writes from a token-aware driver.
-Moving ₹500 between two accounts in different partitions belongs in Postgres or MySQL.
+ScyllaDB **rejects** the second query by default, because on a real table that could mean reading a
+billion rows to return 50. `ALLOW FILTERING` is you overriding that: "read everything and filter".
+
+```sql
+SELECT * FROM chat.messages WHERE sender_id = 'riya' ALLOW FILTERING;   -- full scan of every node
+```
+
+**The cost is the rows read, not the rows returned.** That makes it fine when the data read is small
+anyway: `WHERE chat_id = 42 AND sender_id = 'riya' ALLOW FILTERING` reads only chat 42's partition and
+filters a few rows. Without a partition key it is a cluster-wide scan, never acceptable on a hot path.
+
+If a query like "messages by sender" runs often, don't filter: give it its own table sorted by that
+column (next question).
+
+### How do you serve a query the table doesn't fit?
+
+**Query-first modelling: one table per query.** A `messages_by_sender` table with
+`PRIMARY KEY ((sender_id), sent_at)` is written alongside `messages` for every message. Data is
+**duplicated on purpose**: disk is cheap, a query across every partition is not.
+
+ScyllaDB can keep such copies for you:
+
+- **Materialized view**: a table maintained automatically from the base table, with a different primary
+  key. Updated **asynchronously**, so it can briefly lag the base table.
+- **Secondary index**: by default **global**, built on a materialized view keyed by the indexed column;
+  a query by that column reads the index, then the matching base rows. A **local** index (keyed by the
+  base table's partition key plus the column) serves queries that already name the partition.
+
+Each one is another table underneath: every base write costs an extra write.
+
+### What traps should you avoid?
+
+- **Writes are upserts.** `INSERT` never checks whether the row exists. With `sent_at timestamp` instead
+  of `timeuuid`, two messages sent in the same millisecond get the same key, and the second silently
+  overwrites the first. `IF NOT EXISTS` (an LWT) is the only check.
+- **Large partitions.** A group chat with 40 million messages is one partition on the same 3 replicas
+  forever: those nodes run hot, and compaction, repair and reads choke on it. A `sensor_readings` table
+  keyed only by `sensor_id` grows the same way. **Bucket** the key, e.g.
+  `PRIMARY KEY ((sensor_id, day), reading_at)`; "the last hour" may then read two buckets. Keep
+  partitions well under 100 MB.
+- **Hot partitions.** Even a small partition can be hit too often: one celebrity's follower counter read
+  by every page view lands on the same 3 replicas. Spread it (several sub-keys summed on read) or cache it.
 
 ## When should you choose ScyllaDB, and when not?
 
-| Choose it | Avoid it |
-| --- | --- |
-| **Huge writes, access by key**: billions of chat messages, always read as "latest 50 in chat X", one partition per screen | **Ad hoc queries**: an admin page filtering orders by status, city and date needs a table per filter; Postgres needs an index or two |
-| **Time series with expiry**: `sensor_readings` by `(sensor_id, day)`, 30-day TTL, TWCS; expiry costs almost nothing | **Correctness across rows**: payments, inventory, foreign keys need multi-row transactions |
-| **Always-on across regions**: both accept writes at `LOCAL_QUORUM`; losing a node or a DC needs no failover | **Data that fits one machine**: 200 GB fits one Postgres; a cluster adds 3+ nodes, repairs and query-first modeling for nothing |
+Choose it when:
 
-For flexible queries over documents with multi-document transactions, compare [MongoDB](/database/mongodb/).
+- **Huge write volume, always read by key.** Billions of chat messages, read as "latest 50 in chat X":
+  one partition per screen, writes spread over the whole cluster, and capacity grows by adding nodes.
+- **Time series with expiry.** `sensor_readings` by `(sensor_id, day)`, a 30-day TTL and TWCS: writes are
+  appends and expiry deletes whole files.
+- **Always on, across regions.** Each DC accepts writes at `LOCAL_QUORUM`; losing a node, or a whole DC,
+  needs no failover.
 
-## How is ScyllaDB different from Cassandra?
+Avoid it when:
 
-Same CQL, data model, SSTable format and drivers, and the same operational concepts (compaction,
-tombstones, repair). The engine differs: C++ with shard-per-core instead of the JVM with shared thread
-pools, so **no garbage-collection pauses**, plus its own cache and I/O scheduler. The result is lower tail
-latency and fewer, larger nodes for the same load. Newer ScyllaDB releases also use Raft for schema and
-topology changes, so adding and removing nodes is safer.
+- **Queries are ad hoc.** An admin page filtering orders by status, city and date needs a table per
+  filter combination, or full scans.
+- **Correctness spans rows.** Payments, inventory reservations or anything with "debit here and credit
+  there" needs multi-row transactions, which don't exist; LWT covers only one partition.
+- **The data fits one machine.** 200 GB with a few thousand writes a second doesn't need a 3-node
+  cluster, repairs and a table per query.
 
 ## What are the common failure cases?
 
-| What happens | Why | You see | Fix |
+| Failure | Symptom | Cause | Fix |
 | --- | --- | --- | --- |
-| A few nodes hot, reads slow | large or hot partition (one giant chat, one sensor forever) | uneven load, large-partition warnings | bucket the partition key |
-| Reads time out on a "small" table | tombstone storm from queue-like deletes | tombstone warnings, high read latency | no queues; time buckets; TWCS for TTL data |
-| A query scans the whole cluster | `ALLOW FILTERING` or a missing partition key | timeouts, CPU on every node | a table per query |
-| Deleted rows reappear | repair skipped longer than `gc_grace_seconds` | zombie data after repair | scheduled repair; repair-based tombstone GC |
-| User doesn't see their own write | CL `ONE` for write and read | stale reads after refresh | `QUORUM` / `LOCAL_QUORUM` where it matters |
-| Rows vanish silently | same primary key (timestamp collision) or skewed clocks: LWW keeps the "newer" one | missing data, no errors | `timeuuid` clustering keys; NTP on all nodes |
+| User doesn't see their own write | the message vanishes on refresh | CL `ONE` for write and read (R + W ≤ RF) | `QUORUM` / `LOCAL_QUORUM` for both |
+| Writes silently lost | the older-looking value survives | clock skew: last-write-wins picks the bigger timestamp | NTP everywhere; LWT where order matters |
+| Rows overwrite each other | fewer rows than inserted, no errors | two rows with the same primary key (millisecond timestamp in the key) | `timeuuid` or a unique column in the clustering key |
+| Double-counted after a retry | counter or list too high | retrying a timed-out non-idempotent write | idempotent writes; avoid counters for exact values |
+| Double booking | two users hold the same seat | read-then-write at `QUORUM` | LWT `IF` condition |
+| A few nodes hot | uneven CPU and latency, large-partition warnings | large or hot partition | bucket the key; spread hot keys |
+| Reads time out on a small table | tombstone warnings, high read latency | queue-like deletes | no queues; time buckets; TWCS for TTL data |
+| A query hits every node | timeouts, CPU on all nodes | `ALLOW FILTERING` or no partition key | a table per query |
+| Deleted rows reappear | zombie data after repair | repair skipped longer than `gc_grace_seconds` | scheduled repair; `tombstone_gc` mode `repair` |
+| Every request fails with one node down | `Unavailable` errors | CL `ALL`, or `QUORUM` with RF = 2 | RF = 3 with `QUORUM` / `LOCAL_QUORUM` |
+| Cross-region latency on every request | p99 equals the inter-DC round trip | `QUORUM` or `EACH_QUORUM` with several DCs | `LOCAL_QUORUM` |
+| Disk fills during compaction | out-of-space errors | size-tiered compaction needs up to 2× space | ICS, or keep disks under 50% full |
