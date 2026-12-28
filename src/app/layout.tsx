@@ -24,6 +24,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   const nav = getSubjects().map((subject) => ({
     slug: subject.slug,
     title: subject.title,
+    priority: subject.priority,
     parts: getPartGroups(subject).map((part) => ({
       id: part.id,
       title: part.title,
