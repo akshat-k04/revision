@@ -1,0 +1,18 @@
+---
+title: There is no leader. When the app inserts a row, which node receives it, and how are its replicas chosen?
+order: 1
+---
+
+<Crux label="Answer">
+**The driver works it out itself.** At start-up it learns every node and the token ranges each owns, and
+keeps that map current through topology events.
+
+For each write it hashes the **partition key** (Murmur3) to a **token**, finds the range that token falls
+in, and walks the ring clockwise from that range's owner, skipping racks already used, until it has **RF**
+nodes: those are the replicas. Every node computes the same answer, so no lookup service is needed.
+
+The driver sends the write to **one of those replicas** (token-aware routing). That replica is the
+**coordinator** for this request only: it writes locally, forwards to the other replicas in parallel,
+and answers once the consistency level is met. The next write to the same partition may be coordinated by
+a different replica. That is what leaderless means.
+</Crux>

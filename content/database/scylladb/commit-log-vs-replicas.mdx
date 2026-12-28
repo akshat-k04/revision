@@ -1,0 +1,20 @@
+---
+title: Writes go to a majority of replicas anyway. Why keep a commit log on each node at all?
+order: 2
+---
+
+<Crux label="Answer">
+Replicas already cover the **newest few seconds**: in the default `periodic` mode, each node syncs its
+commit log only every 10 s and relies on the other replicas meanwhile. But replication alone can't
+replace the log:
+
+1. **Correlated failures**: a data-centre power cut wipes every replica's memtable at once, losing minutes
+   of writes with no copy anywhere.
+2. **Recovery**: with a log, a restarted node replays its own file in seconds; without one it doesn't
+   know what it lost and needs a full repair of every range it owns, which takes hours.
+3. **Routine restarts** (upgrades) would each count as data loss needing that repair.
+4. **Not every write is majority**: a write at `ONE` may exist on one node only.
+
+The log is cheap anyway: a memory copy per write plus large batched sequential appends. It can be turned
+off per keyspace (`durable_writes = false`) only for data you can afford to lose.
+</Crux>
