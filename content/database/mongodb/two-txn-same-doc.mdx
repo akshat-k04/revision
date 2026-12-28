@@ -1,0 +1,18 @@
+---
+title: Two transactions update the same wallet document. Does the second wait for the first?
+order: 3
+---
+
+<Crux label="Answer">
+**No, it aborts.** The second transaction gets `WriteConflict` (labelled `TransientTransactionError`)
+at once, and the **whole** transaction must rerun. `withTransaction` reruns it; while the first is still
+open the rerun conflicts again, and once the first commits, the rerun takes a new snapshot, sees the
+updated balance and succeeds.
+
+The whole transaction reruns, not just the write, because its old snapshot showed the balance before
+the other debit, so every decision based on it must be made again.
+
+Only a **plain write** (no transaction) to a document a transaction holds waits until that transaction
+ends. Nobody waits for a transaction, so deadlocks can't happen; the price is wasted reruns on hot
+documents.
+</Crux>

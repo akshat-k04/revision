@@ -4,11 +4,8 @@ slug: mongodb
 part: beyond-relational
 order: 12
 itemsLabel: Questions
-oneLiner: "Store what is read together in one document: fewer joins and transactions, at the cost of modelling around your queries. What changes in storage, indexes, replication and sharding."
+oneLiner: "Why MongoDB is built around the replica set, what read and write concern really guarantee (inside transactions too), how WiredTiger stores data, how a query runs, and how sharding splits it all."
 ---
-
-This page covers what MongoDB does **differently** from Postgres and MySQL, and why. Pages, B+trees, WAL,
-MVCC, replication and sharding in general are on the earlier pages; the links point there.
 
 ## What is a document database, and why does it exist?
 
@@ -52,6 +49,532 @@ roughly by creation time. That ordering comes back to bite in sharding, below.
 | **Atomicity without transactions**: changing `status` and appending to `items` is one atomic document write | **No foreign keys**: nothing stops an order pointing to a deleted user; integrity is the application's job |
 | **No migrations for additive changes**: new orders carry `giftWrap: true`, old ones lack it; no `ALTER TABLE` on a billion rows | **Schema drift**: code must handle every shape ever written; a 2021 order may have no `shipping.pin` |
 
+
+## Why does MongoDB always run as a replica set?
+
+In MongoDB a replica set is not just a spare copy for when a server dies. The **oplog** that replication
+creates is the log several core features are built on: multi-document transactions, `w: "majority"`,
+read concern `majority` and `snapshot`, retryable writes and change streams. A standalone `mongod` has no
+oplog, so it has none of these. That is why even a laptop setup starts `mongod --replSet rs0` with one
+member: a single-node replica set, just to get the oplog.
+
+### What is a replica set?
+
+One **primary** and usually two **secondaries**, each with a full copy of the data.
+
+- **All writes go to the primary.** In the same storage transaction as the data change, it appends an
+  entry to the **oplog**: either both are saved or neither is.
+- **Secondaries pull the oplog**, apply each entry, and report back how far they have got.
+- **If the primary disappears** for `electionTimeoutMillis` (10 s by default), a secondary calls an
+  election. It needs votes from a **majority** of voting members, and a member refuses to vote for a
+  candidate whose oplog is behind its own. That is why sets have an odd number of voters, 3 or 5: with 3,
+  one can die and the other two still make a majority.
+
+<Sequence title='One write, w: "majority", on a 3-member set' actors="App, Primary, Secondary 1, Secondary 2">
+  <Msg from="App" to="Primary">insert order (w: "majority")</Msg>
+  <Msg from="Primary" to="Primary">apply to the collection + oplog entry ts=100, one storage txn</Msg>
+  <Event at="Primary" tone="info">w: 1 would answer the app here</Event>
+  <Msg from="Secondary 1" to="Primary">oplog: anything after ts=99?</Msg>
+  <Msg from="Primary" to="Secondary 1" reply>entry ts=100</Msg>
+  <Msg from="Secondary 1" to="Secondary 1">apply ts=100, journal it</Msg>
+  <Msg from="Secondary 1" to="Primary">applied and journaled up to ts=100</Msg>
+  <Event tone="good">2 of 3 members have ts=100: the majority commit point moves to 100</Event>
+  <Msg from="Primary" to="App" reply>ok</Msg>
+  <Event at="Secondary 2" tone="info">still at ts=98: not needed for a majority</Event>
+</Sequence>
+
+### What is the oplog?
+
+A special collection, `local.oplog.rs`, holding one entry per change, in order. Each entry has a
+timestamp `ts` that orders it against every other write. Entries are **idempotent**, so applying one twice
+gives the same result: `$inc: { stock: -1 }` on a stock of 10 is logged as "set `stock` to 9".
+
+The oplog has a fixed size and drops its oldest entries. If a secondary is down for longer than the
+oplog covers, the entries it needs are gone, and it must copy the whole data set again (an initial sync).
+
+A plain write gets its entry immediately; a transaction gets **one** entry, written at commit. An
+`updateMany` that changes 1,000 documents writes 1,000 separate entries, which is why it is not atomic.
+
+**The primary doesn't send entries; secondaries pull them.** Each secondary keeps a cursor open on the
+primary's oplog that works like a long poll: "everything after ts=99, and if there's nothing yet, wait".
+It applies what arrives and reports back "applied up to ts=100".
+
+**The oplog is not the journal.** The journal (WiredTiger's write-ahead log, see storage below) lets
+**this** machine recover after a crash. The oplog is a list of logical operations ("set `status` of
+order 881 to PAID") that lets **other** machines copy the changes.
+
+### Is the oplog a queue?
+
+It has the one thing a queue has: **a single order**. A replica set has one oplog, only the primary
+writes to it, and the `ts` it assigns at commit puts every write in one sequence that every member
+applies in the same order. But it is a **log**, not a queue:
+
+| | A queue | The oplog |
+| --- | --- | --- |
+| Reading an entry | removes it | removes nothing; each secondary just remembers its own position |
+| Readers | usually one consumer per item | every secondary reads every entry (change streams too) |
+| Entries disappear | when consumed | when the oplog is full, oldest first, whether read or not |
+
+The last row is why a secondary that is down too long must resync: the entries it still needed were
+deleted to make room, whether or not it had read them.
+
+Two caveats on "one order":
+
+- A secondary applies a **batch** of entries at a time, changes to different documents in parallel, but
+  never shows readers a half-applied batch. The result is the same as applying them one by one.
+- The order is **per replica set**. In a sharded cluster each shard has its own oplog, and nothing puts
+  writes on shard A and shard B into one sequence.
+
+### What is the majority commit point?
+
+The primary tracks the newest oplog `ts` that a **majority** of members have applied and journaled. That
+is the **majority commit point**. In the diagram above it moved to 100 once Secondary 1 reported back.
+
+Everything at or before it is permanent. Whoever wins a future election needs a majority of votes, and
+voters refuse a candidate whose oplog is behind theirs. Any majority of voters overlaps the majority that
+holds ts=100, so the winner must have ts=100 too.
+
+Everything after it is **not yet safe**. It exists on the primary, maybe on one secondary, and can be undone.
+
+### What is a rollback?
+
+The undo of writes that were past the majority commit point when the primary failed:
+
+<Sequence title="A write that only the old primary had" actors="App, P1, S2, S3">
+  <Msg from="App" to="P1">pay order #881 (w: 1)</Msg>
+  <Msg from="P1" to="P1">apply, oplog ts=100</Msg>
+  <Msg from="P1" to="App" reply>ok: "Order confirmed"</Msg>
+  <Event at="P1" tone="bad">crashes 200 ms later; no secondary has pulled ts=100</Event>
+  <Msg from="S2" to="S3">vote for me? my oplog ends at ts=99</Msg>
+  <Msg from="S3" to="S2" reply>yes</Msg>
+  <Event at="S2" tone="info">S2 is the new primary and keeps taking orders</Event>
+  <Event at="P1" tone="bad">P1 comes back: ts=100 is not in S2's history, so P1 rolls it back</Event>
+</Sequence>
+
+P1 writes the undone documents to files under `dbPath/rollback/` and rejoins as a secondary. The customer
+holds a confirmation for an order the database no longer has. **Write concern** (below) is how you
+choose not to be acknowledged until a write is past the majority commit point.
+
+### What happens when some members have a change and others don't?
+
+Only the primary writes entries, in one order, so two members never hold **different** entries. One just
+has a **longer** copy of the same list:
+
+```
+Primary : 97 98 99 100
+S1      : 97 98 99 100     ← caught up
+S2      : 97 98            ← behind: same list, shorter
+```
+
+Being behind is normal. What matters is what happens if the primary dies at this moment:
+
+| Situation | What happens |
+| --- | --- |
+| Nothing fails | S2 keeps pulling and catches up. Reads served by S2 are a little old meanwhile. Entry 100 is already safe: Primary + S1 is a majority. |
+| Primary dies; S1 has 100 | S2 asks for votes and S1 refuses (its oplog is newer). S1 asks and S2 agrees. S1 becomes primary with 100: **nothing is lost**, and S2 pulls 99 and 100 from S1. |
+| Primary dies; nobody else has 100 | S1 or S2 wins without it. When the old primary returns, 100 is not in the new primary's history, so it is **rolled back** (the diagram above). This is what `w: 1` risks. |
+| Primary and S1 both die | S2 alone is 1 of 3, not a majority, so it **cannot become primary**. Writes stop until another member returns: MongoDB chooses consistency over availability. |
+
+A member holds entries nobody else has only if it was primary when it wrote them. Each entry records the
+election **term** it was written in, so a returning old primary finds the last entry it shares with the
+new primary and undoes everything after it.
+
+### Why do multi-document transactions need a replica set?
+
+MongoDB supports them only on replica sets and sharded clusters, because their design rests on the oplog:
+
+- **Commit is one oplog entry.** All the transaction's writes go into a single entry (a chain of entries
+  if it is very large), so a secondary applies all of them or none. A failover can never leave half a
+  transaction on the new primary.
+- **Snapshots are oplog timestamps.** "Read as of ts=100" is how a transaction gets a consistent view, and
+  "majority-committed as of ts=100" is how it knows that view can't be rolled back. Neither means anything
+  without an oplog.
+- **The commit outcome is replicated.** Each transaction's state is stored in a replicated collection
+  (`config.transactions`). If the primary dies while the client waits for the commit, the new primary
+  knows whether that transaction committed, so the client can safely ask again.
+
+## What is atomic in MongoDB?
+
+**Every single-document write is atomic**, however many fields and nested arrays it touches:
+
+```js
+db.orders.updateOne(
+  { _id: id, status: "PENDING" },
+  { $set: { status: "PAID", paidAt: new Date() }, $push: { events: { type: "PAID", at: new Date() } } }
+)
+```
+
+The status check and the change are one step, so two concurrent "pay" requests cannot both succeed: the
+second matches nothing (`matchedCount: 0`). Because one document can hold a whole order with its items,
+most operations need nothing more than this.
+
+## How do multi-document transactions work?
+
+When one operation must change several documents together, such as debiting a wallet and creating an
+order, you use a transaction:
+
+```js
+const session = db.getMongo().startSession()
+session.withTransaction(() => {
+  const shop = session.getDatabase("shop")
+  const r = shop.wallets.updateOne({ userId: u, balance: { $gte: 998 } }, { $inc: { balance: -998 } })
+  if (r.modifiedCount === 0) throw new Error("insufficient balance")   // aborts the transaction
+  shop.orders.insertOne({ userId: u, total: 998, status: "PAID" })
+}, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } })
+```
+
+What happens inside:
+
+- **One snapshot.** The first operation fixes a point in time; every read in the transaction sees the
+  data as of then, plus the transaction's own writes.
+- **Invisible until commit.** Other clients don't see the wallet debit or the order until commit. At
+  commit both appear at once, as one oplog entry with one timestamp.
+- **Conflicts abort instead of waiting**: the next question.
+- **60 s limit.** A transaction still open after `transactionLifetimeLimitSeconds` (60 s) is aborted. An
+  open snapshot forces the server to keep old versions of every document changed since, so a long
+  transaction fills the cache and slows everyone.
+- **Snapshot isolation, not serializable.** Two transactions can each read the same data, each write a
+  different document, and together break a rule neither broke alone (write skew; see
+  [How Isolation Works](/database/isolation-internals/)).
+
+### Is there no waiting when two writers want the same document?
+
+Mostly not. MongoDB handles a conflict by **aborting and retrying**, not by queueing. Who touched the
+document first decides:
+
+| Holds document X (uncommitted) | Then tries to write X | What happens |
+| --- | --- | --- |
+| transaction A | transaction B | **B aborts at once** with `WriteConflict` (labelled `TransientTransactionError`); the whole of B must run again |
+| transaction A | a plain write | **the plain write waits** until A commits or aborts |
+| a plain write | another plain write | the second conflicts and MongoDB **retries it internally**; the client sees only a short delay |
+| nobody, but X changed after A's snapshot | transaction A | **A aborts** with `WriteConflict`: its snapshot is out of date |
+
+Reads never wait: they read the version their snapshot allows.
+
+Two transactions on the same wallet:
+
+| Time | Transaction A | Transaction B |
+| --- | --- | --- |
+| t1 | `$inc` balance −500 (uncommitted) | |
+| t2 | | `$inc` balance −300 → **WriteConflict**, B aborted |
+| t3 | | `withTransaction` reruns B; A is still open, so it conflicts again and retries after a pause |
+| t4 | **commit** | |
+| t5 | | the rerun takes a **new snapshot**, sees A's −500, and its −300 succeeds |
+
+So B does end up waiting for A, but by being thrown out and **starting over**, not by sitting in a lock
+queue. That is why the retry reruns the whole transaction: B's first snapshot showed the balance before
+A's debit, and any decision B made from it, such as "balance ≥ 300, allow it", must be made again.
+
+**Why design it this way?**
+
+- **No waiting means no deadlocks.** If A waited for B while B waited for A, something would have to
+  detect the cycle and kill one of them. Here no transaction ever waits for another, so no cycle can form.
+- **The cost is wasted work under contention.** If 50 transactions update one hot document (a global
+  counter, a popular product's stock), most of them run, abort and rerun several times. Update a hot
+  document with a single-document write, which is atomic and retried cheaply inside the server, not
+  inside a transaction.
+
+The one lock a transaction does wait for is on the collection: a DDL operation such as `createIndex` or
+`drop` takes an exclusive collection lock, and a transaction that needs that collection waits at most
+`maxTransactionLockRequestTimeoutMillis` (5 ms) before aborting.
+
+The `readConcern` and `writeConcern` in the transaction example decide how safe it is. They are the next
+two questions.
+
+## What is write concern?
+
+Write concern answers one question: **when the server says "ok", where does the write exist?** It has
+three parts:
+
+| Option | Means | Values |
+| --- | --- | --- |
+| `w` | how many members must have **applied** the write | `0`, `1`, any number, `"majority"` |
+| `j` | must it also be in the on-disk **journal** first | `true`, `false` |
+| `wtimeout` | how long to wait before giving up with an error (ms) | a number; none by default |
+
+To see what each value buys, follow one write on a 3-member set. It passes four points, and each setting
+acknowledges at a different one:
+
+| Point the write reaches | Acknowledged by | Lost if, before the next point… |
+| --- | --- | --- |
+| sent; the client doesn't wait | `w: 0` | anything fails; you never learn even of a duplicate-key error |
+| primary applied it in memory | `w: 1` | the primary crashes or loses power (journal not flushed yet) |
+| primary's journal is on disk | `w: 1, j: true` | the primary dies and another member takes over (rollback) |
+| a majority applied and journaled it | `w: "majority"` | nothing: every member that can win an election has it |
+
+**What `j` is.** The primary writes each change to its **journal**, a log file on disk, but flushes the
+journal to disk only every **100 ms**. With `j: false`, "ok" can come before the flush; a power cut in
+that window loses the write even though the server never crashed in a way you noticed. `j: true` makes
+the server flush right away and answer only after. With `w: "majority"`, every member counted in the
+majority journals the write first (`writeConcernMajorityJournalDefault` is true by default).
+
+**What `w: 2` means.** Exactly what it says: the primary plus one secondary. On a 3-member set that
+happens to be a majority; on a 5-member set it is not, and a failover can still roll the write back.
+`"majority"` adapts to the set's size.
+
+**The default** is `w: "majority"` since MongoDB 5.0 (sets with an arbiter can fall back to `w: 1`).
+Set it once on the client, in the connection string:
+`mongodb://db1,db2,db3/shop?replicaSet=rs0&w=majority&wtimeoutMS=5000`.
+
+### What does `w: "majority"` cost?
+
+- **Latency.** Every write waits for the slowest member it needs. With one secondary in the same data
+  centre (1 ms) and one in another region (40 ms), `"majority"` on 3 members waits for the closer one;
+  lose that one and every write takes 40 ms.
+- **Writes stall without a majority.** If two of three members are down, the primary still accepts the
+  write, but the acknowledgement never comes. Without `wtimeout` the client waits forever.
+
+### What does a `wtimeout` error mean?
+
+**Only that the server stopped waiting.** The write is **not** undone: it is on the primary and may
+still reach a majority a second later. Treat it as "outcome unknown", not "failed". If the app retries an
+insert blindly, the order can be created twice; retry only operations that are safe to repeat, such as
+an update keyed by an order id.
+
+## What is read concern?
+
+Write concern decides when a write is acknowledged. **Read concern decides which writes a read is allowed
+to see**, measured against the majority commit point:
+
+| Read concern | Returns | Risk / cost |
+| --- | --- | --- |
+| `local` (default) | the member's newest data, including writes not yet on a majority | can show a write that is later **rolled back** |
+| `available` | same as `local` on a replica set | on a sharded cluster may also return orphaned documents during migrations |
+| `majority` | only data at or before the majority commit point | never rolled back; can be a few ms older than `local` |
+| `linearizable` | primary only; reflects every majority write acknowledged before the read started | each read checks with a majority that this node is still primary: slow |
+| `snapshot` | all reads from one point in time, majority-committed | for transactions; also allowed on `find` and `aggregate` |
+
+**What goes wrong with `local`.** A warehouse worker process polls for `PAID` orders. Order #881 was
+written with `w: 1`; the worker reads it with `local`, prints the label, and the parcel ships. Then the
+primary fails before replicating #881, and it is rolled back. A parcel has shipped for an order that no
+longer exists. With `majority`, the worker would see #881 only once it could no longer be rolled back.
+
+**Read concern is not read preference.** Read preference picks **which member** answers: `primary` (the
+default), `secondary`, `secondaryPreferred` or `nearest`. Read concern picks **which version** that member
+may return. A read from a secondary can be behind the primary whatever the read concern. For
+read-your-own-writes on secondaries, use a **causally consistent session** with `majority` read and write
+concern: each read waits until that secondary has caught up to the session's last write.
+
+## How do read and write concern work inside a transaction?
+
+Three rules:
+
+1. **They are set on the transaction, not on each operation.** You pass them to `startTransaction` or
+   `withTransaction`. Setting one on an operation inside the transaction is an error.
+2. **Write concern applies to the commit.** Nothing is acknowledged before it; `commitTransaction` waits
+   for the write concern you chose.
+3. **The read concern is only guaranteed if the commit is `w: "majority"`.** With `snapshot` or `majority`
+   read concern, MongoDB promises that the transaction read majority-committed data **only** when the
+   commit is `w: "majority"`.
+
+Transactions must also read from the primary (read preference `primary`).
+
+### What goes wrong with the wrong settings?
+
+**1. Committing with `w: 1`: atomic, but not durable.** The wallet transaction commits with `w: 1`. The
+app shows "Payment successful". The primary dies before any secondary has the commit entry; after
+failover the whole transaction is rolled back. Atomicity still held: the debit and the order vanished
+together. But the user was told they paid, and the database has neither.
+
+**2. Reading with `local` inside the transaction: deciding on data that disappears.** Stock for a phone
+is restocked from 0 to 1 by a `w: 1` write. A checkout transaction with read concern `local` reads
+`stock: 1`, decrements it and creates an order. The primary fails before the restock is replicated and
+the restock is rolled back. The checkout transaction was replicated, so the order now exists for a phone
+that was never in stock. With `snapshot` and a `"majority"` commit, the checkout could only have read the
+restock once it was permanent.
+
+**3. The commit times out: did it happen?** The commit is sent with `w: "majority"`. The network drops,
+or `wtimeout` passes, before the answer arrives. The error carries the label
+`UnknownTransactionCommitResult`: the commit may or may not have happened. **Retry the commit, not the
+transaction.** Retrying `commitTransaction` is safe: the server recognises the same transaction (that is
+what `config.transactions` is for) and returns its outcome. Running the whole transaction again would
+debit the wallet twice. `withTransaction` already retries the commit this way.
+
+**4. A write conflict.** As above: `TransientTransactionError`, rerun the **whole** transaction from the
+start, because the snapshot it read is out of date.
+
+The safe combination, and the one in the example above:
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| read concern | `snapshot` | one consistent, majority-committed view for every read |
+| write concern | `w: "majority"` | the commit survives failover, and the read guarantee holds |
+| read preference | `primary` | required |
+
+## How does MongoDB store data on disk?
+
+MongoDB's storage engine is **WiredTiger**. MongoDB handles queries, replication and sharding;
+WiredTiger handles files, caching, versions and durability. A data directory looks like this:
+
+```
+/data/db
+├── collection-7-1234.wt      one B-tree per collection: the documents
+├── index-8-1234.wt           one B-tree per index (the _id index included)
+├── index-9-1234.wt
+├── _mdb_catalog.wt           which .wt file belongs to which collection or index
+├── WiredTiger.wt             WiredTiger's metadata, including where the last checkpoint is
+├── WiredTigerHS.wt           history store: old document versions still needed by readers
+└── journal/
+    └── WiredTigerLog.0000000042
+```
+
+### How are documents and indexes laid out?
+
+- **The collection** is a B-tree keyed by a **RecordId**, a 64-bit number WiredTiger assigns on insert.
+  Each leaf entry is RecordId → the BSON document.
+- **Each index**, including the one on `_id`, is a separate B-tree of (indexed value, RecordId).
+
+So "find order by `_id`" is two B-tree walks:
+
+```
+_id index:      ObjectId("6773a1f2…")  ──►  RecordId 5012
+collection:     RecordId 5012          ──►  { _id: …, status: "PAID", items: [...] }
+```
+
+The exception is a **clustered collection** (5.3+), declared at creation, where the collection B-tree is
+keyed by `_id` itself, so one walk is enough.
+
+On disk every page is **compressed**: snappy for collections by default (zstd and zlib are options), and
+**prefix compression** for indexes, which stores the part of a key shared with the previous key only once.
+
+### What is the WiredTiger cache?
+
+WiredTiger reads pages into its own cache and keeps them there **uncompressed**. Its size is the larger of
+50% of (RAM − 1 GB) or 256 MB: on a 32 GB machine, about 15.5 GB. The rest of RAM is not wasted: the
+operating system caches the `.wt` files, which hold **compressed** pages, so the same RAM holds two to
+four times more data there. A page not in the WiredTiger cache but in the OS cache costs a decompression,
+not a disk read.
+
+When the cache fills, pages must be evicted:
+
+| Cache state | What happens |
+| --- | --- |
+| below 80% full | nothing |
+| above 80% (or dirty data above 5%) | background threads evict pages and write dirty ones to disk |
+| above 95% (or dirty above 20%) | **application threads** must evict pages before running their own operation: every query slows down |
+
+The lesson: the documents and index pages your queries touch most (the **working set**) must fit in
+the cache. When they don't, latency climbs as reads go to disk and queries wait for eviction.
+
+### What happens when a document is updated?
+
+WiredTiger never changes a document in place. Each update adds a **new version** to that document's
+**update chain** in the cached page, tagged with its commit timestamp:
+
+```
+RecordId 5012:  [ts=120 status:"SHIPPED"] → [ts=100 status:"PAID"] → [on page: status:"PENDING"]
+```
+
+A reader with a snapshot at ts=110 walks the chain and stops at the first version at or before 110: it
+sees `"PAID"`. This is how a transaction keeps one view while others write.
+
+When the page is evicted, the newest version is written into the page. Older versions that some open
+snapshot may still need go to the **history store** (`WiredTigerHS.wt`); versions no snapshot needs are
+discarded. One long transaction or snapshot read holds back this cleanup for **every** document changed
+since it started, which is the real reason behind the 60 s transaction limit.
+
+**Two writers on one document.** This chain is where a write conflict comes from: the second writer
+finds an uncommitted version at the head of the chain, and WiredTiger reports a conflict instead of
+making it wait. What MongoDB does with that conflict is in
+"Is there no waiting when two writers want the same document?" above.
+
+### How do writes survive a crash?
+
+Two mechanisms work together:
+
+1. **Journal.** Every committed change is appended to the journal in memory and flushed to disk every
+   100 ms, or at once for `j: true`. On a replica set member, only the **oplog** is journaled: an oplog
+   entry describes the change completely, so it is enough to redo it.
+2. **Checkpoint.** Every **60 s**, WiredTiger writes all changed pages to the data files. It writes them
+   to **new** places in the file, never over the pages of the previous checkpoint, and only then switches
+   the metadata to point at the new checkpoint. A crash halfway through a checkpoint leaves the previous
+   one intact.
+
+After a crash, `mongod` opens the last checkpoint, recovers the oplog from the journal, and re-applies the
+oplog entries newer than the checkpoint. On a replica set, a checkpoint holds only **majority-committed**
+writes, so a member that must roll back can also return to its last checkpoint and replay from there.
+
+## How does a query run?
+
+### What happens when you call `find()`?
+
+```js
+db.orders.find({ userId: u, status: "PAID" }).sort({ createdAt: -1 })
+```
+
+1. **Shape.** The server reduces the query to its **shape**: which fields are filtered, sorted and
+   projected, ignoring the values. `userId = anything, status = anything, sort by createdAt desc`.
+2. **Plan cache.** If this shape has run before, it reuses the cached plan.
+3. **Plan race.** If not, the planner builds one candidate plan per usable index and runs them **side by
+   side** for a short trial. The first plan to return 101 documents, or finish, wins and is cached for the
+   shape. The cache entry is dropped when indexes change or the server restarts, and replanned if the
+   cached plan starts doing far more work than when it won.
+4. **Execute.** The plan is a tree of stages: `IXSCAN` walks an index, `FETCH` loads each document by
+   RecordId, `SORT` sorts in memory if no index gives the order, `PROJECTION` trims fields.
+5. **Batches.** The first batch (101 documents by default) returns with a **cursor id**. The driver asks
+   for the rest with `getMore`, up to 16 MB per batch. A cursor idle for 10 minutes is closed by the server.
+
+### Which indexes do you get, and which can you add?
+
+Only `_id` is indexed by default. A query on any other field without an index is a **COLLSCAN**: every
+document is read.
+
+- **Single-field and compound:** `createIndex({ userId: 1, createdAt: -1 })`.
+- **Multikey:** indexing an array field stores one entry per element, so
+  `createIndex({ "items.sku": 1 })` answers "which orders contain MUG-01". In a compound index, at most
+  one indexed field per document may be an array.
+- **Unique, partial, TTL:** unique rejects duplicates; partial indexes only documents matching a filter
+  (only `status: "PENDING"` orders, say); TTL deletes documents some seconds after a date field
+  (sessions, OTPs).
+
+### How should fields be ordered in a compound index?
+
+**ESR: Equality, then Sort, then Range.** "A user's PAID orders above ₹1000, newest first":
+
+```js
+db.orders.find({ userId: u, status: "PAID", total: { $gt: 1000 } }).sort({ createdAt: -1 })
+db.orders.createIndex({ userId: 1, status: 1, createdAt: -1, total: 1 })
+//                     └─ equality ─────────┘ └─ sort ───┘  └ range ┘
+```
+
+The equality fields narrow the index to one contiguous slice. Inside that slice entries are already in
+`createdAt` order, so no sort is needed, and `total` is checked while walking. Put `total` before
+`createdAt` and the slice comes back ordered by total, so MongoDB adds a blocking in-memory `SORT`
+stage, which spills to disk past 100 MB. An index on (a, b, c) also serves queries on
+a, or a and b, but not on b alone.
+
+### What is a covered query, and how do I check a plan?
+
+If the filter and the projection use only indexed fields, MongoDB answers from the index alone, with no
+`FETCH`. Exclude `_id` unless it is in the index. `explain()` shows what happened:
+
+```js
+db.orders.find({ userId: u, status: "PAID" }, { _id: 0, status: 1, createdAt: 1 })
+         .explain("executionStats")
+// winningPlan: IXSCAN alone         -> covered (totalDocsExamined: 0)
+//              IXSCAN -> FETCH      -> index used, documents read
+//              COLLSCAN             -> no usable index
+// healthy: totalKeysExamined and totalDocsExamined close to nReturned
+```
+
+### What is the aggregation pipeline?
+
+For anything beyond filter-and-sort: a list of stages, each feeding the next.
+
+```js
+db.orders.aggregate([
+  { $match: { status: "PAID", createdAt: { $gte: ISODate("2026-12-01") } } },  // uses an index
+  { $unwind: "$items" },                                                      // one doc per item
+  { $group: { _id: "$items.sku", units: { $sum: "$items.qty" } } },
+  { $sort: { units: -1 } },
+  { $limit: 10 }
+])
+```
+
+Put `$match` (and `$sort`) first: only stages at the start of the pipeline can use an index; after
+`$unwind` or `$group` the documents are new and no index applies. Each stage may use 100 MB of memory;
+beyond that it spills to disk (allowed by default since 6.0).
+
 ## Should related data be embedded or referenced?
 
 Rule of thumb: **data read together is stored together**. Split it out when it grows without bound,
@@ -82,238 +605,164 @@ isn't built around it: each input document searches the other collection (fast o
 the foreign field), there is no join reordering, and sharded clusters add network hops. If a hot path
 needs `$lookup`, the model is wrong for that query.
 
-## How does MongoDB store data on disk?
+## Why shard, and what does a sharded cluster look like?
 
-The storage engine is **WiredTiger** (default since 3.2; the older MMAPv1 was removed in 4.2). MongoDB
-is the query layer on top, the split described in
-[Cursors, DBMS and Storage Engines](/database/cursors-and-engines/). The ideas are familiar; the
-details differ:
-
-| | InnoDB / Postgres | WiredTiger |
-| --- | --- | --- |
-| On-disk structure | B+tree pages ([Pages and Indexes](/database/pages-and-indexes/)) | B-trees too: one file per collection, one per index |
-| Table layout | InnoDB: clustered on the PK. Postgres: heap + ctid | keyed by an internal **RecordId**; every index, `_id` included, maps key → RecordId (Postgres-like) |
-| Page cache | buffer pool / `shared_buffers`, plus OS cache | **WiredTiger cache**: the larger of 50% of (RAM − 1 GB) or 256 MB, plus OS cache |
-| Pages on disk | uncompressed | **compressed**: snappy for collections by default (zstd, zlib optional), prefix compression for indexes |
-| Write concurrency | row locks: the second writer waits | **document-level, optimistic**: the second writer aborts and is retried |
-| Old versions for snapshots | Postgres: in the table. InnoDB: undo log | update chains in the cache; older versions evicted to a **history store** file |
-| Durability | WAL / redo log + checkpoints | **journal** + a **checkpoint every 60 s** |
-
-Why leave half the RAM to the OS? The WiredTiger cache holds pages **uncompressed**; the OS file cache
-holds them **compressed**, as on disk, so it is a second, denser cache. The [Buffer Pool](/database/buffer-pool/)
-rule still applies: hot documents plus hot index pages must fit in memory, or reads go to disk.
-
-### What happens when two writes hit the same document?
-
-InnoDB makes the second writer wait for the row lock. WiredTiger does not wait: when a writer finds a
-newer, uncommitted version of the document, it gets a **write conflict**, rolls back, and MongoDB
-retries it internally. A single-document write never sees the error; inside a multi-document
-transaction it surfaces to the client (below). On one very hot document, such as a global counter,
-contention shows up as wasted retries rather than a lock queue.
-
-### How does it survive a crash?
-
-The idea is the one in [WAL and Crash Recovery](/database/wal-and-recovery/). Every 60 s WiredTiger
-writes a **checkpoint**, a consistent image of the data files. Between checkpoints every change goes to
-the **journal**, a write-ahead log flushed to disk every 100 ms, or right away for a write sent with
-`j: true`. Recovery opens the last checkpoint and replays the journal after it.
-
-The journal is local only. Replicas are fed by a separate logical log, the oplog, unlike Postgres
-streaming replication, which ships the WAL itself.
-
-## How do indexes differ?
-
-They are B-trees, and most of [Pages and Indexes](/database/pages-and-indexes/) carries over. The
-differences:
-
-- **Only `_id` is indexed by default.** A query on any other field without an index is a **COLLSCAN**,
-  a full collection scan.
-- **A lookup is two walks**: the index yields a RecordId, then the collection's B-tree yields the
-  document, as with Postgres's index plus heap. **Clustered collections** (5.3+) store documents keyed by
-  `_id`, InnoDB-style, but must be declared at creation and suit mostly time-ordered data.
-- **Multikey indexes.** Indexing an array field stores one entry per element, so
-  `db.orders.createIndex({ "items.sku": 1 })` answers "which orders contain MUG-01". In a compound
-  index, at most one indexed field per document may be an array.
-
-### How should fields be ordered in a compound index?
-
-**ESR: Equality, then Sort, then Range.** "A user's PAID orders above ₹1000, newest first":
-
-```js
-db.orders.find({ userId: u, status: "PAID", total: { $gt: 1000 } }).sort({ createdAt: -1 })
-db.orders.createIndex({ userId: 1, status: 1, createdAt: -1, total: 1 })
-//                     └─ equality ─────────┘ └─ sort ───┘  └ range ┘
-```
-
-The equality fields narrow the index to one contiguous slice. Inside that slice entries are already in
-`createdAt` order, so no sort is needed, and `total` is checked while walking. Put `total` before
-`createdAt` and the slice comes back ordered by total, so MongoDB adds a blocking in-memory `SORT`
-stage, which spills to disk past 100 MB. The leftmost-prefix rule is the same as for MySQL composite
-indexes.
-
-### What is a covered query, and how do I check a plan?
-
-If the filter and the projection use only indexed fields, MongoDB answers from the index alone, like an
-InnoDB covering index. Exclude `_id` unless it is in the index. `explain()` shows what happened:
-
-```js
-db.orders.find({ userId: u, status: "PAID" }, { _id: 0, status: 1, createdAt: 1 })
-         .explain("executionStats")
-// winningPlan: IXSCAN alone         -> covered (totalDocsExamined: 0)
-//              IXSCAN -> FETCH      -> index used, documents read
-//              COLLSCAN             -> no usable index
-// healthy: totalKeysExamined and totalDocsExamined close to nReturned
-```
-
-## What is atomic, and when do you need a transaction?
-
-**Every single-document write is atomic**, however many fields and nested arrays it touches:
-
-```js
-db.orders.updateOne(
-  { _id: id, status: "PENDING" },
-  { $set: { status: "PAID", paidAt: new Date() }, $push: { events: { type: "PAID", at: new Date() } } }
-)
-```
-
-The status check and the change are one step, so two concurrent "pay" requests cannot both succeed: the
-second matches nothing (`matchedCount: 0`). This is why embedding removes most transactions. In
-Postgres the order and its items are separate rows inside BEGIN/COMMIT; here they are one document.
-
-**Multi-document ACID transactions** cover what spans documents, such as debiting a wallet and creating
-an order. They exist on replica sets since 4.0 and on sharded clusters since 4.2:
-
-```js
-const session = db.getMongo().startSession()
-session.withTransaction(() => {
-  const shop = session.getDatabase("shop")
-  const r = shop.wallets.updateOne({ userId: u, balance: { $gte: 998 } }, { $inc: { balance: -998 } })
-  if (r.modifiedCount === 0) throw new Error("insufficient balance")   // aborts the transaction
-  shop.orders.insertOne({ userId: u, total: 998, status: "PAID" })
-}, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } })
-```
-
-- **Snapshot isolation.** Reads see one snapshot ([How Isolation Works](/database/isolation-internals/)).
-  It is not serializable: write skew is possible.
-- **Conflicts abort instead of waiting.** If another transaction has already modified a document this
-  one writes, the write fails with `WriteConflict`, labelled `TransientTransactionError`, and the whole
-  transaction must rerun. `withTransaction` retries it for you, and retries the commit on
-  `UnknownTransactionCommitResult`.
-- **60 s lifetime by default** (`transactionLifetimeLimitSeconds`), then it is aborted. An open snapshot
-  pins old versions in the cache; a long transaction fills it and slows everyone.
-- **Cost.** Extra coordination, and a transaction that touches several shards runs a two-phase commit
-  across them. If every request needs a transaction, the documents are split wrong.
-
-## How does replication work?
-
-A **replica set** is one primary and usually two or more secondaries. The general trade-offs are on
-[Replication and CAP](/database/replication-and-cap/). The mechanics:
-
-- **All writes go to the primary**, which records each change in the **oplog** (`local.oplog.rs`): a
-  capped collection of idempotent logical operations ("set status of document X to PAID"), not page
-  changes.
-- **Secondaries pull the oplog** and apply it. The oplog is a fixed-size window: a secondary that falls
-  further behind than the window has to resync from scratch.
-- **Elections.** If the primary is unreachable for `electionTimeoutMillis` (10 s by default), a
-  secondary calls an election using a Raft-based protocol. It needs votes from a majority of voting
-  members, and voters reject a candidate whose oplog is behind their own. Failover typically completes
-  within about 12 s, and drivers retry an interrupted write once (retryable writes).
-
-Hence an odd number of voters (3 or 5). In a partition, a primary that can't reach a majority steps down.
-
-### What can be lost on failover?
-
-**Write concern** decides how many members must have a write before the client gets "ok":
-
-| Write concern | Acknowledged when | Lost on failover? |
-| --- | --- | --- |
-| `w: 1` | the primary has applied it | **yes**, if the primary dies before a secondary copies it |
-| `w: 1, j: true` | the primary has journaled it | survives a primary restart; still lost if a secondary takes over |
-| `w: "majority"` (default since 5.0 in most setups) | a majority have it, journaled | **no**: any electable new primary has it |
-
-Example with `w: 1`: a customer pays, primary P1 writes the order, acknowledges, and crashes 200 ms later,
-before any secondary pulled the entry. S2 wins the election and keeps taking orders. When P1 returns,
-its oplog has diverged, so it **rolls back** that order (saving it to a file under `dbPath/rollback/`)
-and rejoins as a secondary. The customer holds a confirmation for an order the database no longer has.
-
-### Which reads can be stale?
-
-Two separate settings: **read preference** picks which member serves the read; **read concern** picks
-which version of the data it returns.
-
-| Setting | Value | What you get |
-| --- | --- | --- |
-| read preference | `primary` (default) | the newest data |
-| read preference | `secondary`, `secondaryPreferred`, `nearest` | less load on the primary, but **stale**: secondaries lag by milliseconds to minutes |
-| read concern | `local` (default) | the member's latest data, even if not yet on a majority, so it can be rolled back |
-| read concern | `majority` | only majority-committed data: never rolled back, possibly a little older |
-| read concern | `linearizable` | primary only; reflects every majority write acknowledged before the read; slow |
-| read concern | `snapshot` | one point-in-time view across documents; used by transactions |
-
-Stale-read example: a user renames themselves (write to the primary), the app redirects to the profile
-page, and that read goes to a secondary with `secondaryPreferred`. The secondary has not applied the
-rename yet, so the user sees the old name. Fix: read your own writes from the primary, or use a
-**causally consistent session** with `majority` read and write concern.
-
-## How does sharding work?
-
-General concepts are on [Sharding](/database/sharding/). MongoDB's pieces:
+A replica set copies **all** the data to every member, so it scales reads and survives failures, but every
+write still goes to one primary and every member must hold the whole data set. When the data outgrows one
+machine's disk or cache, or writes outgrow one primary, you split the collection across several replica
+sets. That is **sharding**.
 
 ```
-app ──► mongos (stateless router) ──► shard A (replica set)
-             │                   └──► shard B (replica set)
-             └── reads the routing table from
-                 config servers (replica set: which key ranges live on which shard)
+app ──► mongos (router, stateless; run several)
+          │
+          ├──► shard A  (a replica set: primary + 2 secondaries)
+          ├──► shard B  (a replica set)
+          ├──► shard C  (a replica set)
+          │
+          └── reads the routing table from the config servers
+              (also a replica set: which key ranges live on which shard)
 ```
 
-- **Shard key**: one or more fields chosen per collection. Documents are grouped into contiguous ranges
-  of shard-key values, called **chunks**.
-- **mongos** routes each operation using the chunk map cached from the **config servers**.
-- The **balancer** migrates ranges between shards when data is uneven (since 6.0 it balances by data
-  size, not chunk count).
-- **Ranged vs hashed.** A ranged key keeps neighbouring values together, so a range query hits one
-  shard. A hashed key ranges over the hash of the value: writes spread evenly, range queries go
-  everywhere.
-- **Targeted vs scatter-gather.** A query that includes the shard key (or a prefix of it) goes to one
-  shard. Any other query goes to **every** shard and mongos merges the results. With 20 shards, one
-  untargeted query costs 20, and the slowest shard sets the latency.
+- **Each shard is a replica set.** Everything above about the oplog, elections, write concern and read
+  concern happens **inside** each shard. `w: "majority"` means a majority of that shard's members.
+- **mongos** is the only thing the app talks to. It holds no data; it routes each operation using a
+  cached copy of the routing table.
+- **Config servers** store the routing table and cluster metadata, as their own replica set.
 
-### What does a bad shard key look like?
+### What is a shard key, and how is data split?
 
-Sharding `orders` on `_id` (an ObjectId) or `createdAt`: values only grow, so every insert lands in the
-chunk holding the highest key, on **one shard**. That shard takes all the writes while the others idle,
-and the balancer keeps dragging data off it. A low-cardinality key fails differently: `status` has four
-values, so at most four ranges that can never split, and at most four shards ever hold data. A better
-key for orders is `{ userId: 1, createdAt: 1 }`: writes spread across users, and "this user's orders" is
-targeted. Since 5.0 `reshardCollection` can change the key online, but it rewrites the whole collection.
+You choose a **shard key** per collection: one or more fields every document has. MongoDB divides the
+key's value space into contiguous **ranges** (also called **chunks**, 128 MB by default), and each range
+lives on one shard:
+
+```
+orders, shard key { userId: 1 }
+
+range [MinKey, "u300")   → shard A
+range ["u300", "u700")   → shard B
+range ["u700", MaxKey)   → shard C
+```
+
+Two ways to turn a key into ranges:
+
+| Kind | Ranges over | Good for | Bad for |
+| --- | --- | --- | --- |
+| **Ranged** `{ userId: 1 }` | the values themselves | range queries on the key hit one shard | an ever-increasing key: all inserts go to the last range |
+| **Hashed** `{ userId: "hashed" }` | a hash of the value | spreading writes evenly | any range query on the key goes to every shard |
+
+**Zones** pin ranges to chosen shards, for example every document with `region: "EU"` on shards in an
+EU data centre.
+
+### How does mongos route a query?
+
+mongos looks at the filter:
+
+- **Targeted.** It contains the shard key (or a prefix of a compound key), so mongos knows which ranges,
+  and so which shards, can hold matches. `find({ userId: "u412" })` goes to shard B only.
+- **Scatter-gather.** It doesn't, so any shard could hold matches. `find({ status: "PAID" })` goes to
+  **all** shards, and mongos merges the results (and merge-sorts them if there is a `sort`). With 20
+  shards, one such query costs 20 queries, and the slowest shard sets the latency.
+
+An insert always targets one shard: the document carries its shard key value. An update or delete by
+something other than the shard key must reach every shard that could hold the document.
+
+**When the cached routing table is out of date** (a range has just moved), the shard that receives the
+operation sees the stale version and answers `StaleConfig`. mongos refreshes its table from the config
+servers and retries, invisibly to the app.
+
+### How does data move between shards?
+
+The **balancer**, a background process on the config server primary, compares how much data of each
+sharded collection every shard holds. When the gap between the fullest and emptiest shard grows to
+several times the range size, it moves a range:
+
+1. **Copy.** The destination shard copies every document in the range from the donor, while the donor
+   keeps serving reads and writes.
+2. **Catch up.** The donor sends the changes made to that range during the copy.
+3. **Critical section.** For a moment, the donor blocks writes to that range, sends the last changes, and
+   the config servers record the new owner.
+4. **Clean up.** Writes for the range now go to the destination. The donor deletes its old copy later.
+
+Until step 4 finishes, the donor still holds copies of documents it no longer owns: **orphaned
+documents**. Normal reads filter them out; read concern `available` may return them.
+
+Moving data costs disk, network and cache on both shards, which is why migrations run in a balancer
+window on busy clusters.
+
+### How do you choose a good shard key?
+
+Three properties, each with the failure it prevents:
+
+1. **High cardinality: many distinct values.** `status` has four values, so at most four ranges, which
+   can't be split further, so at most four shards ever hold data. A range that grows past the limit but
+   can't be split (every document has the same key) is a **jumbo chunk**: the balancer can't move it.
+2. **Even frequency.** `country` has many values, but if 80% of orders are from India, one range holds
+   80% of the data.
+3. **Not monotonic.** `_id` (an ObjectId) and `createdAt` only grow, so every insert lands in the range
+   holding the highest value, on **one shard**. That shard takes all the writes while the others idle.
+
+And one goal: **your main queries should include it**, so they are targeted.
+
+For orders, `{ userId: 1, createdAt: 1 }` meets all of these: users spread writes across shards, one
+user's orders sit together, and "this user's orders, newest first" goes to one shard. If no field fits,
+a hashed key on `_id` spreads writes evenly but makes every query that isn't by `_id` scatter-gather.
+
+The key can be changed later, but not cheaply: `refineCollectionShardKey` (4.4+) can only add suffix
+fields, and `reshardCollection` (5.0+) rewrites the entire collection.
+
+### What gets harder once a collection is sharded?
+
+- **Unique indexes.** A unique index is enforced across the cluster only if it starts with the shard key.
+  With shard key `userId`, a unique index on `email` alone is not allowed, because each shard can only
+  check its own documents. Even `_id` is unique only per shard unless `_id` is the shard key; the default
+  ObjectId makes collisions practically impossible, but custom `_id` values need care.
+- **Transactions across shards.** They work (4.2+) but use **two-phase commit**. The first shard the
+  transaction touched becomes the coordinator. At commit it asks every participant shard to **prepare**
+  (make the changes durable but not visible), records the decision durably, then tells them all to
+  commit. Each phase is a round of `w: "majority"` writes, and reads that hit a prepared document must
+  wait for the outcome. A transaction confined to one shard skips all of this, so a key that keeps
+  related documents together (all of a user's data under one `userId`) also keeps transactions cheap.
+- **Aggregations and sorts** that aren't targeted run on every shard and are merged at mongos or on one
+  shard, so a large `$group` or `$sort` moves a lot of data over the network.
 
 ## When should you choose MongoDB, and when not?
 
 Choose it when:
 
 - **Each record is read and written whole, and records differ in shape.** A product catalogue where a
-  shirt has size and fabric and a phone has RAM and storage: one document per product, instead of an
-  entity-attribute-value table or a nullable column per attribute.
-- **Access is by one key and must scale out.** Carts, profiles and sessions looked up by `userId`:
-  shard on `userId`, every request is targeted, and failover is built in, with no hand-rolled MySQL
-  sharding.
+  shirt has size and fabric and a phone has RAM and storage: one document per product, read by one
+  lookup, with no column per attribute and no schema change for a new category.
+- **Access is by one key and must scale out.** Carts, profiles, sessions and order history looked up by
+  `userId`: shard on `userId`, every request is targeted, each shard is a replica set with automatic
+  failover, and adding capacity means adding a shard.
 
 Avoid it when:
 
-- **Most operations span several entities and need constraints.** A double-entry ledger or inventory
-  reservation touches several records per operation and relies on foreign keys and CHECK constraints.
-  In MongoDB every request becomes a multi-document transaction with integrity checked in code.
-- **Queries are ad hoc and relational.** "Revenue by seller by category by month" over orders,
-  products and sellers is a short SQL query with a join planner. In MongoDB it is a long pipeline of
-  `$lookup`s, or a separate OLAP store.
+- **Most operations change several entities and must stay consistent.** A double-entry ledger touches
+  two accounts and a journal per transfer and relies on rules such as "the entries sum to zero". In
+  MongoDB every request becomes a multi-document transaction (two-phase commit if the accounts are on
+  different shards), and every rule is checked in application code, since there are no foreign keys or
+  cross-document constraints.
+- **Queries are ad hoc and join many entities.** "Revenue by seller by category by month" over orders,
+  products and sellers becomes a long pipeline of `$lookup`s, each searching another collection per
+  input document, and scatter-gather once sharded. That workload belongs in an analytics store fed from
+  MongoDB.
 
 ## What are the common failure cases?
 
 | Failure | Symptom | Cause | Fix |
 | --- | --- | --- | --- |
-| Unbounded array | updates slow down, then fail at 16 MB | comments or events embedded in the parent | own collection with an indexed parent id |
-| Missing index | `COLLSCAN` in explain, high CPU, cache churn | query on an unindexed field | one index per query shape, in ESR order |
-| `w: 1` writes | acknowledged writes gone after failover | primary died before replicating | `w: "majority"` |
-| Monotonic shard key | one shard at 100% of writes | `_id` or a timestamp as shard key | hashed or compound key |
-| Scatter-gather | latency grows with shard count | query lacks the shard key | include it, or pick a key that matches the queries |
-| Secondary reads | users see their old data | replication lag | read from the primary, or causal sessions |
+| Acknowledged writes disappear | orders confirmed to users are missing after a failover; files appear in `rollback/` | `w: 1`: the primary died before replicating | `w: "majority"` |
+| Duplicates after a timeout | the same order inserted twice | a `wtimeout` or network error was treated as "failed" and the insert retried | retry only idempotent operations; retryable writes; upserts keyed by an order id |
+| Data that was never committed | a worker acts on a document that is later rolled back | read concern `local` | read concern `majority` |
+| Users see their old data | a profile edit doesn't show after save | reads go to a lagging secondary | read from the primary, or a causally consistent session |
+| A secondary needs a full resync | `RS102` / "too stale to catch up" | it was behind longer than the oplog window | a larger oplog; alert on replication lag |
+| Writes hang | the client waits without error | `w: "majority"` with too few members up, and no `wtimeout` | set `wtimeoutMS`; keep an odd number of voters |
+| Slow queries, high CPU | `COLLSCAN` in `explain()`, `totalDocsExamined` far above `nReturned` | no index for the query shape | one index per main query shape, in ESR order |
+| Everything slows at once | cache over 95% full, application threads evicting | working set (hot documents and indexes) bigger than the WiredTiger cache | more RAM, fewer or smaller indexes, smaller documents |
+| Cache fills during a long job | `WiredTigerHS.wt` grows, latency climbs | a long transaction or snapshot read pins old versions | short transactions; batch long jobs |
+| Transactions keep retrying | many `TransientTransactionError`s | many transactions writing the same document (a counter) | move the hot field out, or update it with a single-document write |
+| Updates slow down, then fail | documents near 16 MB | an unbounded embedded array | a separate collection with an indexed parent id |
+| One shard at 100%, others idle | all inserts on one shard | monotonic shard key (`_id`, a timestamp) | compound or hashed shard key |
+| A range that never moves | jumbo chunk, uneven shards | low-cardinality shard key | a key with more distinct values (`refineCollectionShardKey`) |
+| Latency grows with shard count | each query hits every shard | queries lack the shard key | a shard key that matches the main queries |

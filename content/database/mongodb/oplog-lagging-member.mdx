@@ -1,0 +1,16 @@
+---
+title: The primary has oplog entries 97–100, S1 has up to 100, S2 only up to 98. The primary dies. Is anything lost?
+order: 1
+---
+
+<Crux label="Answer">
+**No.** Members never hold different entries, only longer or shorter copies of the primary's one list.
+Entry 100 was on a majority (Primary + S1), so it is safe.
+
+In the election S2 asks for votes and S1 refuses, because S1's oplog is newer. S1 asks and S2 agrees, so
+S1 becomes primary with 100, and S2 pulls 99 and 100 from it.
+
+It would be lost only if **no other member** had 100: then the new primary wins without it, and the old
+primary rolls it back when it returns. That is the `w: 1` risk. If S1 died along with the primary, S2
+alone (1 of 3) could not become primary at all, and writes would stop.
+</Crux>
