@@ -1,0 +1,15 @@
+---
+title: Is the oplog a queue?
+order: 2
+---
+
+<Crux label="Answer">
+**It has a queue's single order, but it is a log.** Only the primary writes it, and the `ts` assigned
+at commit puts every write in one sequence that every member applies in the same order.
+
+Unlike a queue, reading removes nothing: every secondary reads every entry and just remembers its own
+position. Entries are dropped when the oplog is full, oldest first, read or not, which is why a secondary
+that is down too long must resync.
+
+The order is per replica set: in a sharded cluster each shard has its own oplog.
+</Crux>
