@@ -45,12 +45,71 @@ L12 <-->|"coherence protocol (MESI)"| L3
 L3 <--> RAM["Main memory, ~100 ns"]
 ```
 
-| Who | Trick | Effect another thread can see |
-| --- | --- | --- |
-| **JIT / compiler** | Keeps a field in a **register**, hoists a read out of a loop (`while (!flag)` → `while (true)`), drops a repeated write | The value never reaches memory, or is never re-read |
-| **JIT / compiler** | **Reorders** statements that look independent | Writes appear in a different order |
-| **CPU** | Puts a write in the **store buffer** and keeps going instead of waiting for the cache line | The write is invisible to other cores for a while |
-| **CPU** | **Out-of-order execution**: runs later instructions while an earlier one waits on memory | Reads and writes complete out of program order |
+There are four tricks. None of them changes what **your** thread sees. They change when, and in what order,
+**another** thread sees your reads and writes.
+
+### 1. JIT: keep the value in a register
+
+```java
+// Thread A                          // Thread B, later
+while (!stop) { count++; }           stop = true;
+```
+
+Nothing inside the loop writes `stop`, so re-reading it on every pass looks like wasted work. The JIT
+reads it once and keeps it in a CPU register:
+
+```java
+boolean s = stop;          // one read, before the loop
+while (!s) { count++; }    // in effect: while (true)
+```
+
+Thread B does write `true` to memory, but Thread A never looks at memory again, so it loops forever.
+Writes get the same treatment: in `x = 1; x = 2;` the JIT writes only `2`, so no thread can ever see `1`.
+
+### 2. JIT: reorder independent statements
+
+```java
+// Thread A                  // Thread B
+data = 42;                   if (ready) print(data);
+ready = true;
+```
+
+To Thread A the order of these two lines makes no difference, because they touch different variables. So
+the JIT may write `ready` first, and Thread B can see `ready == true` while `data` is still `0`.
+
+### 3. CPU: the store buffer
+
+A core can't write to its cache until it owns that cache line, which can take around 100 ns. So it drops
+the write into a small private queue, the **store buffer** (a sticky note: "x = 1, apply later"), and
+moves on. The writing core checks its own note first, so it sees its own write. Other cores read only
+the caches, which don't have it yet.
+
+```text
+x = y = 0 at the start
+Core 1:  x = 1;   r1 = y;
+Core 2:  y = 1;   r2 = x;
+```
+
+Interleave these lines in any order you like and at least one of `r1`, `r2` comes out as 1. On real
+hardware both can be **0**: each write is still sitting in its own core's store buffer when the other
+core reads.
+
+### 4. CPU: out-of-order execution
+
+The CPU is a cook who chops vegetables while the water boils instead of watching the pot.
+
+```java
+int a = obj.field;   // cache miss: ~100 ns
+int b = other;       // in cache: ~1 ns
+```
+
+It doesn't wait for `a`; the read of `b` finishes first. If another thread changes both values in between,
+this thread gets the **old** `a` with the **new** `b`, a combination that never existed at any single
+moment.
+
+`volatile` switches these off for one variable: it is re-read from memory every time (1), the JIT can't
+move other statements across it (2), and the CPU must drain its store buffer and finish earlier accesses
+before going past it (3, 4).
 
 Nothing here is random. Each optimisation is deterministic. What varies is the **timing** between
 threads (scheduling, which core, what is in cache), so the outcome *looks* random.
@@ -76,14 +135,8 @@ links them. `volatile`, `synchronized`/locks, `Thread.start`/`join` and `final` 
 
 ## Problem 1: visibility — the stop flag
 
-```java
-class Worker {
-    private boolean running = true;                  // NOT volatile
-
-    void run()  { while (running) { /* work */ } }   // may loop forever
-    void stop() { running = false; }                 // called from another thread
-}
-```
+Trick 1 is the classic bug: a worker loops on a plain `running` flag and never sees another thread
+clear it.
 
 ```mermaid
 sequenceDiagram
