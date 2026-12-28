@@ -4,50 +4,117 @@ slug: type-internals
 part: basics
 order: 3
 itemsLabel: Questions
-oneLiner: "A type is what you can do; a layout is how the bytes sit in RAM. Small keys are packed into one block, big ones get real data structures, and Redis switches for you."
+oneLiner: "All data lives on the heap, where pointers and allocations cost more than small values. So small keys are packed into one block, big ones get real data structures, and Redis switches for you."
 ---
 
-## Start here: a type is a promise, a layout is how it's kept
+## What we're trying to do
 
-When you make `user:42` a **hash**, Redis promises you a set of operations: get a field, set a field,
-delete a field, count the fields. That promise is the **type**.
+You already know the data structures: arrays, linked lists, hash tables, trees. Redis has to use them to
+keep millions of keys in memory, and it has two goals:
 
-It says nothing about how the bytes sit in RAM. There are many ways to keep that promise, and that choice is
-the **layout** (Redis calls it the *encoding*).
+1. **Fast retrieval.** Every command runs on one thread, so each lookup must be very quick.
+2. **Small memory.** Redis keeps *all* data in RAM, and RAM is the most expensive part of the machine.
+   Bytes per key decide how many machines you pay for.
 
-An everyday version: you keep a contact list, and the promise is "tell me Ravi's number".
+These two goals pull against each other. Structures that are fast to search (hash tables, trees) spend
+extra memory on bookkeeping. Structures that are tiny (one flat array) are slow to search once they get
+big. This page is about how Redis gets both.
 
-- With **5 contacts**, you write them on a sticky note and read it top to bottom. It's tiny, and reading 5
-  lines takes no time.
-- With **5,000 contacts**, reading top to bottom is too slow. You buy an **indexed address book**: jump to
-  "R", find Ravi. It's much faster, but it's a thick book with mostly empty pages and tabs.
+First, where does the data actually go?
 
-Both keep the same promise. The sticky note is the right choice when the list is short, and the indexed book
-when it's long. **Redis does exactly this for every type**: a small key is a sticky note, a big key is an
-indexed book, and Redis swaps one for the other as the key grows. You keep using the same commands and get
-the same answers. Only the memory changes.
+## The memory of a Redis process
 
-That's all "two or three layouts per type" means. The rest of this page explains why it's worth doing and
-what each layout looks like.
+Redis is a C program. Like a Java program, its memory is split into areas, and only one of them holds your
+data:
 
-## Why bother: in Redis, RAM is the bill
+```text
+┌──────────────────────────────┐
+│ code                         │  the redis-server program itself
+├──────────────────────────────┤
+│ stack                        │  local variables of the function running right now;
+│                              │  a few KB, gone when the function returns
+├──────────────────────────────┤
+│ heap                         │  ← everything you store lives here
+│   • the keyspace table       │
+│   • every key and value      │
+│   • client input/output      │
+│     buffers                  │
+│   • replication & AOF buffers│
+└──────────────────────────────┘
+```
 
-A database keeps data on disk and only caches some of it in RAM. Redis keeps **everything** in RAM, and RAM
-is the most expensive part of the machine. So the question that matters for Redis is not just "how fast?"
-but also "how many bytes per thing I store?"
+- **Stack:** the same idea as in Java. While Redis runs a command, that command's temporary variables sit
+  here. None of your data does.
+- **Heap:** the same idea as Java's heap, with one big difference: **there is no garbage collector**. Redis
+  asks an allocator (*jemalloc*) for memory when you write and hands it back itself the moment a key is
+  deleted or expires. (Very large values are freed by a background thread, so the main thread doesn't stall.)
 
-Take one small hash and store it both ways:
+Two facts about the heap drive everything on this page:
+
+- **An allocation is rounded up.** jemalloc hands out memory in fixed size classes (8, 16, 32, 48, 64, 80…
+  bytes). Ask for 13 bytes, you get 16. Millions of tiny allocations waste a lot to rounding, and leave the
+  heap full of small gaps (**fragmentation**).
+- **A pointer is 8 bytes.** Whenever one piece of data refers to another stored elsewhere, it holds its
+  8-byte address. Linked structures are mostly pointers.
+
+## Following one key into the heap
+
+Store one hash:
 
 ```text
 user:42 → { name: "Asha", city: "Pune", plan: "pro" }        actual data: 23 bytes
 ```
 
-### Layout A: a real hash table, the indexed book
-
-The textbook hash table, as it sits in memory:
+Here is what Redis places on the heap for it:
 
 ```text
-bucket array (one slot per possible position, each slot an 8-byte pointer)
+keyspace table (a hash table of all keys)
+[ • | • | ∅ | • | … ]
+  │
+  ▼
+entry ───────────► key string "user:42"          entry = 3 pointers: key, value, next   24 bytes
+  │                                                key string with small length header  ~16 bytes
+  ▼
+value header (16 bytes)                           same for every value in Redis          16 bytes
+  type: hash · layout: ? · last access · ref count · pointer ─┐
+                                                               ▼
+                                                     the hash itself          ← this part depends on the layout
+```
+
+The value header carries:
+
+| Field | Holds | Used for |
+| --- | --- | --- |
+| type | string, list, hash, set, sorted set, stream | wrong-type errors |
+| layout (Redis calls it *encoding*) | which structure stores the data | picking the right code for every operation |
+| last access (24 bits) | a timestamp, **or** an access-frequency counter | eviction — see [expiry and eviction](/redis/expiry-eviction) |
+| ref count | how many places point at this value | sharing common small integers instead of copying them |
+| pointer | where the data is (for a small integer, the number itself) | — |
+
+So the fixed cost is about 56 bytes per key before any data. The interesting question is the last box:
+**how should the hash itself be laid out?**
+
+## The problems to solve
+
+Using a textbook structure for every value runs into four problems:
+
+1. **Pointers outweigh small data.** A three-field hash holds 23 bytes of data, but a hash table needs a
+   pointer per bucket and three pointers per entry.
+2. **Every piece is its own allocation.** Each field and value is a separate small chunk, each rounded up
+   and each adding fragmentation.
+3. **Jumping around memory is slow.** The CPU reads memory in 64-byte lines. Data that sits together is
+   read in one go; following a pointer to somewhere else can cost ~100 ns, against ~1 ns for data already
+   in the CPU cache.
+4. **But flat data is slow when big.** Packing everything into one array fixes 1 to 3, but then finding an
+   element is a scan (O(N)), and inserting in the middle moves every byte after it.
+
+Problems 1 to 3 hurt small values; problem 4 hurts big ones. So there isn't one right layout. Here is the
+same hash stored both ways.
+
+### Layout A: a real hash table
+
+```text
+bucket array (one 8-byte pointer per slot)
 [  •  |  •  |  ∅  |  •  ]                                     4 × 8  = 32 bytes
    │     │           │
    ▼     ▼           ▼
@@ -62,19 +129,12 @@ bucket array (one slot per possible position, each slot an 8-byte pointer)
                                                      total ≈ 200+ bytes for 23 bytes of data
 ```
 
-Two terms explain where the bytes go:
+What you get for that memory: finding `city` is one hash computation and a jump, O(1) whether the hash has 3
+fields or 3 million.
 
-- A **pointer** is the 8-byte address of something stored elsewhere in memory. A hash table is built from
-  pointers: the slot points to an entry, the entry points to its field, its value and the next entry.
-- An **allocation** is a separate chunk of memory requested from the allocator. Each one carries some
-  overhead, and the allocator rounds its size up (ask for 13 bytes, get 16).
+### Layout B: one packed block
 
-What you get for that memory: finding `city` costs one hash computation and a jump, which is O(1) no matter
-whether the hash has 3 fields or 3 million.
-
-### Layout B: one packed block, the sticky note
-
-The same hash with everything written back to back into **one** chunk of memory:
+The same hash written back to back into **one** allocation:
 
 ```text
 [ size | count=6 | 4 name | 4 Asha | 4 city | 4 Pune | 4 plan | 3 pro | end ]
@@ -82,11 +142,10 @@ The same hash with everything written back to back into **one** chunk of memory:
                                                               total ≈ 42 bytes
 ```
 
-There are no pointers and one allocation. Each entry carries its own length, so Redis can step from one
-entry to the next. This layout is called a **listpack**.
+No pointers, one allocation, and it fits in one CPU cache line. Each entry carries its own length, so Redis
+can step from one entry to the next. Redis calls this layout a **listpack**.
 
-What it costs: to find `city`, Redis starts at the front and compares each field in turn. That's **O(N)**,
-a linear scan.
+What it costs: to find `city`, Redis starts at the front and compares each field in turn, a linear scan.
 
 ### Which one wins?
 
@@ -96,16 +155,16 @@ a linear scan.
 | find a field when the hash has 3 fields | one jump | 3 comparisons, effectively the same speed |
 | find a field when the hash has 100,000 fields | one jump | up to 100,000 comparisons, **far too slow** |
 
-For **small** keys the packed block wins outright. It's about 5× smaller, and scanning a handful of entries
-that sit next to each other in memory is about as fast as a hash lookup, because the CPU loads them all in
-one go. For **big** keys the scan becomes the bottleneck and the hash table wins.
+For **small** values the packed block wins outright: about 5× smaller, and scanning a few neighbouring
+entries is as fast as a hash lookup because the CPU loads them all at once. For **big** values the scan
+becomes the bottleneck and the hash table wins.
 
-Most keys in real systems are small: a user profile with 10 fields, a post with 20 tags. So the saving is
-large across millions of keys.
+Most keys in real systems are small (a profile with 10 fields, a post with 20 tags), so across millions of
+keys the saving is large.
 
 ## The solution: start packed, switch when it grows
 
-Redis therefore stores each new collection in the **compact** layout, and **automatically rebuilds it** in the
+So Redis stores each new collection in the **compact** layout, and **automatically rebuilds it** in the
 big layout the moment it crosses a size limit: by default more than 128 elements, or any single value longer
 than 64 bytes. From then on, lookups stay fast at any size.
 
@@ -146,21 +205,6 @@ The limits are configurable. Try it: pick a type, drag the sliders to grow the k
   stays a hash table. Switching back would need care to avoid flipping back and forth at the boundary, and
   is rarely worth it. (Lists do convert back, once they shrink to half a block. A restart also rebuilds
   every key in the layout that fits its current size.)
-
-## Above every value: a small header
-
-The keyspace doesn't point at your data directly. Each value has a 16-byte header:
-
-| Field | Holds | Used by |
-| --- | --- | --- |
-| type | string, list, hash, set, sorted set, stream | wrong-type errors |
-| encoding | which layout is in use | every operation, to pick the right code |
-| access info (24 bits) | last access time, **or** an access-frequency counter | eviction — see [expiry and eviction](/redis/expiry-eviction) |
-| reference count | how many places point at it | sharing common small integers instead of copying them |
-| pointer | the actual data (or, for small integers, the number itself) | — |
-
-The 24-bit access field matters later: it's how eviction decides which keys are least recently or least
-frequently used, without any extra structure per key.
 
 ## Strings: a length-prefixed buffer
 
