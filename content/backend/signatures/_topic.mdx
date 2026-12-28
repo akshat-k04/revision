@@ -4,306 +4,90 @@ slug: signatures
 part: trust
 order: 1
 itemsLabel: Questions
-oneLiner: "Hash the data, lock the hash with a key only the signer has, and let anyone check it with a key everyone can have. JWTs, signed PDFs like e-Aadhaar, and TLS certificates are all this one idea."
+oneLiner: "Hash the bytes, sign the hash with a private key, verify with the public key. JWT, signed PDFs and TLS all work this way."
 ---
 
-## The problem
+## How it works
 
-Data almost never travels straight from the person who made it to the person who uses it. A login token
-sits in a browser that the user controls. An Aadhaar PDF is downloaded, emailed, and uploaded to a bank. A
-website's certificate passes through every router between you and the server.
-
-Whoever receives the data needs to know three things:
-
-| Question | Name | Without it |
-| --- | --- | --- |
-| Did it really come from X? | **authenticity** | anyone can make a token that says "I am the admin" |
-| Has anyone changed it since? | **integrity** | someone changes the date of birth on an Aadhaar PDF and uploads it |
-| Can X deny making it later? | **non-repudiation** | the issuer says "we never issued that" and you can't prove they did |
-
-A signature answers all three. It does **not** hide anything. A signed document can be read by anyone,
-exactly as before. Hiding is **encryption**, a separate tool, and the two are often used together.
-
-## The building blocks
-
-### 1. A hash: a short, fixed-size fingerprint
-
-A hash function (SHA-256, for example) turns any input, whether 10 bytes or 10 GB, into 32 bytes.
-
-- The same input always gives the same hash.
-- Changing a single bit of the input gives a completely different hash.
-- You can't work backwards from a hash to the input, and you can't find a second input with the same hash.
-
-A hash on its own proves nothing. Anyone who changes the document can work out the new hash too. What's
-missing is something only the real author can produce.
-
-### 2. A secret: what makes the hash unforgeable
-
-There are two ways to add one.
-
-**Shared secret (HMAC).** The signer and the verifier both know one secret key. The tag is
-`HMAC(secret, data)`, a hash mixed with the key. Without the key you can't compute a valid tag for
-different data.
-
-- Fast and simple.
-- But **everyone who can verify can also sign**, because it's the same key. Fine when signer and
-  verifier are the same system, such as one backend issuing and checking its own tokens. Useless when
-  a million strangers need to verify, because you would have to give all of them your signing key.
-
-**Key pair (asymmetric: RSA, ECDSA, Ed25519).** The signer has two mathematically linked keys:
-
-- a **private key**, kept secret, which **signs**;
-- a **public key**, given to anyone, which **verifies**.
-
-Only the private key can produce a signature that the public key accepts. Knowing the public key doesn't
-let you work out the private key. Now anyone can verify, and still only one party can sign. This is what
-"digital signature" usually means.
-
-### 3. Why sign the hash, not the data
-
-The signing maths (RSA, elliptic curves) is slow and only works on a small number, about the size of the
-key. So you hash the data first and sign the 32-byte hash. The signature is the same size whether you
-sign a 200-byte token or a 50 MB PDF, and its strength rests on the hash: if two documents could have the
-same hash, one signature would be valid for both. That is why MD5 and SHA-1 are no longer used for signing.
-
-## Sign and verify
-
-<Flow title="Signing (once, by the issuer)">
-  <Step actor="Issuer" title="Hash the exact bytes">
-    `h = SHA-256(data)`. "Exact" matters: one extra space or a different line ending gives a different hash,
-    so both sides must agree on precisely which bytes are covered.
-  </Step>
-  <Step actor="Issuer" title="Sign the hash with the private key">
-    `sig = Sign(privateKey, h)`. The private key never leaves the issuer, and is ideally kept in a hardware
-    security module (HSM) that signs without ever revealing the key.
-  </Step>
-  <Step actor="Issuer" title="Ship data + signature together">
-    The data travels in the clear with the signature attached: as the third part of a JWT, inside the PDF,
-    or encoded in a QR code.
-  </Step>
+<Flow title="Sign (issuer)">
+  <Step actor="Issuer" title="Hash the data">`h = SHA-256(data)` gives 32 bytes. Change one bit of the data and the hash changes completely.</Step>
+  <Step actor="Issuer" title="Sign the hash">`sig = Sign(privateKey, h)`. Only the private key can make a signature that verifies.</Step>
+  <Step actor="Issuer" title="Send both">The data stays readable. `sig` travels with it.</Step>
 </Flow>
 
-<Flow title="Verifying (by anyone, any number of times, offline)">
-  <Step actor="Verifier" title="Get the issuer's public key">
-    From a trusted place: built into the app, fetched from the issuer's well-known URL, or carried inside
-    a certificate.
-    <Breaks>The most common real weakness. If an attacker can swap in **their** public key, their forged
-    signatures verify perfectly. The maths is only as good as the way you got the key.</Breaks>
-  </Step>
-  <Step actor="Verifier" title="Hash the received bytes yourself">
-    Compute `h'` from the data as it arrived. Never trust a hash that came with the data.
-  </Step>
-  <Step actor="Verifier" title="Check the signature against h'">
-    `Verify(publicKey, h', sig)` returns yes or no. No means the data changed **or** someone else signed it.
-    You can't tell which, and it doesn't matter: reject it.
-    <Breaks>A "yes" only means *this key* signed *these bytes*. It says nothing about whether the content is
-    still current (expired token, revoked certificate). That needs separate checks.</Breaks>
-  </Step>
+<Flow title="Verify (anyone)">
+  <Step actor="Verifier" title="Hash what you received">`h' = SHA-256(data)`</Step>
+  <Step actor="Verifier" title="Check">`Verify(publicKey, h', sig)` returns true only if these exact bytes were signed by that private key.</Step>
 </Flow>
 
-## Who owns this public key? Certificates
+- **Why hash first:** the signing maths only takes a small number and is slow. Hashing gives one fixed
+  32-byte input whatever the data size.
+- **HMAC (shared secret):** the same key signs and verifies, so anyone who can verify can also forge. Fine
+  when the issuer and the verifier are the same backend.
+- **Key pair (RSA / ECDSA):** the private key signs and the public key verifies. Anyone can check, and only
+  the issuer can sign.
 
-A public key is just a long number. Seeing that a signature verifies under some key tells you nothing
-until you know **whose** key it is. Two ways to settle that:
+## Whose public key is it? Certificates
 
-1. **Agree on it in advance.** Your backend is configured with its auth server's key, or an app ships with
-   the issuer's key built in. Simple, and fine within one organisation.
-2. **A certificate.** A small document saying *"this public key belongs to UIDAI"* (or *to google.com*),
-   **signed by a Certificate Authority (CA)**. To trust it you verify the CA's signature, which needs the
-   CA's public key, which comes in the CA's own certificate, signed by a higher CA… until you reach a
-   **root certificate** that is already in your operating system, browser or PDF reader.
+A certificate says *"this public key belongs to X"* and is signed by a CA. You verify the CA's signature
+with the CA's key, and so on up the chain, until you reach a root that is already installed on your machine.
 
 ```text
-Root CA certificate         ← pre-installed: you trust it because it's on your machine
-   │ signs
-Intermediate CA certificate
-   │ signs
-Issuer certificate          "this public key belongs to UIDAI / google.com"
-   │ its public key verifies
-The signature on the document
+Root CA (pre-installed)  ──signs──►  Intermediate CA  ──signs──►  "key K belongs to X"  ──K verifies──►  document
 ```
 
-The certificate also records validity dates and can be **revoked** (the CA publishes lists of revoked
-certificates, or answers "is this one still good?" online). This chain is how a browser checks a website in
-TLS. Exactly the same chain is what a PDF reader checks on a signed PDF.
-
-## Case 1: JWT
-
-A JSON Web Token is a login session the server doesn't have to store. After you log in, the server gives
-you a signed statement such as *"this is user 42, role user, valid until 10:30"*. On every request you send
-it back, and the server checks the signature instead of looking up a session table.
-
-### Shape
-
-Three parts, each **base64url** encoded, joined with dots:
+## JWT
 
 ```text
-eyJhbGciOiJIUzI1NiJ9 . eyJzdWIiOiI0MiIsInJvbGUiOiJ1c2VyIiwiZXhwIjoxNzM1NDYzMDAwfQ . 3q2-7w…
-└──── header ───────┘   └──────────────────── payload (claims) ────────────────────┘   └ signature ┘
-
-header   {"alg":"HS256","typ":"JWT"}       which algorithm signed it (and often a key id, "kid")
-payload  {"sub":"42","role":"user","exp":1735463000}
-signature = Sign(key, "<header>.<payload>")   covers the encoded text of both
+base64url(header) . base64url(payload) . signature
+{"alg":"RS256","kid":"k1"}   {"sub":"42","role":"user","exp":…}   Sign(key, "header.payload")
 ```
 
-Base64url is **encoding, not encryption**. Anyone holding the token can decode the payload and read it.
-Never put secrets or personal data in it.
+1. The server verifies the signature over `header.payload`, using the algorithm it expects, never the one in
+   the token's header.
+2. Then it checks the claims `exp`, `iss` and `aud`.
+3. If both pass, it trusts `sub` and `role` with no DB lookup.
 
-### Two ways to sign
-
-| | HS256 (HMAC) | RS256 / ES256 (key pair) |
+| | HS256 | RS256 / ES256 |
 | --- | --- | --- |
-| key | one shared secret | private key signs, public key verifies |
-| who can verify | only holders of the secret | anyone with the public key |
-| who can forge | **anyone who can verify** | only the auth server |
-| fits | one service issuing and checking its own tokens | an auth server plus many services, or third parties |
-| key distribution | copy the secret to every verifier, which is risky | publish public keys at a URL (a **JWKS** endpoint); the token's `kid` picks the right one, which makes rotation easy |
+| key | one shared secret | private signs, public verifies |
+| verifiers | must hold the secret, so they can also forge | fetch public keys from a JWKS URL (`kid` picks one) |
 
-### Verifying a JWT
-
-<Flow title="Server receives Authorization: Bearer <token>">
-  <Step actor="API" title="Split into header, payload, signature">
-    Decode the header to find `kid`. Don't decide *which algorithm to use* from the header (see the failure
-    cases below). The server should already know which algorithm it expects.
-  </Step>
-  <Step actor="API" title="Verify the signature over header.payload">
-    Recompute over the **encoded** text as received, not over re-serialised JSON. If it doesn't verify, return
-    401 at once and read nothing from the payload.
-  </Step>
-  <Step actor="API" title="Then check the claims">
-    `exp` (not expired), `nbf` (not used too early), `iss` (issued by the auth server you expect),
-    `aud` (meant for *this* service, not another service of the same company).
-    <Breaks>A valid signature with an expired `exp` is still a dead token. Libraries check `exp` by default
-    but often not `aud` or `iss` unless you configure them.</Breaks>
-  </Step>
-  <Step actor="API" title="Trust the claims">
-    `sub = 42, role = user`. No database lookup was needed. That is the whole point, and also the whole
-    problem (next section).
-  </Step>
-</Flow>
-
-Try it: the demo signs a real HS256 token in your browser. Change the payload, or re-sign it with the
-wrong secret, and watch verification fail.
+- The payload is only encoded, so **anyone can read it**.
+- Nothing is stored on the server, so a token **can't be revoked** before `exp`. Use short access tokens
+  plus revocable refresh tokens.
 
 <JwtTamperDemo />
 
-### The cost of not storing sessions
+## e-Aadhaar PDF
 
-The server keeps no record of tokens it has issued, so it **can't revoke one**. If a token is stolen it
-works until `exp`. "Log out" only deletes the browser's copy. The usual answer:
-
-- **Short-lived access token** (5–15 min) plus a **refresh token** that *is* stored on the server and can be
-  revoked. A stolen access token is useful for minutes, and a stolen refresh token can be killed.
-- For instant revocation, a **denylist** of token ids (`jti`) checked on each request, which brings back a
-  lookup, but a small one.
-
-## Case 2: the e-Aadhaar PDF
-
-When you download e-Aadhaar from UIDAI, the PDF carries **two independent signatures**, plus a password
-that has nothing to do with either.
-
-### The password is encryption, not a signature
-
-The file opens only with a password (the first four letters of your name in capitals plus your birth year).
-That is **encryption**. It hides the content from someone who gets the file but doesn't know the password.
-It proves nothing about who made the file: anyone can create a password-protected PDF.
-
-### Signature 1: the PDF's digital signature
-
-PDF has built-in signature support. The way it works answers the obvious question: *the signature is inside
-the file, so how can it cover the file?*
+The signature is stored inside the file, but it covers every byte except its own slot:
 
 ```text
-the PDF file, as bytes
-┌──────────────────────┬────────────────────────┬────────────────────────┐
-│ bytes 0 … a          │  /Contents < ...hex... > │ bytes b … end          │
-│ (page content, etc.) │  a reserved hole       │ (rest of the file)     │
-└──────────────────────┴────────────────────────┴────────────────────────┘
-        covered                not covered               covered
+[ bytes 0 … a ][ /Contents <signature> ][ bytes b … end ]
+   hashed            skipped                hashed
 
-/ByteRange [0 a b len]   ← says exactly which bytes were hashed
+/ByteRange [0 a b len]
 ```
 
-1. The signer writes the whole PDF, leaving a gap of zeros for the signature.
-2. It hashes **every byte except the gap** (the two ranges listed in `/ByteRange`).
-3. It signs that hash with UIDAI's private key and writes the result into the gap. The result is a CMS
-   (PKCS#7) block that also contains **UIDAI's certificate and its CA chain**, so the verifier gets the
-   public key along with the file.
+1. UIDAI hashes the two ranges and signs the hash. It stores the signature plus **its certificate chain**
+   in `/Contents`.
+2. The reader hashes the same ranges, verifies with the key from the embedded certificate, then checks
+   that chain up to a root it trusts.
 
-To verify, the reader hashes the same byte ranges, checks the signature with the public key from the
-embedded certificate, and then checks that certificate's chain up to a root it trusts.
+- **Edited after signing:** if the signed bytes are changed, the signature is invalid. If edits are
+  appended at the end, the reader shows "modified after signing".
+- **"Validity unknown" in Adobe:** the signature matches, but UIDAI's chain ends at India's CCA root, which
+  often isn't in Adobe's trust list. Once you trust it, the signature shows as valid.
+- **The PDF password** is encryption. It hides the content and proves nothing about who made the file.
+- **Secure QR:** the QR holds your details plus UIDAI's signature over them. A scanning app with UIDAI's
+  public key verifies it offline, which still works on a printed copy.
 
-**Editing after signing.** PDF editors don't rewrite a signed file. They **append** changes at the end
-("incremental update"). The original signed bytes are still there and still verify, but the reader sees
-bytes after the signed range and reports *"the document has been modified since it was signed"*, and can
-show you the signed version. Changing anything inside the signed range breaks the hash, and the signature
-shows as invalid.
+## Same pattern everywhere
 
-### Why Adobe shows a question mark on a genuine e-Aadhaar
-
-Open a real e-Aadhaar in Adobe Reader and the signature often shows **"Validity unknown"** with a yellow
-question mark. The maths checks out: the file has not been changed. What fails is the **certificate chain**.
-UIDAI's certificate is issued by a CA licensed under India's Controller of Certifying Authorities (CCA),
-and that root often isn't in the reader's default trust list. Adobe can tell the signature matches the key,
-but can't tell whose key it is. Once you validate it against a trusted chain (in the signature properties),
-it turns into a green tick.
-
-This is the "who owns this public key" problem from above, showing up on your screen.
-
-### Signature 2: the Secure QR code
-
-The large QR code printed on the Aadhaar holds your details (name, date of birth, gender, address, a small
-photo) **and a signature over them made with UIDAI's private key** (RSA 2048 with SHA-256).
-
-It exists because a PDF signature dies when the document is printed: paper has no bytes to hash. The QR
-puts data and signature back into a scannable form. An app with UIDAI's public key built in scans it,
-verifies the signature **offline**, and shows the photo and details from the QR. A shopkeeper doesn't need
-to trust the printed text, which anyone can edit before printing. They compare it with what the
-signature proves.
-
-## The same idea everywhere
-
-| | What's signed | Signer | How the verifier gets the key |
-| --- | --- | --- | --- |
-| JWT | header + payload text | your auth server | config, or the auth server's JWKS URL |
-| e-Aadhaar PDF | every byte except the signature gap | UIDAI | certificate embedded in the PDF, chained to the CCA root |
-| Aadhaar Secure QR | the details inside the QR | UIDAI | public key built into the scanning app |
-| TLS certificate | "this key belongs to google.com" | a CA | root certificates pre-installed in the OS or browser |
-| Software updates, git tags, Android APKs | the file or commit | the publisher | key pinned on the device or in the keyring |
-
-Every one follows the same three steps: hash exactly the right bytes, sign with a key only the issuer has,
-and verify with a key whose owner you trust for a reason. When these systems are broken, it is almost
-always step three, or the checks that come after a valid signature, and almost never the maths.
-
-## Failure cases
-
-<Fails>
-  <Fail name="Trusting alg from the token" tempting="the header says which algorithm, so use that">
-    An attacker sets `"alg":"none"` and drops the signature. A library that obeys the header accepts it.
-    Worse, **algorithm confusion**: the server uses RS256 and its public key is public. The attacker sets
-    `"alg":"HS256"` and signs with HMAC, **using the public key as the HMAC secret**. A library that picks
-    the algorithm from the header then verifies HMAC with that same key, and it matches. Fix: the server
-    fixes the expected algorithm; the header only chooses the key (`kid`).
-  </Fail>
-  <Fail name="Treating a JWT as secret" tempting="it looks scrambled, so it must be encrypted">
-    It's base64. Paste it into any decoder and the payload is readable. Keep personal data out, or use an
-    encrypted token format (JWE) if you really must carry it.
-  </Fail>
-  <Fail name="Signature valid = request valid" tempting="verify() returned true, we're done">
-    Still check `exp`, `iss` and `aud`. A token issued for your analytics service shouldn't open your payments
-    API just because the same auth server signed both.
-  </Fail>
-  <Fail name="Weak HMAC secret" tempting="secret: 'mysecret'">
-    Anyone with one token can try guesses offline: compute HMAC with each guess and compare with the
-    token's signature, with no rate limit. Use 256 random bits, or switch to a key pair.
-  </Fail>
-  <Fail name="Verifying with the key the document supplies" tempting="the PDF carries its certificate, so use it">
-    Anyone can make a key pair and a certificate that says "UIDAI". The embedded certificate is only useful
-    once its chain ends at a root **you** already trust. That's why Adobe marks it "unknown" rather than
-    "valid".
-  </Fail>
-  <Fail name="Hashing a re-serialised copy" tempting="parse the JSON, then hash it">
-    Key order, spaces and number formatting change the bytes, so a correct signature fails, or a tampered
-    one passes if two parsers read the same bytes differently. Always verify over the exact bytes received.
-  </Fail>
-</Fails>
+| | Signed bytes | Verifier gets the key from |
+| --- | --- | --- |
+| JWT | header.payload | config / JWKS URL |
+| Aadhaar PDF | file minus the signature slot | embedded certificate → CCA root |
+| Aadhaar QR | the details in the QR | key built into the app |
+| TLS | "this key is google.com's" | root CAs in the OS or browser |
