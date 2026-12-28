@@ -1,0 +1,20 @@
+---
+title: Why does a genuine e-Aadhaar PDF show "validity unknown" in Adobe?
+order: 3
+---
+
+You download e-Aadhaar straight from UIDAI, open it in Adobe Reader, and the signature has a yellow
+question mark instead of a green tick. Is the file fake?
+
+<Crux label="Answer">
+No. Verification has two separate parts, and only the second one is failing:
+
+1. **Does the signature match the bytes?** Adobe hashes the bytes covered by `/ByteRange`, checks them with
+   the public key from the certificate embedded in the PDF, and it matches. The file has not been changed.
+2. **Whose key is it?** The embedded certificate says "UIDAI", but anyone can make a certificate that says
+   that. Adobe trusts it only if its CA chain ends at a root in Adobe's trust list. UIDAI's chain ends at
+   India's CCA root, which often isn't there by default, so the result is "unknown", not "invalid".
+
+Once you validate the chain (trust the certificate in the signature properties), it shows as valid. A
+red cross would mean something different: the signed bytes were changed.
+</Crux>

@@ -1,0 +1,19 @@
+---
+title: A JWT is signed. Can a user read it, change it, or keep using it after logout?
+order: 2
+---
+
+Your API issues HS256 access tokens valid for 24 hours. A user opens browser dev tools and copies theirs.
+
+<Crux label="Answer">
+- **Read: yes.** Header and payload are only base64url-encoded. Anyone can decode them, so keep secrets and
+  personal data out.
+- **Change: no.** Editing `role` to `admin` changes the bytes the signature covers, and without the server's
+  secret they can't produce a matching signature. The server returns 401. (This depends on the server
+  fixing the algorithm itself and not trusting `alg` from the header.)
+- **Keep using it after logout: yes, until `exp`.** The server stores nothing, so it has nothing to delete.
+  Logout only removes the browser's copy, and a copied token keeps working for the full 24 hours.
+
+Fix: short access tokens (5–15 min) plus a refresh token stored on the server that you can revoke. If you
+need instant revocation, keep a denylist of token ids (`jti`), at the cost of one lookup per request.
+</Crux>

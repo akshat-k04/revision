@@ -1,0 +1,22 @@
+---
+title: What happens when someone edits a signed PDF and saves it?
+order: 4
+---
+
+Someone opens a signed e-Aadhaar in an editor, changes the address, and saves. What does the next reader
+see?
+
+<Crux label="Answer">
+It depends on how the editor saved the file:
+
+- **Appended (incremental update)**, which is what PDF tools do with signed files. The original signed bytes
+  are untouched, so the signature still verifies over its `/ByteRange`. But the reader sees bytes after the
+  signed range and reports *"document modified after signing"*. It can also show the signed version, with
+  the old address.
+- **Rewrote the file.** The bytes inside the signed range are different, the hash doesn't match, and the
+  signature shows as **invalid**.
+
+Either way the change is visible. The one thing you can't do is change the content *and* have a valid
+UIDAI signature over the new content, because that needs UIDAI's private key. The same logic is why the
+Secure QR exists: a printout has no bytes to check, but the signed QR still does.
+</Crux>

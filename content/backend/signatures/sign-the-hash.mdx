@@ -1,0 +1,18 @@
+---
+title: Why sign the hash of a document instead of the document itself?
+order: 1
+---
+
+A 50 MB PDF needs a signature. Why does every scheme hash it first and sign the 32-byte result?
+
+<Crux label="Answer">
+- **The maths only takes small inputs.** RSA signs a number smaller than its key (about 256 bytes for
+  RSA-2048). Elliptic-curve schemes work on numbers of similar size. A big file would have to be cut into
+  chunks and each signed separately, and then an attacker could reorder or drop chunks.
+- **Speed.** Hashing 50 MB is fast. Private-key operations are slow, so you want exactly one.
+- **Fixed size.** The signature is the same size for a token or a whole PDF.
+
+The cost: the signature is only as strong as the hash. If an attacker can find two documents with the same
+hash, one signature is valid for both. That is why MD5 and SHA-1 were dropped for signing and SHA-256 is the
+usual choice.
+</Crux>
