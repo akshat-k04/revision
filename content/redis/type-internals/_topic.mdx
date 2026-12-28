@@ -4,303 +4,315 @@ slug: type-internals
 part: basics
 order: 3
 itemsLabel: Questions
-oneLiner: "All data lives on the heap, where pointers and allocations cost more than small values. So small keys are packed into one block, big ones get real data structures, and Redis switches for you."
+oneLiner: "One hash table maps every key to a small fixed header; the header points at a data structure picked for the value's size. Underneath, jemalloc carves the RAM into size classes."
 ---
 
-## What we're trying to do
+## The big picture
 
-You already know the data structures: arrays, linked lists, hash tables, trees. Redis has to use them to
-keep millions of keys in memory, and it has two goals:
+Redis keeps the whole dataset in RAM. To understand how, separate two ideas:
 
-1. **Fast retrieval.** Every command runs on one thread, so each lookup must be very quick.
-2. **Small memory.** Redis keeps *all* data in RAM, and RAM is the most expensive part of the machine.
-   Bytes per key decide how many machines you pay for.
+- **Logical type** — what you see: string, list, hash, set, sorted set.
+- **Internal encoding** — the actual data structure in memory that holds it: SDS, listpack, hashtable,
+  quicklist, intset, skiplist.
 
-These two goals pull against each other. Structures that are fast to search (hash tables, trees) spend
-extra memory on bookkeeping. Structures that are tiny (one flat array) are slow to search once they get
-big. This page is about how Redis gets both.
+One type can use different encodings depending on its size. A small hash and a big hash behave the same
+for you, but are stored completely differently.
 
-First, where does the data actually go?
+| Logical type | Encodings it can use |
+| --- | --- |
+| String | integer · SDS (embedded or separate) |
+| List | listpack → quicklist |
+| Hash | listpack → hashtable |
+| Set | intset → listpack → hashtable |
+| Sorted set | listpack → skiplist + hashtable |
 
-## The memory of a Redis process
+The rest of this page goes top-down: how keys are found, what each value looks like, where the memory
+comes from, and then each encoding in turn.
 
-Redis is a C program. Like a Java program, its memory is split into areas, and only one of them holds your
-data:
+## 1. One big map of keys
+
+Each logical database has **one main hash table**, the *keyspace*. Conceptually it is just:
 
 ```text
-┌──────────────────────────────┐
-│ code                         │  the redis-server program itself
-├──────────────────────────────┤
-│ stack                        │  local variables of the function running right now;
-│                              │  a few KB, gone when the function returns
-├──────────────────────────────┤
-│ heap                         │  ← everything you store lives here
-│   • the keyspace table       │
-│   • every key and value      │
-│   • client input/output      │
-│     buffers                  │
-│   • replication & AOF buffers│
-└──────────────────────────────┘
+unordered_map<string, RedisObject*> keyspace;
 ```
 
-- **Stack:** the same idea as in Java. While Redis runs a command, that command's temporary variables sit
-  here. None of your data does.
-- **Heap:** the same idea as Java's heap, with one big difference: **there is no garbage collector**. Redis
-  asks an allocator (*jemalloc*) for memory when you write and hands it back itself the moment a key is
-  deleted or expires. (Very large values are freed by a background thread, so the main thread doesn't stall.)
-
-Two facts about the heap drive everything on this page:
-
-- **An allocation is rounded up.** jemalloc hands out memory in fixed size classes (8, 16, 32, 48, 64, 80…
-  bytes). Ask for 13 bytes, you get 16. Millions of tiny allocations waste a lot to rounding, and leave the
-  heap full of small gaps (**fragmentation**).
-- **A pointer is 8 bytes.** Whenever one piece of data refers to another stored elsewhere, it holds its
-  8-byte address. Linked structures are mostly pointers.
-
-## Following one key into the heap
-
-Store one hash:
+(Redis uses its own hash table written in C, not C++'s `unordered_map`, but the idea is the same.)
 
 ```text
-user:42 → { name: "Asha", city: "Pune", plan: "pro" }        actual data: 23 bytes
-```
-
-Here is what Redis places on the heap for it:
-
-```text
-keyspace table (a hash table of all keys)
-[ • | • | ∅ | • | … ]
+keyspace (hash table)
   │
-  ▼
-entry ───────────► key string "user:42"          entry = 3 pointers: key, value, next   24 bytes
-  │                                                key string with small length header  ~16 bytes
-  ▼
-value header (16 bytes)                           same for every value in Redis          16 bytes
-  type: hash · layout: ? · last access · ref count · pointer ─┐
-                                                               ▼
-                                                     the hash itself          ← this part depends on the layout
+  ├── "user:1"      ──► RedisObject ──► String  "Akshat"
+  │
+  ├── "user:2"      ──► RedisObject ──► Hash    { name: Akshat, age: 22 }
+  │
+  ├── "queue:1"     ──► RedisObject ──► List    [ task1, task2 ]
+  │
+  └── "leaderboard" ──► RedisObject ──► Sorted set  { Akshat → 100 }
 ```
 
-The value header carries:
+Reading a key is:
 
-| Field | Holds | Used for |
-| --- | --- | --- |
-| type | string, list, hash, set, sorted set, stream | wrong-type errors |
-| layout (Redis calls it *encoding*) | which structure stores the data | picking the right code for every operation |
-| last access (24 bits) | a timestamp, **or** an access-frequency counter | eviction — see [expiry and eviction](/redis/expiry-eviction) |
-| ref count | how many places point at this value | sharing common small integers instead of copying them |
-| pointer | where the data is (for a small integer, the number itself) | — |
+1. hash the key name `user:1`,
+2. jump to that bucket of the keyspace table,
+3. follow the pointer to its RedisObject,
+4. read the value through the object's pointer.
 
-So the fixed cost is about 56 bytes per key before any data. The interesting question is the last box:
-**how should the hash itself be laid out?**
+That's **O(1) on average**, however many keys there are. This is the same table where TTLs are checked
+and from which eviction samples keys.
 
-## The problems to solve
+## 2. Every value: a fixed header + variable data
 
-Using a textbook structure for every value runs into four problems:
+Every value is wrapped in a small **RedisObject** header:
 
-1. **Pointers outweigh small data.** A three-field hash holds 23 bytes of data, but a hash table needs a
-   pointer per bucket and three pointers per entry.
-2. **Every piece is its own allocation.** Each field and value is a separate small chunk, each rounded up
-   and each adding fragmentation.
-3. **Jumping around memory is slow.** The CPU reads memory in 64-byte lines. Data that sits together is
-   read in one go; following a pointer to somewhere else can cost ~100 ns, against ~1 ns for data already
-   in the CPU cache.
-4. **But flat data is slow when big.** Packing everything into one array fixes 1 to 3, but then finding an
-   element is a scan (O(N)), and inserting in the middle moves every byte after it.
+```c
+typedef struct redisObject {
+    unsigned type:4;      // string, list, hash, set, zset, stream
+    unsigned encoding:4;  // which data structure holds the data
+    unsigned lru:24;      // last access time, or an access-frequency counter
+    int refcount;         // how many places point at this object
+    void *ptr;            // the actual data
+} robj;                   // 16 bytes on a 64-bit machine
+```
 
-Problems 1 to 3 hurt small values; problem 4 hurts big ones. So there isn't one right layout. Here is the
-same hash stored both ways.
+| Field | Used for |
+| --- | --- |
+| type | wrong-type errors (running a list operation on a hash) |
+| encoding | picking the right code — a listpack hash and a hashtable hash are read differently |
+| lru (24 bits) | eviction: least recently or least frequently used — see [expiry and eviction](/redis/expiry-eviction) |
+| refcount | sharing: small integers 0–9999 are created once and shared, not copied |
+| ptr | points at the data (or, for a small integer, *is* the number) |
 
-### Layout A: a real hash table
+So: **the header is the same 16 bytes for every value; the data behind it varies** — a few bytes for a short
+string, megabytes for a big hash.
+
+Adding up one key, `SET user:1 "Akshat"`:
+
+```text
+keyspace entry      key ptr · value ptr · next ptr          24 bytes
+key string          "user:1" + small length header          ~16 bytes
+RedisObject         header (16) + "Akshat" in the same block  ~32 bytes
+                                                     ───────────────────
+                                    about 70 bytes to store 6 bytes of data
+```
+
+That ratio — tens of bytes of bookkeeping per key — is why Redis works so hard on encodings. Multiply it by
+100 million keys.
+
+## 3. Where the memory comes from: three layers
+
+Redis never manages physical RAM itself. There are three layers:
+
+| Layer | Responsibility |
+| --- | --- |
+| **OS** | virtual memory, 4 KB pages, mapping pages to physical RAM |
+| **Allocator (jemalloc)** | splitting big regions into small blocks, size classes, reuse, fragmentation |
+| **Redis** | objects, keyspace table, SDS, listpack, skiplist… inside those blocks |
+
+### The process: stack and heap
+
+Like a Java program, the Redis process has a **stack** and a **heap**:
+
+- **Stack** — local variables of the function running right now. A command's temporary variables live
+  here; none of your data does.
+- **Heap** — everything you store: the keyspace, every key and value, client buffers, the replication and
+  AOF buffers.
+
+The big difference from Java: **there's no garbage collector.** Redis frees memory itself the moment a key
+is deleted or expires (very large values are freed by a background thread, so the main thread doesn't
+stall).
+
+### The allocator: size classes
+
+Redis doesn't ask the OS for a page for every value. It asks **jemalloc**, which takes big regions from the
+OS and serves small blocks out of them.
+
+jemalloc only hands out a fixed set of sizes, called **size classes**: 8, 16, 32, 48, 64, 80, 96, 112, 128,
+160… bytes. Each 4 KB+ region holds blocks of **one** size class:
+
+```text
+region for 16-byte blocks   [16][16][16][16][16][16][16][16] …
+region for 32-byte blocks   [ 32 ][ 32 ][ 32 ][ 32 ] …
+region for 64-byte blocks   [  64  ][  64  ][  64  ] …
+large allocations           [        4 KB, 8 KB, … each its own run of pages        ]
+```
+
+- **Fast:** a request is "take a free block from the right region" — no searching for a gap that fits.
+- **Rounded up:** ask for 13 bytes, get 16; ask for 65, get 80. The difference is wasted.
+- **Less fragmentation** than a general-purpose allocator, because same-sized blocks sit together and a
+  freed block fits the next request of that size exactly.
+
+### Deleting a key doesn't shrink the process
+
+Three keys whose blocks landed in the same page:
+
+```text
+page                           after deleting user:2
+┌──────────────┐              ┌──────────────┐
+│ user:1 data  │              │ user:1 data  │
+├──────────────┤              ├──────────────┤
+│ user:2 data  │      ──►     │  free block  │   free for jemalloc to reuse,
+├──────────────┤              ├──────────────┤   but the page is still in use,
+│ user:3 data  │              │ user:3 data  │   so the OS can't take it back
+└──────────────┘              └──────────────┘
+```
+
+jemalloc can return a page to the OS only when **every** block on it is free. So after deleting half your
+keys:
+
+- **used memory** (what Redis has allocated) drops by half;
+- **RSS** (the RAM the OS sees the process holding) may stay close to where it was — the pages are full of
+  holes.
+
+The ratio RSS ÷ used memory is the **fragmentation ratio**. Around 1.0–1.5 is normal; well above that,
+much of the RAM is holes. The freed blocks are still reused for new writes, so memory doesn't keep
+growing — it just doesn't come back. Fixes: **active defragmentation** (Redis moves values into fewer pages
+in the background, a little at a time) or a restart.
+
+## 4. The core idea: compact for small, real structures for big
+
+Now the encodings. Take one small hash, 23 bytes of data:
+
+```text
+user:42 → { name: "Asha", city: "Pune", plan: "pro" }
+```
+
+**As a real hash table:**
 
 ```text
 bucket array (one 8-byte pointer per slot)
 [  •  |  •  |  ∅  |  •  ]                                     4 × 8  = 32 bytes
    │     │           │
    ▼     ▼           ▼
- entry  entry       entry     each entry = 3 pointers:          3 × 24 = 72 bytes
- key•val•next ...             → its field, → its value, → next entry in the same slot
+ entry  entry       entry     each entry = 3 pointers           3 × 24 = 72 bytes
    │    │
    ▼    ▼
- "name" "Asha"  "city" "Pune"  "plan" "pro"
-  each string is its own small allocation with a header      6 × ~10 = ~64 bytes
-+ the table's own bookkeeping struct                                   ~50 bytes
-                                                              ───────────────────
-                                                     total ≈ 200+ bytes for 23 bytes of data
+ "name" "Asha"  "city" "Pune"  "plan" "pro"   6 separate blocks  6 × 16 = ~96 bytes
++ the table's own struct                                               ~50 bytes
+                                                     total ≈ 250 bytes for 23 bytes of data
 ```
 
-What you get for that memory: finding `city` is one hash computation and a jump, O(1) whether the hash has 3
-fields or 3 million.
-
-### Layout B: one packed block
-
-The same hash written back to back into **one** allocation:
+**Packed into one block (a listpack):**
 
 ```text
-[ size | count=6 | 4 name | 4 Asha | 4 city | 4 Pune | 4 plan | 3 pro | end ]
-  └──── 7 bytes ───┘ └───── each entry: length + bytes + 1 byte to walk back ─────┘
-                                                              total ≈ 42 bytes
+[ total bytes | count | name | Asha | city | Pune | plan | pro | end ]     ≈ 42 bytes, one allocation
 ```
-
-No pointers, one allocation, and it fits in one CPU cache line. Each entry carries its own length, so Redis
-can step from one entry to the next. Redis calls this layout a **listpack**.
-
-What it costs: to find `city`, Redis starts at the front and compares each field in turn, a linear scan.
-
-### Which one wins?
 
 | | Hash table | Packed block |
 | --- | --- | --- |
-| memory for this 3-field hash | ≈ 200+ bytes | ≈ 42 bytes |
-| find a field when the hash has 3 fields | one jump | 3 comparisons, effectively the same speed |
-| find a field when the hash has 100,000 fields | one jump | up to 100,000 comparisons, **far too slow** |
+| memory | ≈ 250 bytes, 10 allocations | ≈ 42 bytes, 1 allocation |
+| find a field, 3 fields | one jump | 3 comparisons — just as fast |
+| find a field, 100,000 fields | one jump | up to 100,000 comparisons — **too slow** |
 
-For **small** values the packed block wins outright: about 5× smaller, and scanning a few neighbouring
-entries is as fast as a hash lookup because the CPU loads them all at once. For **big** values the scan
-becomes the bottleneck and the hash table wins.
+Three things make the packed block win for small values:
 
-Most keys in real systems are small (a profile with 10 fields, a post with 20 tags), so across millions of
-keys the saving is large.
+- **No pointers** — 8 bytes each, and a hash table is mostly pointers.
+- **One allocation** — no rounding waste on 10 tiny blocks.
+- **Cache locality** — the CPU reads memory in 64-byte lines. The whole block arrives in one or two reads,
+  while each pointer jump in a hash table can be a cache miss (~100 ns vs ~1 ns).
 
-## The solution: start packed, switch when it grows
+And one thing makes it lose for big values: **search is a linear scan**, and inserting in the middle moves
+every byte after it.
 
-So Redis stores each new collection in the **compact** layout, and **automatically rebuilds it** in the
-big layout the moment it crosses a size limit: by default more than 128 elements, or any single value longer
-than 64 bytes. From then on, lookups stay fast at any size.
+So Redis **starts every collection packed, and converts it to the real structure once it crosses a
+limit** (by default 128 elements, or any element over 64 bytes). Redis documents savings of up to 10× for
+small collections. Most real keys are small — a profile with 10 fields, a post with 20 tags — so across
+millions of keys the saving is huge.
 
-Why some types have **three** layouts instead of two: a few types have a special case cheaper than even the
-packed block, or need something more than a plain hash table when big.
+Now each encoding, one by one.
 
-- **Sets of only integers** (user ids, for example) get an even cheaper first layout: a sorted array of
-  plain numbers with no strings at all. A set goes *integers array → packed block → hash table*.
-- **Strings** have three: a whole number is stored inside the value's header itself, short text goes in the
-  same allocation as the header, and long text gets its own allocation.
-- **Sorted sets**, when big, need **two** structures at once: one for "score of X" and one for keeping
-  everything in order (explained [below](#sorted-sets-two-structures-at-once)).
-- **Lists**, when big, become a chain of packed blocks rather than one giant block.
+## 5. SDS: how strings are stored
 
-The full picture, with the default limits:
+Every string in Redis — keys, string values, hash fields — is an **SDS** (Simple Dynamic String), not a
+plain C string.
 
-| Type | Small layout | Big layout | Switches when (defaults) |
-| --- | --- | --- | --- |
-| String | integer, or short string in one allocation | separate string allocation | not an integer, or longer than 44 bytes |
-| List | listpack | quicklist | outgrows one 8 KB block |
-| Hash | listpack | hashtable | more than 128 fields, or any value over 64 bytes |
-| Set | intset (integers only) → listpack | hashtable | a non-integer member / more than 512 integers / more than 128 members / a member over 64 bytes |
-| Sorted set | listpack | skiplist + hashtable | more than 128 members, or a member over 64 bytes |
+**The problem with C strings:**
 
-The limits are configurable. Try it: pick a type, drag the sliders to grow the key, and watch the layout change. Then shrink it again.
+```text
+'A' 'k' 's' 'h' 'a' 't' '\0'
+```
 
-<EncodingDemo />
+- Finding the length means scanning to the `\0`: O(N).
+- The data can't contain a zero byte, so no images or binary data.
+- Every append needs a new allocation and a copy.
 
-### The disadvantages
+**SDS** puts a small header in front:
 
-- **Compact layouts are O(N) inside.** Finding a field in a listpack is a scan; inserting in the middle
-  moves the bytes after it. That's why the thresholds are small — at 128 elements a scan is still trivial.
-  Raising them to thousands to save memory makes every operation on those keys slow, and nothing in the
-  slow-command log points at it, because no single call looks expensive.
-- **One write can multiply a key's memory.** Add a 65-byte value to a small hash, and the whole key is
-  rebuilt as a hash table — several times bigger — in that one command.
-- **The switch is one-way** for hashes, sets and sorted sets. Delete back down to 3 elements and the key
-  stays a hash table. Switching back would need care to avoid flipping back and forth at the boundary, and
-  is rarely worth it. (Lists do convert back, once they shrink to half a block. A restart also rebuilds
-  every key in the layout that fits its current size.)
+```text
+┌─────────┬───────────┬──────────────────────┐
+│ len = 6 │ alloc = 8 │ A k s h a t \0  _    │
+└─────────┴───────────┴──────────────────────┘
+```
 
-## Strings: a length-prefixed buffer
+- Length is read from the header: **O(1)**.
+- **Binary-safe**: the length says where the string ends, so zero bytes inside are fine.
+- **Cheap appends**: there's usually spare capacity. When there isn't, capacity is doubled (up to 1 MB,
+  then grown 1 MB at a time), so repeated appends are cheap on average.
+- The header itself is 3, 5, 9 or 17 bytes, depending on how long the string is — short strings get a tiny
+  header.
 
-A plain C string is a bad fit: finding its length means scanning for a zero byte, it can't contain a zero
-byte (so no binary data), and every append needs a new allocation.
+**A string value picks one of three layouts:**
 
-Redis strings carry a small header with their **length** and **allocated capacity**:
-
-- length is known instantly, and the content may contain any bytes — images, serialized objects;
-- appends usually fit in spare capacity; when they don't, capacity is doubled (up to 1 MB, then grown 1 MB
-  at a time), so repeated appends are cheap on average.
-
-On top of that, a string value picks one of three layouts:
-
-| Layout | When | Why |
+| Layout | When | Memory |
 | --- | --- | --- |
-| **integer** | the value is a whole number that fits in 64 bits | stored inside the header's pointer field — no separate allocation at all |
-| **embedded** | up to 44 bytes | header and bytes in **one** 64-byte allocation: one allocation, one free, one cache line |
-| **raw** | longer, or an embedded string that was modified | header and bytes allocated separately |
+| **int** | a whole number that fits in 64 bits | stored inside the RedisObject's pointer field — no extra allocation |
+| **embstr** | text up to 44 bytes | RedisObject + SDS in **one** 64-byte block |
+| **raw** | longer, or an embstr that was modified | RedisObject and SDS as two separate blocks |
 
-Why exactly 44: 16 bytes of value header + 3 bytes of string header + 44 bytes + 1 terminating byte = 64,
-the allocator's size class.
+Why exactly 44: 16 bytes of RedisObject + 3 bytes of SDS header + 44 bytes + 1 `\0` = 64, a jemalloc size
+class.
 
-## Listpack: a closer look at the packed block
+## 6. Listpack: the compact block
 
-The packed block from the start of this page, in a little more detail:
-
-```text
-[ total bytes | element count | entry | entry | entry | … | end marker ]
-  entry = [ encoding + data | this entry's own length ]
-```
-
-Each entry stores its **own** length at its end, so the block can be walked forwards (read each entry's
-header) or backwards (read the length just before). Small integers take one or two bytes.
-
-**Why it replaced the older ziplist (Redis 7.0).** In a ziplist each entry stored the length of the
-**previous** entry — in 1 byte if that was under 254 bytes, else 5. Growing one entry past 253 bytes could
-force the next entry's length field to grow from 1 to 5 bytes, pushing *that* entry past 254, and so on
-down the block — a **cascading update**: one write, many reallocations. A listpack entry depends only on
-itself, so the cascade can't happen.
-
-## Lists: a chain of small blocks
-
-A big list can't be one listpack — inserting at the head would move megabytes. A classic linked list
-would cost two pointers per item. The **quicklist** sits in between: a **doubly linked list of listpack
-blocks**, each about 8 KB.
-
-- Pushing or popping at either end touches only the first or last block.
-- The middle of a long queue is rarely touched, so those blocks can optionally be **compressed**, keeping
-  just the ends uncompressed.
-
-A small list (one block's worth) is a single listpack; it becomes a quicklist only when it outgrows one block.
-
-## Sets: intset, listpack, hash table
-
-- **intset** — if every member is an integer: a **sorted array**, binary-searched, using the narrowest
-  integer width (16, 32 or 64 bits) that fits all members. A set of user ids costs a few bytes per member.
-- **listpack** (since 7.2) — small sets with non-integer members.
-- **hashtable** — beyond the thresholds; each member is a key with no value.
-
-## Sorted sets: two structures at once
-
-A small sorted set is a listpack of `member, score` pairs kept in score order. A big one keeps **two
-structures over the same member strings**:
-
-- a **hash table**, member → score, for "what's ravi's score?" and "is ravi in it?" in O(1);
-- a **skiplist** ordered by (score, member), for ranks, ranges and top-N in O(log N).
-
-Neither alone is enough: a skiplist can find a member *by name* only by scanning, and a hash table has no
-order. Every update changes both — which is why sorted sets are the most memory-hungry type.
-
-### Why a skiplist and not a balanced tree
-
-A skiplist is a sorted linked list with **express lanes** stacked above it. Each element is given a random
-height; higher lanes skip over many elements, so a search drops down lane by lane and finds its target in
-O(log N) on average.
+Used for **small** hashes, lists, sets and sorted sets. All elements are written back to back in one
+allocation:
 
 ```text
-L3  head ─────────────────────────────▶ 870 ───────────────────▶ nil
-L2  head ────────────▶ 610 ───────────▶ 870 ───────────────────▶ nil
-L1  head ──▶ 400 ────▶ 610 ──▶ 700 ───▶ 870 ───────▶ 980 ──────▶ nil
-L0  head ──▶ 400 ─▶ 550 ─▶ 610 ─▶ 700 ─▶ 870 ─▶ 920 ─▶ 980 ─▶ nil
+┌─────────────┬───────────────┬───────┬───────┬───────┬─────┬────────────┐
+│ total bytes │ element count │ entry │ entry │ entry │  …  │ end (0xFF) │
+└─────────────┴───────────────┴───────┴───────┴───────┴─────┴────────────┘
+
+entry = ┌──────────────────┬──────┬──────────────────────┐
+        │ encoding + length │ data │ back-length (1–5 B)  │
+        └──────────────────┴──────┴──────────────────────┘
 ```
 
-- **Ranges are natural:** find the start, then walk the bottom lane.
-- **Ranks are cheap:** each link also records how many elements it skips, so adding them up on the way down
-  gives a member's position — something a plain balanced tree can't do without extra bookkeeping.
-- **No rebalancing:** inserting is "pick a random height, splice in". The code is short and hard to get wrong.
+- **Walking forward:** read an entry's encoding byte to know its size, skip to the next.
+- **Walking backward:** the *back-length* at the end of each entry says how big it was, so Redis can step
+  back from the end — needed for "last element" operations.
+- **Small integers are tiny:** a number 0–127 takes 1 byte plus its back-length.
 
-## The keyspace itself: growing without stopping
+**Benefits:** no pointers, one allocation, cache-friendly.
+**Cost:** search is O(N); inserting or deleting in the middle moves all later bytes (a `memmove`), and the
+block may be reallocated.
 
-The keyspace is a hash table too, as are big hashes and sets. A hash table must **resize** as it fills. The
-classic way — allocate a table twice the size and move every entry at once — would freeze the one thread for
-seconds with tens of millions of keys.
+**Why it replaced the ziplist (Redis 7.0).** In the older ziplist, each entry stored the length of the
+**previous** entry — 1 byte if that was under 254 bytes, else 5. Growing one entry past 253 bytes forced
+the next entry's length field from 1 to 5 bytes, which could push *that* entry past 254, and so on down the
+block — a **cascading update**: one write, many reallocations. A listpack entry stores only its **own**
+length, so one change can never ripple.
 
-Redis resizes **incrementally**, keeping two tables while it moves entries a little at a time:
+## 7. Hashtable: when collections get big
+
+Big hashes and sets — and the keyspace itself — use a hash table with chaining:
+
+```text
+bucket array
+  0 ─► ∅
+  1 ─► [name │ Akshat │ next ─]──► [plan │ pro │ ∅]      two fields landed in the same bucket
+  2 ─► [age  │ 22     │ ∅]
+  3 ─► ∅
+```
+
+- **Lookup O(1) on average** at any size.
+- **Cost:** pointers and a separate allocation per entry — about 24 bytes of entry plus the field and
+  value blocks.
+
+### Growing without stopping: incremental rehashing
+
+A hash table must **resize** as it fills. The textbook way — allocate a table twice as big and move every
+entry at once — would freeze the single thread for seconds with tens of millions of keys. Redis moves
+entries a little at a time, keeping both tables live:
 
 <Flow title="Growing a table from 4 M to 8 M buckets">
   <Step actor="Table" title="Trigger">
@@ -326,14 +338,138 @@ Redis resizes **incrementally**, keeping two tables while it moves entries a lit
   </Step>
 </Flow>
 
-The cost of a resize becomes a tiny extra on many operations instead of one long pause. Tables shrink
-the same way when they become mostly empty.
+The resize becomes a tiny extra cost on many operations instead of one long pause. Tables shrink the same
+way when mostly empty.
+
+## 8. Quicklist: how lists are stored
+
+A list needs cheap push and pop at **both ends**. Neither textbook option fits:
+
+- **One giant array** (one listpack): pushing at the head moves every byte — megabytes for a long queue.
+- **A linked list**: two 8-byte pointers per element plus an allocation each — more overhead than the data.
+
+A **quicklist** is the middle ground: a **doubly linked list of listpacks**, each about 8 KB.
+
+```text
+        ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
+head ─► │ listpack    │ ◄─► │ listpack    │ ◄─► │ listpack    │ ◄─ tail
+        │ A · B · C   │     │ D · E · F   │     │ G · H · I   │
+        └─────────────┘     └─────────────┘     └─────────────┘
+          ~8 KB              (can be compressed)     ~8 KB
+```
+
+- **Push or pop at an end** touches only the first or last block: O(1).
+- **Few pointers:** two per 8 KB block instead of two per element.
+- **Compression:** the middle of a long queue is rarely touched, so those blocks can optionally be
+  compressed (LZF), keeping the ends uncompressed.
+
+A small list is just one listpack; it becomes a quicklist only when it outgrows one block, and converts back
+once it shrinks to half a block (the gap stops it flipping back and forth at the edge).
+
+## 9. Intset: sets of integers
+
+A set whose members are **all integers** — user ids, product ids — is stored as a **sorted array of plain
+numbers**:
+
+```text
+┌──────────────────────┬──────────┬────┬────┬────┬────┐
+│ width = 16-bit each  │ count = 4│ 10 │ 20 │ 30 │ 40 │
+└──────────────────────┴──────────┴────┴────┴────┴────┘
+```
+
+- **Membership is a binary search:** O(log N).
+- **Tiny:** 2, 4 or 8 bytes per member — no strings, no pointers.
+- **Width upgrades automatically:** all members use the narrowest width (16, 32 or 64 bits) that fits the
+  largest. Adding 100000 to a set of small numbers rewrites every member as 32-bit. It never downgrades.
+
+Adding a non-integer member converts it to a listpack (if small) or a hashtable; more than 512 integers
+converts it to a hashtable.
+
+## 10. Skiplist + hashtable: sorted sets
+
+A sorted set must answer four different questions quickly:
+
+- what is **Akshat's score**? — by member
+- is Akshat **in** it? — by member
+- who is in the **top 10**, or **between scores 80 and 100**? — by order
+- what is Akshat's **rank**? — by order
+
+No single structure does both "by member" and "by order" well. So a big sorted set keeps **two structures
+over the same member strings**:
+
+```text
+hashtable  (member → score)           skiplist  (ordered by score)
+┌──────────────────┐                  80 ──► 100 ──► 120 …
+│ Akshat → 100     │                  Rahul  Akshat  Meera
+│ Rahul  → 80      │
+│ Meera  → 120     │
+└──────────────────┘
+O(1) score / membership               O(log N) insert, delete, rank, range
+```
+
+Every update changes both — which is why sorted sets are the most memory-hungry type. Small sorted sets
+skip all this and use one listpack of `member, score` pairs kept in score order.
+
+### Why a skiplist and not a balanced tree
+
+A skiplist is a sorted linked list with **express lanes** stacked above it. Each element gets a random
+height; higher lanes skip over many elements, so a search drops down lane by lane and finds its target in
+O(log N) on average.
+
+```text
+L3  head ─────────────────────────────▶ 870 ───────────────────▶ nil
+L2  head ────────────▶ 610 ───────────▶ 870 ───────────────────▶ nil
+L1  head ──▶ 400 ────▶ 610 ──▶ 700 ───▶ 870 ───────▶ 980 ──────▶ nil
+L0  head ──▶ 400 ─▶ 550 ─▶ 610 ─▶ 700 ─▶ 870 ─▶ 920 ─▶ 980 ─▶ nil
+```
+
+- **Ranges are natural:** find the start, then walk the bottom lane.
+- **Ranks are cheap:** each link also records how many elements it skips, so adding them up on the way down
+  gives a member's position.
+- **No rebalancing:** inserting is "pick a random height, splice in". The code is short and hard to get wrong.
+
+## 11. Automatic conversion
+
+| Type | Small encoding | Big encoding | Converts when (defaults) |
+| --- | --- | --- | --- |
+| String | int / embstr | raw | not an integer and longer than 44 bytes, or modified |
+| List | listpack | quicklist | outgrows one 8 KB block |
+| Hash | listpack | hashtable | more than 128 fields, or any value over 64 bytes |
+| Set | intset → listpack | hashtable | a non-integer member / more than 512 integers / more than 128 members / a member over 64 bytes |
+| Sorted set | listpack | skiplist + hashtable | more than 128 members, or a member over 64 bytes |
+
+The limits are configurable. Try it: pick a type, drag the sliders to grow the key, and watch the encoding
+change. Then shrink it again.
+
+<EncodingDemo />
+
+### The disadvantages
+
+- **Compact encodings are O(N) inside.** That's why the limits are small — at 128 elements a scan is still
+  trivial. Raising them to thousands to save memory makes every operation on those keys slow, and nothing
+  in the slow log points at it, because no single call looks expensive.
+- **One write can multiply a key's memory.** Add a 65-byte value to a small hash and the whole key is
+  rebuilt as a hash table — several times bigger — in that one command.
+- **The switch is one-way** for hashes, sets and sorted sets. Delete back down to 3 elements and the key
+  stays a hash table. (Lists do convert back. A restart also rebuilds every key in the encoding that fits
+  its current size.)
+
+## Summary
+
+| Structure | Used for | Main operation cost |
+| --- | --- | --- |
+| SDS | every string | length O(1), append amortised O(1) |
+| Listpack | small hashes, lists, sets, sorted sets | search O(N), tiny memory |
+| Hashtable | keyspace, big hashes and sets | lookup O(1) average |
+| Quicklist | lists | push/pop at ends O(1) |
+| Intset | small integer-only sets | membership O(log N) |
+| Skiplist + hashtable | big sorted sets | score lookup O(1), rank/range O(log N) |
 
 ## Where it goes wrong
 
 | What happens | Why | You see | Protection |
 | --- | --- | --- | --- |
-| **Slow commands after "memory tuning"** | thresholds raised to thousands, so every operation scans a big flat block | CPU up, latency up, nothing obvious in the slow log | keep thresholds in the hundreds; measure before changing |
+| **Slow commands after "memory tuning"** | limits raised to thousands, so every operation scans a big flat block | CPU up, latency up, nothing obvious in the slow log | keep limits in the hundreds; measure before changing |
 | **One key's memory jumps several-fold** | a single long value pushed it over the 64-byte limit | memory graph steps up after a deploy | keep long blobs out of small hashes; give them their own key |
-| **Memory doesn't come back after deletes** | the switch to the big layout is one-way | a hash table holding a few fields | rewrite the key; or restart |
-| **Memory spike during snapshots** | writes (and resizes) during a fork duplicate pages | resident memory climbs while a snapshot runs | keep RAM headroom |
+| **Memory doesn't come back after deletes** | freed blocks are scattered across pages the allocator can't release; big encodings don't shrink back | RSS far above used memory; fragmentation ratio > 1.5 | active defragmentation; or restart (a replica first) |
+| **Memory spike during snapshots** | writes (and resizes) during a fork duplicate pages | RSS climbs while a snapshot runs | keep RAM headroom |

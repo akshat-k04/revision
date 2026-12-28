@@ -290,6 +290,23 @@ OBJECT ENCODING bigz                   # skiplist
 OBJECT ENCODING bigq                   # quicklist
 ```
 
+**Memory: used vs RSS, and fragmentation:**
+
+```text
+MEMORY USAGE user:1                    # bytes for one key, header and keyspace entry included
+INFO memory                            # used_memory vs used_memory_rss, mem_fragmentation_ratio
+MEMORY STATS                           # breakdown: dataset, overhead, keys count
+MEMORY MALLOC-STATS                    # jemalloc's own view: size classes and pages
+```
+
+Load 200k keys, note `used_memory` and `used_memory_rss`, delete every other key, and look again:
+used memory halves, RSS barely moves, and the fragmentation ratio climbs.
+
+```bash
+$ seq 1 200000 | awk '{print "SET k" $1 " value-" $1}' | docker exec -i redis redis-cli --pipe
+$ seq 1 2 200000 | awk '{print "DEL k" $1}' | docker exec -i redis redis-cli --pipe
+```
+
 ## 4. Expiry and eviction
 
 ### TTLs
