@@ -1,0 +1,21 @@
+---
+title: When should a lock live in etcd or ZooKeeper instead of Redis?
+order: 3
+---
+
+Redis is already there and fast. What do consensus systems give you that Redis doesn't?
+
+<Crux label="Answer">
+**Agreement that survives failures.** etcd and ZooKeeper replicate every write to a majority **before**
+acknowledging it (Raft / Zab), so a lock acquired there can't be lost by a failover. They tie locks to **sessions**
+with heartbeats, and they hand out ever-increasing **revision numbers** that work directly as fencing tokens.
+
+Redis replicates asynchronously, so an acknowledged lock can vanish on failover; Redlock reduces that but still
+rests on timing assumptions.
+
+Rule:
+
+- **Efficiency** (skip duplicate work; occasional overlap is fine) → Redis.
+- **Correctness** (overlap corrupts data) → a consensus system, **plus** fencing or idempotency at the resource —
+  because a paused client can still act on an expired lease in any system.
+</Crux>

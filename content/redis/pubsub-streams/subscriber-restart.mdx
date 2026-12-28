@@ -1,17 +1,16 @@
 ---
-title: A Pub/Sub subscriber restarts for 5 seconds. What does it get when it's back?
+title: A subscriber restarted for 10 seconds. What did it miss, and can it catch up?
 order: 1
 ---
 
-A notifier service subscribes to `orders.created`. It's redeployed; during the 5 s gap 200 orders are
-published.
+A service subscribes to an "order-events" pub/sub channel. It was redeployed and was disconnected for 10 seconds.
 
 <Crux label="Answer">
-Nothing from those 5 seconds. `PUBLISH` delivers only to connections subscribed at that instant —
-during the gap it returned `0` and the messages were discarded. Redis never stored them, so there's
-nothing to replay and no error anywhere.
+**It missed every message published in those 10 seconds, and it can't catch up.** Pub/sub stores nothing: a
+publish is pushed to the connections subscribed *at that instant* and then forgotten. The publisher even got a
+reply saying how many subscribers received each message — a lower number during the gap — but nobody acted on it.
 
-If missing a message matters, use a **Stream** with a consumer group: entries are stored, the group
-remembers the last delivered ID, and the restarted worker picks up exactly where it stopped (reading
-its own pending entries first with ID `0`).
+If the events matter, they belong in a **stream**: the service's consumer group keeps its position, so after the
+restart it reads everything appended while it was away, and anything it had taken but not acknowledged is still in
+its pending list.
 </Crux>

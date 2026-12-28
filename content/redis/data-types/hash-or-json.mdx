@@ -1,0 +1,24 @@
+---
+title: Should a user object be a hash or one JSON string?
+order: 2
+---
+
+Your service caches user profiles. Both a hash with one field per attribute and a single JSON string
+work. Which, and when?
+
+<Crux label="Answer">
+Decide by **how the object is accessed**:
+
+| | Hash | JSON string |
+| --- | --- | --- |
+| change one field | one small request, nothing else touched | read whole value, change, write whole value — races with other writers |
+| counter inside the object | atomic increment of that field | impossible without a read-modify-write |
+| read two fields of twenty | fetch just those two | fetch everything |
+| nested data (address object, list of roles) | not possible — fields are flat strings | natural |
+| always read and written as a whole | fine | simplest, and one value to serialize |
+| memory for small objects | very compact (one packed block) | compact too |
+
+Rule: **hash for objects that are updated piece by piece or contain counters; string for immutable
+snapshots** (cached API responses, rendered fragments). If you need nesting *and* partial updates, that's
+what Redis 8's JSON type is for.
+</Crux>

@@ -1,18 +1,18 @@
 ---
-title: Why is running two Sentinels worse than running three?
+title: Why not just run two Sentinels, one next to each server?
 order: 1
 ---
 
-Budget is tight. One master, one replica, and a Sentinel next to each — two Sentinels, quorum 1. The
-master's box dies. What happens?
+One primary, one replica, and a Sentinel on each machine. Seems symmetrical. What's wrong with it?
 
 <Crux label="Answer">
-Nothing. The surviving Sentinel marks the master SDOWN, and with quorum 1 even ODOWN — detection works.
-But starting a failover needs a **majority of all Sentinels** to elect a leader. With two Sentinels the
-majority is 2, and only one is alive. No leader, no promotion; the replica sits idle.
+Failover needs votes from a **majority of all Sentinels** — with two, that's both. When the primary's machine
+dies, its Sentinel dies too, and the survivor is 1 of 2. It can see the primary is down, but it can never be
+elected to fail over. You've built detection without action.
 
-The same rule protects you the other way: if the two Sentinels were merely **partitioned** from each other,
-each side would otherwise promote its own master.
+It's also on the same machines as the data, so a network split between them gives each side one Sentinel
+and nobody a majority.
 
-Three Sentinels on three independent hosts survive the loss of any one. Quorum can stay 2.
+Use three Sentinels, with the third on a machine independent of both Redis servers (an app server is fine).
+Then losing any one machine leaves 2 of 3.
 </Crux>

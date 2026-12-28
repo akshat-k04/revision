@@ -1,0 +1,18 @@
+---
+title: If Redis is single-threaded, why run it on an 8-core machine?
+order: 1
+---
+
+One thread executes commands. Are the other seven cores wasted?
+
+<Crux label="Answer">
+Not entirely — Redis has other threads and processes, they just never touch the data directly:
+
+- **I/O threads** (if enabled) do socket reads, parsing and writes on other cores.
+- **Background threads** free big values and flush files to disk.
+- **The forked child** writing a snapshot runs on its own core, often for minutes.
+- **The OS** spends real CPU on the network stack itself.
+
+But command execution is one core. To use all eight for commands you run several Redis processes — one
+per core, each holding part of the data — which is what a cluster does on one machine or many.
+</Crux>

@@ -1,0 +1,21 @@
+---
+title: A user updates their profile and the page still shows the old name. Why?
+order: 1
+---
+
+The service writes to the primary and, to spread load, reads from replicas. Right after an update, the user
+sometimes sees the old value — then, a second later, the new one.
+
+<Crux label="Answer">
+Replication is **asynchronous**. The primary answered "OK" before the replica received the change; the read
+that followed went to a replica that was a few milliseconds behind.
+
+Nothing is broken — that's the contract of replica reads. The fixes:
+
+- send reads that must see the caller's own writes (the profile page right after saving) to the **primary**;
+- or route a user to the primary for a short time after they write;
+- keep replica reads for data where a little staleness is harmless (product listings, counters).
+
+"Wait for N replicas" after the write would also work, but it adds latency to every write and still isn't a
+guarantee if a replica is slow.
+</Crux>

@@ -1,23 +1,19 @@
 ---
-title: Adding shards didn't help — one shard is still at 100% CPU. Why?
+title: One node in the cluster is at 100% CPU and the rest are idle. Why doesn't adding nodes help?
 order: 3
 ---
 
-A 6-shard Redis Cluster serves a flash sale. One master is pegged; the rest are at 20%. You add three
-more shards; nothing changes.
+A flash sale makes one product page extremely popular. The cluster has 6 primaries; one is saturated.
 
 <Crux label="Answer">
-It's a **hot key**. A key hashes to exactly one slot, and a slot belongs to exactly one master, so all
-traffic for `sale:sku:777` lands on one node no matter how many shards exist. Resharding moves slots,
-not the load inside a single key.
+A key lives in exactly one slot, and a slot belongs to exactly one node. All traffic for that **one key** lands on
+that **one node**, however many nodes you add — the cluster spreads **keys**, not the load of a single key.
+(Read replicas can help only if clients read from them and can accept slightly stale data.)
 
-Fixes, best first:
+Fixes, in order of reach:
 
-- an **in-process L1 cache** for that key for a second or two — thousands of Redis reads become one
-  per app instance per second;
-- **replicate the key** under several names in different slots (`sale:sku:777:0` … `:7`), read a random
-  copy, write all of them;
-- read from **replicas** for that key, if slightly stale reads are acceptable.
-
-Find it with `redis-cli --hotkeys` (needs an LFU eviction policy) or by sampling commands.
+1. **Local cache in each app instance** for a second or two — most requests never reach Redis.
+2. **Copies of the key** with suffixes, which hash to different slots and nodes; readers pick one at random, writers
+   update or delete all of them.
+3. Reduce the value's size, so each read costs less network and CPU on that node.
 </Crux>

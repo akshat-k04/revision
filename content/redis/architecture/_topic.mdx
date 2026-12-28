@@ -1,0 +1,219 @@
+---
+title: Redis in One Picture
+slug: architecture
+part: basics
+order: 1
+itemsLabel: Questions
+oneLiner: "A network side that juggles thousands of sockets, one thread that runs every command, and helpers that keep slow work off that thread."
+---
+
+## The problem Redis solves
+
+A service reads from a relational database. A product page needs the product, its price, its stock and
+the user's cart — four queries, each a few milliseconds, each going through a query planner, locks and
+disk pages. At 50,000 requests a second the database becomes the bottleneck, mostly re-reading data that
+barely changed.
+
+The fix is to keep the hot data **in RAM**, behind a simple **key → value** lookup. Reading RAM takes
+nanoseconds; the cost of a request becomes almost entirely the network round trip. That is the core of
+Redis: **an in-memory key → value server**.
+
+Two decisions shape everything else:
+
+- **Values are data structures, not blobs.** A key can hold a list, a hash, a set, a sorted set… and the
+  server performs the operation (add to a list, increment a field) itself. Clients don't download a value,
+  change it and upload it back — which would be slow and race-prone.
+- **One thread executes every command.** No locks anywhere, and every command is atomic.
+
+The rest of this page is what had to be built around those two decisions.
+
+## The whole server in one picture
+
+A Redis server has three sides. Click any box for what it is, why it exists and what breaks there. Then
+press **follow a write** to walk one request through it, and flip **I/O threads** to see which steps move
+to other cores.
+
+<RedisArchitecture />
+
+| Side | Its job | Threads |
+| --- | --- | --- |
+| **Network side** | accept connections, read requests, send replies | the main thread; optionally I/O threads |
+| **Execution side** | run commands against the data, enforce the memory limit, expire keys, copy writes outwards | **exactly one** — the main thread |
+| **Background** | slow work with no effect on the data's correctness: freeing memory, flushing files, snapshots | a few helper threads, a forked child process, other servers |
+
+The rule that ties it together: **only the main thread ever reads or changes the data.** Everything else
+either feeds it commands, or takes work off its hands.
+
+## Network side: one thread, thousands of sockets
+
+### The problem
+
+Redis may have 10,000 clients connected, most of them idle at any instant. The classic server design
+gives each connection its own thread, which blocks waiting for that client's next request.
+
+- 10,000 threads means 10,000 stacks of memory.
+- The OS constantly switches between them, and each switch evicts CPU caches.
+- Every thread could touch shared data, so every data structure would need locks.
+
+### The solution: I/O multiplexing
+
+The kernel offers a facility (`epoll` on Linux, `kqueue` on macOS/BSD) that watches many sockets at once.
+Redis asks it one question — *which of my sockets are ready?* — and gets back exactly those. It handles
+them, then asks again. One thread, no idle waiting on any single client.
+
+Each client gets a small record with two buffers:
+
+- **Query buffer** — request bytes pile up here until a whole command has arrived. A network read can
+  return half a command, or three commands at once; the buffer hides that.
+- **Output buffer** — replies wait here until the socket can accept them. A client that reads slowly
+  doesn't block Redis; its buffer just holds the reply.
+
+The wire format (called RESP) is deliberately simple — a command is a list of strings with their lengths
+up front — so parsing costs almost nothing.
+
+### The disadvantage: slow readers grow buffers
+
+Redis never blocks on a slow client — but the client's **output buffer** grows instead. A replica or a
+subscriber that can't keep up could push it to gigabytes. So each class of client (normal, replica,
+subscriber) has an output-buffer limit; pass it and Redis **disconnects** that client. Protecting the
+server costs that client its connection.
+
+### The added complexity: I/O threads
+
+At very high request rates, profiling shows the main thread spending most of its time in system calls
+that read and write sockets, not in running commands. Since Redis 6, **I/O threads** can take that work:
+they read and parse requests, and write replies, on other cores. (Redis 8 reworked them so each I/O
+thread owns a set of connections.)
+
+What they don't change: **commands still execute on the one main thread.** I/O threads raise throughput
+when the network is the bottleneck. They do nothing for a slow command, and they burn extra CPU, so they
+are off by default.
+
+## Execution side: why one thread
+
+### The problem with many threads
+
+If several threads ran commands, two of them could change the same list at the same time. Every list,
+hash and set would need a lock, every command would pay for locking, and getting it right across dozens
+of data structures is where most concurrency bugs come from. Locks also make operations that touch
+several things at once (move an item from one list to another) hard to make atomic.
+
+### The solution: one thread, one command at a time
+
+The main thread runs a loop:
+
+<Flow title="One turn of the event loop">
+  <Step actor="Main thread" title="Wait for ready sockets or the next timer">
+    One call into the multiplexer. If nothing is ready it sleeps here — an idle Redis uses no CPU.
+  </Step>
+  <Step actor="Main thread" title="Read and parse what arrived">
+    For each ready socket, read into its query buffer and cut out complete commands. (With I/O threads on,
+    they do this part.)
+  </Step>
+  <Step actor="Main thread" title="Execute each complete command, start to finish">
+    Look up the key, check the memory limit, change the data, queue the reply. Nothing else runs in between.
+    <Breaks>A command that does a lot of work — deleting a key with 10 million elements, listing every key — holds the thread for its whole duration. Every other client waits, including health checks.</Breaks>
+  </Step>
+  <Step actor="Main thread" title="Run due timers">
+    About ten times a second: delete a sample of expired keys, continue table resizes, close idle clients,
+    start a snapshot if one is due. Each job is time-boxed so it can't hog the thread.
+  </Step>
+  <Step actor="Main thread" title="Before sleeping again">
+    Write any pending append-only-file data, then push replies out to clients' sockets.
+  </Step>
+</Flow>
+
+What one thread buys:
+
+- **Every command is atomic.** No other command can see a half-done change. An increment of a counter
+  from a thousand clients at once never loses an update.
+- **No locks**, so no lock overhead and no deadlocks.
+- **Predictable**: the cost of a command is its own work, not contention with others.
+
+Why it's fast enough: each command is a hash lookup plus a little work on data already in RAM — typically
+a few microseconds. Redis is bound by the network and memory, rarely by the CPU. One core can execute on
+the order of 100,000+ simple commands per second; far more with batching.
+
+### The disadvantage
+
+- **One core for execution.** A 32-core machine runs commands on one of them. To use the rest you run
+  more Redis processes (one per core) or a cluster.
+- **One slow command stalls everyone.** The whole design assumes commands are short. Work that grows with
+  the size of a value — reading every element of a giant set, deleting a giant key — is the main cause of
+  Redis latency spikes.
+- **Atomic per command, not per sequence.** Two separate commands from one client can have another
+  client's command land between them. Grouping several steps into one atomic unit needs extra machinery
+  (transactions or scripts — later).
+
+### The added complexity: moving slow work off the thread
+
+Since the thread can't afford slow jobs, Redis hands them off wherever the result doesn't need the data
+to be consistent:
+
+| Slow job | Why it's slow | Where it goes |
+| --- | --- | --- |
+| Freeing a huge deleted value | millions of small memory frees | a background thread (the key disappears instantly; memory is freed later) |
+| Flushing the append-only file to disk | disk flushes can take milliseconds to seconds | a background thread |
+| Closing old files | the OS may block while it releases a big file | a background thread |
+| Writing a full snapshot | gigabytes to disk | a **forked child process** with a frozen copy of memory |
+| Socket reads and writes | system-call overhead | I/O threads, if enabled |
+
+The fork is worth a sentence now. Forking creates a child process that **shares** the parent's memory
+pages; a page is copied only when the parent changes it (copy-on-write). The child sees memory frozen at
+the instant of the fork and can write it out at leisure, while the parent keeps serving. The costs — a
+pause while the fork itself happens, and extra memory for every page modified during the save — are
+covered under durability.
+
+## Life of one request
+
+One write to key `cart:42` with a one-hour TTL, on a server with the append-only file on and one replica.
+The red boxes are what can go wrong at that hop.
+
+<Flow title="A write to cart:42">
+  <Step actor="Client" title="Borrow a pooled connection, send the request">
+    <Breaks>Pool exhausted during a latency spike: the request waits inside your service and times out there, even if Redis is healthy.</Breaks>
+  </Step>
+  <Step actor="Network side" title="Socket becomes ready; bytes go into the query buffer">
+    <Breaks>The main thread is in the middle of another client's slow command. This request waits its turn.</Breaks>
+  </Step>
+  <Step actor="Main thread" title="Parse, look up the command, check permissions">
+    A bad command is rejected here, before any data changes.
+  </Step>
+  <Step actor="Main thread" title="Check the memory limit">
+    A write may grow memory, so if usage is over the configured limit, Redis evicts keys first — or refuses.
+    <Breaks>With the "never evict" policy, the write fails with an out-of-memory error. With an eviction policy, some other key — maybe one you needed — is deleted to make room.</Breaks>
+  </Step>
+  <Step actor="Main thread" title="Change the keyspace and the expires table">
+    Replace the value of `cart:42`; store its deadline (now + 1 hour, as an absolute time).
+  </Step>
+  <Step actor="Main thread" title="Copy the write outwards">
+    Append it to the append-only-file buffer and to the replica's stream.
+    <Breaks>The replica is too slow and its output buffer passes the limit: it is disconnected and must re-sync from scratch.</Breaks>
+  </Step>
+  <Step actor="Main thread" title="Write the file buffer, then send the reply">
+    The client gets "OK".
+    <Breaks>The machine loses power now: the write was acknowledged, but may not have reached the disk, and the replica may not have it yet. It's gone.</Breaks>
+  </Step>
+  <Step actor="Background" title="Replica applies it; a thread flushes the file to disk">
+    Both happen after the reply. Redis does not wait for either.
+  </Step>
+</Flow>
+
+Two details carry a lot of Redis's behaviour:
+
+- **The reply goes out before replicas or disk confirm.** Redis chooses latency over certainty. Ways to
+  narrow that gap come with durability and replication.
+- **The TTL is stored as an absolute time.** "Expire in one hour" becomes "expire at 14:05:00", and that
+  absolute time is what replicas and the file receive — so a restart or a replica doesn't grant the key a
+  fresh hour.
+
+## Where things go wrong (basics only)
+
+| Where | What goes wrong | Symptom | Protection |
+| --- | --- | --- | --- |
+| Client pool | too few connections for the load | timeouts in the app while Redis CPU is low | size the pool; batch requests |
+| Main thread | one command touches a huge value | every client's latency spikes at once | keep values bounded; delete big keys in the background |
+| Output buffers | slow subscriber or replica | that client disconnected repeatedly | consumers that keep up; sensible limits |
+| Memory | usage reaches the limit | write errors, or keys disappearing | right eviction policy, TTLs, alerts — see [expiry and eviction](/redis/expiry-eviction) |
+| Fork | snapshot on a big, busy dataset | a latency blip at each snapshot; memory jump | headroom in RAM |
+| Crash | process or machine dies | writes since the last flush or snapshot missing | persistence and replicas (later) |

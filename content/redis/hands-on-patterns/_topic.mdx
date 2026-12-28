@@ -1,0 +1,325 @@
+---
+title: "Hands-on: Patterns"
+slug: hands-on-patterns
+part: handson
+order: 21
+itemsLabel: Exercises
+oneLiner: "Pipelines, transactions, scripts, pub/sub, streams, keyspace events and locks — run each one and watch where it breaks."
+---
+
+## Setup
+
+```bash
+docker run -d --name redis -p 6379:6379 redis:8
+docker exec -it redis redis-cli
+```
+
+Open a **second** terminal with the same `docker exec -it redis redis-cli` for every exercise that says
+"terminal 2". Check the version with `INFO server` (`redis_version`) — one exercise needs 8.4 or newer. When done:
+`docker rm -f redis`.
+
+## 1. Pipelining: same commands, fewer round trips
+
+```bash
+$ docker exec -it redis redis-benchmark -t set -n 200000 -q
+$ docker exec -it redis redis-benchmark -t set -n 200000 -q -P 16
+```
+
+<Crux label="What you should see">
+The second run (16 commands per round trip) reports several times more requests per second. Redis does the same
+work per command; the difference is how many network round trips the client waits for.
+</Crux>
+
+## 2. Transactions
+
+**A runtime error doesn't roll anything back:**
+
+```text
+SET counter hello
+MULTI
+SET a 1
+INCR counter
+SET b 2
+EXEC
+GET a
+GET b
+```
+
+<Crux label="What you should see">
+Each command answers `QUEUED`. `EXEC` returns three replies: `OK`, an error (`value is not an integer`), `OK`. `a`
+and `b` are both set — the failed increment didn't undo them.
+</Crux>
+
+**A queueing error aborts everything:**
+
+```text
+MULTI
+SET c 1
+NOSUCHCOMMAND
+EXEC
+GET c
+```
+
+<Crux label="What you should see">
+`EXEC` answers `EXECABORT Transaction discarded because of previous errors`, and `c` doesn't exist.
+</Crux>
+
+**Optimistic locking with WATCH** — terminal 1:
+
+```text
+SET stock 5
+WATCH stock
+GET stock
+MULTI
+DECR stock
+```
+
+Terminal 2, before terminal 1 commits:
+
+```text
+DECR stock
+```
+
+Terminal 1:
+
+```text
+EXEC
+GET stock
+```
+
+<Crux label="What you should see">
+`EXEC` returns `(nil)`: the transaction was not run because a watched key changed. `stock` is 4 (only terminal 2's
+decrement). Repeat terminal 1's steps without touching the key from terminal 2 and `EXEC` succeeds.
+</Crux>
+
+## 3. Scripts and functions
+
+**Compare-and-delete, the safe lock release:**
+
+```text
+SET lock:job tok-A NX PX 60000
+EVAL "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end" 1 lock:job tok-B
+EVAL "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end" 1 lock:job tok-A
+```
+
+<Crux label="What you should see">
+With the wrong token the script returns `0` and the lock stays. With the right one it returns `1` and the key is
+gone. The `GET` and `DEL` ran as one atomic step inside the server. Note the `1` after the script: the number of
+key names that follow — declaring keys up front is what lets this work in a cluster.
+</Crux>
+
+**Load once, call by hash:**
+
+```text
+SCRIPT LOAD "return redis.call('INCRBY', KEYS[1], ARGV[1])"
+EVALSHA <the sha it returned> 1 hits 5
+SCRIPT FLUSH
+EVALSHA <same sha> 1 hits 5
+```
+
+<Crux label="What you should see">
+After `SCRIPT FLUSH` (which is what a restart or failover does to the script cache), `EVALSHA` fails with
+`NOSCRIPT`. Clients must resend the script.
+</Crux>
+
+**A function survives that:**
+
+```text
+FUNCTION LOAD "#!lua name=locks\nredis.register_function('release', function(keys, args) if redis.call('GET', keys[1]) == args[1] then return redis.call('DEL', keys[1]) end return 0 end)"
+FUNCTION LIST
+SET lock:job tok-A
+FCALL release 1 lock:job tok-A
+SCRIPT FLUSH
+FCALL release 1 lock:job tok-A
+```
+
+<Crux label="What you should see">
+`FCALL` returns `1`, then `0` (the key is already gone) — but no `NOSCRIPT`: functions are part of the dataset,
+not the script cache.
+</Crux>
+
+**A busy script, killable** — terminal 1:
+
+```text
+EVAL "local i = 0 while true do i = i + 1 end" 0
+```
+
+Terminal 2, after more than 5 seconds:
+
+```text
+PING
+SCRIPT KILL
+PING
+```
+
+<Crux label="What you should see">
+The first `PING` gets a `BUSY` error. `SCRIPT KILL` works because the script hasn't written anything; terminal 1
+gets an error and the server is back.
+</Crux>
+
+**A busy script that has written — unkillable** (this ends your container):
+
+```text
+EVAL "redis.call('SET', 'x', '1') while true do end" 0
+```
+
+Terminal 2: `SCRIPT KILL` → `UNKILLABLE`. The only way out is `SHUTDOWN NOSAVE`, which stops Redis without saving.
+Start it again with `docker start redis`.
+
+## 4. Pub/Sub
+
+Terminal 1:
+
+```text
+SUBSCRIBE news
+```
+
+Terminal 2:
+
+```text
+PUBLISH news "hello"
+PUBSUB NUMSUB news
+```
+
+Now stop terminal 1's subscription (Ctrl-C), and in terminal 2:
+
+```text
+PUBLISH news "you missed this"
+```
+
+Re-subscribe in terminal 1.
+
+<Crux label="What you should see">
+The first publish returns `1` (one receiver). After the subscriber left, the publish returns `0` — delivered to
+nobody — and when terminal 1 re-subscribes it does **not** receive "you missed this". Pub/sub stores nothing.
+</Crux>
+
+## 5. Streams and consumer groups
+
+```text
+XADD orders * item sku-1
+XADD orders * item sku-2
+XADD orders * item sku-3
+XGROUP CREATE orders billing 0
+XREADGROUP GROUP billing c1 COUNT 2 STREAMS orders >
+XREADGROUP GROUP billing c2 COUNT 2 STREAMS orders >
+XPENDING orders billing
+```
+
+<Crux label="What you should see">
+c1 gets the first two entries, c2 the third: the group splits work. `XPENDING` shows 3 pending entries and which
+consumer has how many — nothing is acknowledged yet.
+</Crux>
+
+c2 finishes its entry; c1 "crashes" without acknowledging:
+
+```text
+XACK orders billing <id of sku-3>
+XREADGROUP GROUP billing c1 COUNT 10 STREAMS orders >
+XPENDING orders billing - + 10
+```
+
+<Crux label="What you should see">
+c1 asking for new entries (`>`) gets nothing: its two unacknowledged entries are never handed out as "new" again.
+`XPENDING` with a range lists them with their owner (c1), idle time and delivery count (1).
+</Crux>
+
+Another worker claims them (min idle 0 here so you don't have to wait; in real use, e.g. 60000 ms):
+
+```text
+XAUTOCLAIM orders billing c2 0 0-0
+XPENDING orders billing - + 10
+XREADGROUP GROUP billing c1 STREAMS orders 0
+```
+
+<Crux label="What you should see">
+`XAUTOCLAIM` returns the two entries, now owned by c2, with delivery count 2. The last command — c1 reading its
+**own** pending entries with id `0` — is what a restarted consumer should do first; here it returns none, because
+c2 took them.
+</Crux>
+
+**Trimming:**
+
+```text
+XLEN orders
+XADD orders MAXLEN ~ 1000 * item sku-4
+XTRIM orders MAXLEN 2
+XRANGE orders - +
+```
+
+## 6. Keyspace notifications
+
+```text
+CONFIG SET notify-keyspace-events Ex
+```
+
+Terminal 1:
+
+```text
+SUBSCRIBE __keyevent@0__:expired
+```
+
+Terminal 2:
+
+```text
+SET temp 1 PX 500
+```
+
+<Crux label="What you should see">
+About half a second later terminal 1 receives a message naming `temp`. On an idle server with few keys the
+background sampler finds it quickly; with millions of keys and nobody touching `temp`, the event can come much
+later — it fires on **deletion**, not at the deadline.
+</Crux>
+
+## 7. Locks
+
+```text
+SET lock:invoice:42 tok-A NX PX 30000
+SET lock:invoice:42 tok-B NX PX 30000
+PTTL lock:invoice:42
+INCR fence:invoice:42
+```
+
+<Crux label="What you should see">
+The first `SET` returns `OK`, the second `(nil)` — only one client can create the key. `PTTL` counts down from
+30000. `INCR` on a separate counter is how a fencing token is produced: each acquisition takes the next number.
+</Crux>
+
+**Native compare-and-delete (Redis 8.4+):**
+
+```text
+DELEX lock:invoice:42 IFEQ tok-B
+DELEX lock:invoice:42 IFEQ tok-A
+```
+
+<Crux label="What you should see">
+`0` for the wrong token (lock kept), `1` for the right one (released) — the same as the script in exercise 3, as
+one built-in command. On an older server you get `unknown command`; use the script.
+</Crux>
+
+## 8. Client-side caching
+
+Terminal 1 (RESP3, so the server can push invalidations on the same connection):
+
+```bash
+$ docker exec -it redis redis-cli -3
+```
+
+```text
+CLIENT TRACKING ON
+SET price:7 100
+GET price:7
+```
+
+Terminal 2:
+
+```text
+SET price:7 120
+```
+
+Back in terminal 1, run any command, e.g. `PING`.
+
+<Crux label="What you should see">
+Terminal 1 shows an `invalidate` push naming `price:7` — the server remembered that this connection read the key
+and told it the copy is stale. A real client would drop its local copy at that moment.
+</Crux>

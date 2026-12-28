@@ -1,0 +1,20 @@
+---
+title: With "flush every second", does a Redis crash lose a second of writes?
+order: 1
+---
+
+The policy is "flush to disk every second". The Redis process is killed by a bug. Separately, another
+machine loses power. Which one loses up to a second of writes?
+
+<Crux label="Answer">
+Only the **power failure**.
+
+Each write is handed to the operating system (written to the file) **before** the reply is sent. At that
+point the bytes are in the OS's page cache. If only the Redis **process** dies, the OS is still running and
+writes those bytes to disk in its own time — nothing acknowledged is lost.
+
+If the **machine** loses power, the OS page cache is gone too. Whatever hadn't been flushed to the physical
+disk — up to about a second's worth under this policy — is lost, even though clients were told "OK".
+
+That's what the flush policy controls: protection against losing the **machine**, not the process.
+</Crux>

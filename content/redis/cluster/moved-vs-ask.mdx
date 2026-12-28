@@ -1,20 +1,20 @@
 ---
-title: "Why does Cluster need two redirects, MOVED and ASK?"
+title: What's the difference between a MOVED and an ASK redirect?
 order: 2
 ---
 
-Both say "go to that other node". Why not one?
+Both tell the client "go to another node". Why does the client update its slot map for one and not the
+other?
 
 <Crux label="Answer">
-They describe different situations, and the client must react differently.
+| | MOVED | ASK |
+| --- | --- | --- |
+| Means | this slot **belongs** to another node now | this slot is **being moved**; this particular key is already on the target |
+| Lasts | permanently | just this one request |
+| Client's slot map | update it | leave it alone — the slot still officially belongs to the old node |
+| Retry | send the request to the new owner | first tell the target "I was sent by an ASK", then send the request |
 
-- **`MOVED`** — the slot **belongs** to the other node now (after a failover or a finished migration). The
-  client should update its slot map, so every later key in that slot goes there directly.
-- **`ASK`** — the slot is **mid-migration**. This one key has already moved, but others in the same slot
-  are still on the source. If the client updated its map, it would send the not-yet-moved keys to the target,
-  which doesn't have them. So it follows the redirect for this one command, prefixed with `ASKING`, and keeps
-  its map.
-
-`ASKING` exists because the target doesn't own the slot yet; without it, the target would answer `MOVED`
-back to the source — a loop.
+If a client treated ASK like MOVED, it would send every key in that slot to the new node — including keys
+that haven't been copied yet, which would look missing. If it ignored the "I was sent by an ASK" step, the
+target (not yet the owner) would bounce it back with MOVED.
 </Crux>

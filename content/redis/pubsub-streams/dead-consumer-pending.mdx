@@ -1,0 +1,18 @@
+---
+title: A worker crashed holding 40 stream entries. Who processes them?
+order: 2
+---
+
+Three workers share a consumer group. Worker c1 is killed mid-batch. Will the group redeliver its entries to c2 and c3?
+
+<Crux label="Answer">
+**Not by itself.** The 40 entries sit in the group's **pending entries list**, still owned by c1. Asking the group
+for *new* entries never returns them again — the group's position has already moved past them.
+
+Someone must **claim** them: a periodic job (or each worker, between batches) asks for pending entries idle longer
+than a threshold and takes ownership; each claim raises the entry's delivery count. If c1 comes back under the same
+name, it should first re-read its own pending entries.
+
+Two consequences: anything c1 processed but didn't acknowledge will be processed **again** (at-least-once), and an
+entry that keeps crashing workers needs a delivery-count limit and a dead-letter stream.
+</Crux>

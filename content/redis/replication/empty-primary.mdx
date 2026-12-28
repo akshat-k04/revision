@@ -1,0 +1,17 @@
+---
+title: Persistence is off on the primary, but replicas exist. Is the data safe?
+order: 3
+---
+
+To avoid fork latency, the team turned persistence off on the primary and kept it on the replicas. The
+primary crashed and its process manager restarted it within a second.
+
+<Crux label="Answer">
+The data is now **gone everywhere**. The restarted primary has no files to load, so it comes back with an
+empty dataset — under its old address. The replicas reconnect, find a primary with a new history, do a full
+sync, and replace their data with its emptiness.
+
+Replication copies the primary's state, including "empty". Persistence off on the primary is only safe if it
+can **never restart in place** before a replica is promoted — i.e. auto-restart disabled and automatic
+failover (Sentinel or Cluster) in charge.
+</Crux>

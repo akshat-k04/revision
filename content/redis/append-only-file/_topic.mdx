@@ -1,0 +1,193 @@
+---
+title: Append-Only File (AOF)
+slug: append-only-file
+part: durability
+order: 13
+itemsLabel: Questions
+oneLiner: "Log every write as it happens and replay the log on restart. Lose a second instead of minutes — and then deal with a log that never stops growing."
+---
+
+## The problem: snapshots lose minutes
+
+[Snapshots](/redis/snapshots) rewrite the whole dataset each time, so they can only run every few minutes.
+A crash loses everything since the last one. For a cache that may be fine; for sessions, counters, queues or
+anything Redis is the only home for, minutes of loss is too much.
+
+We need something whose cost is proportional to **each write**, not to the whole dataset — so it can run
+continuously.
+
+## The solution: log every write
+
+Keep an **append-only file**: every command that changes data is appended to the end of a file, in the same
+wire format clients send. On restart, Redis creates a fake client and **replays the file from start to end**,
+re-executing every write. The dataset ends up exactly as it was at the last write that reached the file.
+
+Only writes are logged — reads change nothing. Some writes are logged in a normalized form so replay gives
+the same result: a TTL of "expire in an hour" is written as an absolute expiry time, so replaying it tomorrow
+doesn't grant a fresh hour.
+
+### The write path
+
+<Flow title="One write, from command to disk">
+  <Step actor="Main thread" title="Execute the command, append it to the AOF buffer">
+    The change is applied in memory and the command is added to an in-memory buffer.
+  </Step>
+  <Step actor="Main thread" title="Before replying: write the buffer to the file">
+    At the end of each event-loop turn, before replies are sent, the buffer is written to the file. This hands
+    the bytes to the **operating system**, which keeps them in its page cache — in RAM.
+    <Breaks>If Redis crashes now, the bytes survive: they're in the OS, which will write them out. But if the **machine** loses power, the OS page cache is gone too.</Breaks>
+  </Step>
+  <Step actor="Main thread" title="Send the reply">
+    The client gets "OK".
+  </Step>
+  <Step actor="Depends on policy" title="fsync: force the OS to put the bytes on the physical disk">
+    Only after this is the write safe from power loss. **When** it happens is the one knob that matters — next section.
+    <Breaks>The disk is slow or saturated: the flush takes long, and depending on the policy, either the main thread waits or more recent writes are at risk.</Breaks>
+  </Step>
+</Flow>
+
+### The flush policy: the central trade-off
+
+| Policy | When the file is flushed to disk | Lost on power failure | Cost |
+| --- | --- | --- | --- |
+| **On every write** | before replying to each write | at most the write being executed | every write waits for the disk — throughput drops to what the disk can sync |
+| **Every second** (the default) | about once a second, on a background thread | about 1 second of writes | almost none — the main thread never waits for the disk (usually) |
+| **Leave it to the OS** | whenever the OS decides (on Linux, typically within ~30 s) | up to ~30 s of writes | none |
+
+"Every second" is the default because it changes the loss window from **minutes** to **about a second**
+while costing almost nothing.
+
+The "usually" matters. With the every-second policy, if the background flush is still running when the main
+thread wants to write more, the main thread **postpones** the write — but only for up to two seconds. After
+that it writes anyway, and that write can block until the slow flush finishes. So a struggling disk shows up
+as **latency on every client**, not just as a slower background job. Durability is now coupled to disk speed.
+
+A process crash (as opposed to a machine crash) loses almost nothing under any policy: bytes already handed
+to the OS are written out by the OS even though Redis died.
+
+## The disadvantage: the log never stops growing
+
+A counter incremented ten million times is ten million lines in the log, though its value is one number.
+A key set and deleted a thousand times leaves two thousand lines for a key that doesn't exist.
+
+- the file grows **forever**, far beyond the size of the data;
+- a restart **replays every line**, so start-up time grows forever too.
+
+## The added mechanism: rewriting (compaction)
+
+Periodically, produce a **new, minimal log** that recreates the current dataset — one command per key ("set
+counter to 10,000,000") — and throw the old log away.
+
+It's done the same way as a snapshot: **fork**, and the child writes the minimal log from its frozen view of
+memory, without touching the old log at all. A rewrite is triggered automatically when the file has grown to
+about **twice its size after the last rewrite** (and is at least tens of MB), or on request.
+
+### The catch: writes during the rewrite
+
+While the child writes the new log from the frozen view, the parent keeps accepting writes. Those writes are
+**not** in the child's view. How they get into the new log changed in Redis 7.0:
+
+**Before 7.0 — a rewrite buffer.** The parent kept every new write in an extra in-memory buffer during the
+rewrite (and streamed it to the child), and at the end the main thread appended what was left to the new file
+before switching over. Costs: extra memory for the buffer, extra CPU, and a pause on the main thread at the
+end of a busy rewrite.
+
+**Since 7.0 — multi-part AOF.** The log is no longer one file but a **directory** of parts:
+
+```text
+appendonlydir/
+  base file         the dataset as of the last rewrite (written once by the child)
+  incremental file  every write since then (appended to by the main thread)
+  manifest          which base and which incremental files make up the current log, in order
+```
+
+<Flow title="A rewrite with multi-part AOF">
+  <Step actor="Main thread" title="Open a new incremental file, then fork">
+    From this instant, new writes go to a **fresh** incremental file. No extra buffer is needed.
+  </Step>
+  <Step actor="Child" title="Write a new base file from the frozen view">
+    The minimal set of commands — or a snapshot, see below — representing the dataset at the fork.
+    <Breaks>The child fails (disk full): the old base and incremental files are still listed in the manifest, so nothing is lost; the rewrite is retried later.</Breaks>
+  </Step>
+  <Step actor="Main thread" title="Swap the manifest">
+    When the child finishes, a new manifest is written to a temporary file and atomically renamed into place:
+    *new base + the incremental file opened at the fork*. Old base and incremental files are marked as history
+    and deleted.
+  </Step>
+</Flow>
+
+Because the switch is a single atomic manifest rename, a crash at any moment leaves a consistent set of
+files.
+
+## The disadvantage: replay is still slow
+
+Even a compacted log is **commands to execute**: a 20 GB dataset means re-running hundreds of millions of
+writes at start-up. Loading a snapshot of the same data is far faster, because it's close to copying bytes
+into memory.
+
+## The fix: hybrid — snapshot base, command tail
+
+With the hybrid format (on by default in current versions), the rewrite's **base file is written as a
+snapshot** (RDB format) instead of as commands; only the incremental files after it are commands.
+
+- **Restart:** load the snapshot base quickly, then replay only the short tail of commands since the last
+  rewrite.
+- **Durability:** the same as the flush policy gives — about a second with the default.
+
+This is how most production Redis instances that need persistence are run: the speed of snapshots for the
+bulk, the small loss window of the log for the tail.
+
+## Crashing mid-write: a truncated tail
+
+If the machine dies halfway through appending a command, the file ends with half a command.
+
+- **A damaged last command** is expected after a crash. By default Redis loads everything before it, logs a
+  warning, drops the incomplete tail, and starts. You lose only that last partial write.
+- **Damage in the middle** of the file is a different matter — real corruption. Redis refuses to start rather
+  than guess. A repair tool can truncate the log at the first bad command; everything after that point is
+  lost, so keep a copy before repairing.
+
+## Choosing
+
+| Setup | A crash loses | Restart | Cost | Good for |
+| --- | --- | --- | --- | --- |
+| **No persistence** | everything | instant, but empty | none | pure cache that can be refilled (with care, see below) |
+| **Snapshots only** | minutes — everything since the last snapshot | fast | fork + copy-on-write at each save | caches you'd like warm after a restart; backups |
+| **Log, flush every second** | about 1 second | slow (replay) without hybrid | small; disk latency can leak into requests | most data you care about |
+| **Log, flush on every write** | at most the write in flight | slow without hybrid | every write waits for the disk | small, critical datasets where each write matters |
+| **Hybrid (log with snapshot base)** | about 1 second | fast: snapshot + short tail | the log's cost + rewrites | the usual production choice when Redis holds real data |
+
+Remember what none of these do: they protect against a **restart**, not against the **machine or disk being
+lost**. For that you need copies on other machines — [replication](/redis/replication).
+
+Try it below: pick a mode, let writes stream in, and crash the server at different moments. Compare a crash
+just before and just after a snapshot, and the difference between a process crash and a power failure under
+the "leave it to the OS" policy.
+
+<PersistenceCrashDemo />
+
+## A trap: persistence off, automatic restart, and replicas
+
+A popular setup for speed: a primary with **no persistence**, replicas copying it, and a process manager that
+**restarts** Redis automatically if it dies.
+
+1. The primary crashes and is restarted within seconds — **empty**, since it had nothing on disk.
+2. The replicas reconnect to it, as they are configured to.
+3. Replicas always copy their primary's dataset. The primary's dataset is now empty, so **each replica
+   empties itself** to match.
+
+Every copy of the data is gone, and it was the replicas — the thing meant to protect you — that deleted it.
+If the primary has no persistence, it must **not** be restarted automatically; let a replica be promoted
+instead (see [replication](/redis/replication)).
+
+## Where it goes wrong
+
+| What happens | Why | You see | Protection |
+| --- | --- | --- | --- |
+| **Last second of writes lost** | power loss with the every-second policy | data back to ~1 s before the crash | accept it, or flush on every write |
+| **Latency spikes tied to the disk** | slow flush makes the main thread wait | latency warnings about slow flushing; slow commands that aren't slow | fast local disk; don't share the disk with heavy I/O |
+| **Disk fills with the log** | rewrites not happening or failing | file size far above the dataset size | automatic rewrite; monitor rewrite status |
+| **Memory spike during rewrite** | fork + copy-on-write, like a snapshot | memory climbs during rewrites | RAM headroom; huge pages off |
+| **Slow restart** | replaying a large command log | Redis loading for minutes | hybrid format; smaller instances |
+| **Won't start after a crash** | corruption in the middle of the log | start-up refuses with a log error | keep backups; repair tool (loses the tail) |
+| **All replicas wiped** | primary with no persistence restarted empty | every copy empty after a crash | no auto-restart without persistence |

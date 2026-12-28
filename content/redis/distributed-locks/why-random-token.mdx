@@ -1,16 +1,17 @@
 ---
-title: Why store a random token in the lock key — isn't SET NX with a TTL enough?
+title: Why does a lock need a random token? Isn't "the key exists" enough?
 order: 1
 ---
 
-`SET lock:job 1 NX PX 10000` to acquire, `DEL lock:job` to release. What can go wrong?
+Only one client can create the key, so existence already means "locked". What is the value for?
 
 <Crux label="Answer">
-Release can delete **someone else's** lock. Worker A acquires, runs for 12 s; at 10 s the key expires
-and worker B acquires. At 12 s A finishes and `DEL`s — removing B's lock. Worker C acquires while B is
-still running. One overrun cascades into several concurrent holders.
+For **release**. Locks expire. If A's lease expires while A is slow, B acquires the same key. When A finishes and
+deletes the key, it would delete **B's** lock, letting C in while B is still working.
 
-With a random token per acquisition, release becomes "delete only if the value is still my token",
-done atomically (a small Lua script, or `DELEX … IFEQ` on Redis 8.4+). A's late release then does
-nothing. A `GET` followed by a `DEL` is not enough — the key can change hands between them.
+The random token, unique per acquisition, lets release ask "is this still *my* lock?" — delete only if the value
+equals my token, as one atomic step. A predictable value (the hostname, "1") can't distinguish A's acquisition from
+B's.
+
+It also makes renewal safe: extend the expiry only if the token is still mine.
 </Crux>

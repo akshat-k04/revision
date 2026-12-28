@@ -1,0 +1,160 @@
+---
+title: Snapshots (RDB)
+slug: snapshots
+part: durability
+order: 12
+itemsLabel: Questions
+oneLiner: "Every so often, write the whole dataset to one compact file — without stopping the one thread that serves requests."
+---
+
+## The problem: basic Redis forgets everything
+
+Everything in the [basics](/redis/architecture) lives in RAM. RAM is wiped when the process stops — a
+deploy, a crash, a kernel upgrade, a machine reboot. A restarted Redis comes back **empty**.
+
+For a pure cache that sounds harmless, but it isn't free:
+
+- **Every request misses at once.** The database behind the cache suddenly takes 100% of the traffic it
+  was protected from. A cache that absorbed 95% of reads multiplies database load by twenty — often enough
+  to take the database down too. This is the **cold-cache stampede**.
+- **Some data has no other home.** Sessions, rate-limit counters, leaderboards, queues — if Redis is the
+  only place they live, a restart loses them for good.
+
+So the first thing to add on top of basic Redis is a way to get the data back after a restart.
+
+## The solution: a point-in-time snapshot
+
+Periodically write **the entire dataset** to a single file on disk — the **RDB file** (Redis DataBase).
+On restart, read the file back into memory and carry on from that moment.
+
+The file is compact by design:
+
+- a binary format, not a list of commands — each key is written once with its final value;
+- small integers and small collections are stored in their packed layouts (see
+  [how types are stored](/redis/type-internals)), and strings can be compressed;
+- loading is close to "copy bytes back into memory", so restarting from a snapshot is the **fastest** way
+  to bring a big dataset back.
+
+It's also a convenient artifact on its own: one file you can copy to another machine, archive as a
+backup, or ship to a new replica.
+
+### Why not write it from the main thread
+
+Writing 20 GB to disk takes minutes. If the [one thread](/redis/architecture) that runs every command did
+it, Redis would serve nothing for those minutes. Saving in the foreground exists (and is used during
+shutdown, when nothing is being served anyway), but for a running server it's useless.
+
+The snapshot must also be **consistent**: every key as it was at one instant. Copying keys one by one
+while writes keep changing them would produce a file where `account:1` is from 10:00:00 and `account:2`
+from 10:00:07 — a state that never existed.
+
+### Fork and copy-on-write
+
+Redis solves both problems with one operating-system feature: **fork**.
+
+Forking creates a **child process** that starts as an exact copy of the parent's memory. The copy is not
+made up front. Parent and child **share the same physical memory pages**, marked read-only; a page is
+duplicated only at the moment one of them **writes** to it. This is **copy-on-write**.
+
+```text
+right after fork       parent ──┐
+                                ├──▶ [page A] [page B] [page C]   (shared, nothing copied)
+                       child  ──┘
+
+parent writes to B     parent ──▶ [page A] [page B'] [page C]
+                       child  ──▶ [page A] [page B ] [page C]     (only B was copied)
+```
+
+So:
+
+- **The child sees memory frozen at the instant of the fork.** Whatever the parent changes afterwards, the
+  child still reads the old pages. That's the consistent point-in-time view — for free.
+- **The parent keeps serving requests** while the child walks the whole dataset and writes it out.
+- **Memory is copied only where the parent writes** during the save. A read-mostly dataset costs almost
+  nothing extra; a write-heavy one copies a lot.
+
+<Flow title="One background snapshot">
+  <Step actor="Main thread" title="Decide to save">
+    A save trigger fired (see below). The main thread calls fork.
+    <Breaks>Fork must copy the process's page tables — the map of its memory — before it returns. That's proportional to memory size, and the main thread is frozen while it happens: roughly 10–20 ms per GB on a typical virtual machine. A 50 GB instance can stall for most of a second.</Breaks>
+  </Step>
+  <Step actor="Child" title="Walk the dataset, write a temporary file">
+    The child iterates every database and every key, serializing each into a new file named after its own
+    process id, then flushes it to disk.
+    <Breaks>Disk full, or the disk errors: the save fails. The old snapshot file is untouched, but it's getting older by the minute.</Breaks>
+  </Step>
+  <Step actor="Main thread" title="Keep serving meanwhile">
+    Every write the parent makes to a page still shared with the child forces that page to be copied.
+    <Breaks>Heavy writes during a long save copy page after page. In the worst case — every page touched — memory approaches double the dataset, and the machine runs out of RAM.</Breaks>
+  </Step>
+  <Step actor="Child" title="Atomically replace the old file">
+    When the temporary file is complete and on disk, the child renames it over the old snapshot. A rename is
+    atomic, so the snapshot file on disk is always either the complete old one or the complete new one —
+    never half-written.
+  </Step>
+  <Step actor="Main thread" title="Collect the result">
+    The child exits. The parent notices, records the time and status of the save, and resets its count of
+    changes since the last snapshot.
+  </Step>
+</Flow>
+
+### When a snapshot is taken
+
+| Trigger | Why it exists |
+| --- | --- |
+| **"At least N changes within T seconds"** — several such rules at once. The defaults: 1 change in an hour, 100 changes in 5 minutes, 10,000 changes in a minute | busy datasets are saved often; idle ones rarely, because a snapshot of unchanged data is wasted work |
+| **On request** — an operator or a backup job asks for one | backups on a schedule you control |
+| **On clean shutdown** — if snapshot rules are configured | a planned restart loses nothing |
+| **When a replica needs a full copy** — covered in [replication](/redis/replication) | a new replica gets the whole dataset as a snapshot |
+
+### Loading on restart
+
+On start-up, if no append-only file is in use, Redis reads the snapshot file before accepting any
+connection. Keys whose TTL passed while Redis was down are dropped as they're loaded (the TTL is stored as
+an absolute time, so the downtime counts).
+
+## The disadvantages
+
+- **You lose everything since the last snapshot.** Snapshots are minutes apart by nature — each one rewrites
+  the *whole* dataset, so you can't take one every second. A crash at 10:04 with the last snapshot at 10:00
+  loses four minutes of writes. That's the central weakness, and the reason the
+  [append-only file](/redis/append-only-file) exists.
+- **The fork pause grows with the dataset.** The page-table copy freezes the main thread for a time
+  proportional to memory size, at every snapshot. Latency-sensitive services see a periodic blip.
+- **Memory can nearly double.** Copy-on-write is cheap only if the parent writes little during the save.
+  A write-heavy instance needs RAM headroom for the pages it will copy.
+- **Transparent huge pages make it much worse.** If the OS uses 2 MB pages instead of 4 KB ones, changing a
+  single byte copies 2 MB instead of 4 KB — copy-on-write memory and latency explode. Redis warns at start-up
+  when the feature is on; the standard advice is to turn it off.
+- **Disk bursts.** Writing gigabytes at once can saturate the disk for other users of the machine.
+- **A failed save stops writes.** By default, if the most recent background save failed, Redis **refuses
+  write commands** until a save succeeds again. Reads keep working.
+
+That last one surprises people, so the reason: a failed save is silent. The server keeps running, clients
+keep getting "OK" — and the data on disk silently grows older until a crash reveals that nothing has been
+saved for days. Refusing writes turns an invisible problem into a loud one. If Redis is a disposable cache
+and you'd rather keep accepting writes, this behaviour can be switched off — and you must monitor save
+status instead.
+
+## The added complexity
+
+- **Memory planning.** The configured memory limit is not the memory Redis needs: add headroom for
+  copy-on-write during saves (up to the whole dataset again on a write-heavy instance), plus fragmentation.
+  This is why the memory limit is usually set to well under the machine's RAM — see
+  [expiry and eviction](/redis/expiry-eviction).
+- **Where to save.** Because the fork pause and copy-on-write land on the instance that saves, a common setup
+  is to turn snapshots off on the primary and take them on a replica (see [replication](/redis/replication)),
+  which has the same data and no latency-sensitive clients.
+- **Monitoring.** You now need to watch the time and status of the last save, and the duration of the last
+  fork, or the failures above go unnoticed.
+
+## Where it goes wrong
+
+| What happens | Why | You see | Protection |
+| --- | --- | --- | --- |
+| **Minutes of writes lost after a crash** | snapshots are periodic by nature | data back at the last snapshot's time | the append-only file; replicas |
+| **Latency spike at every snapshot** | fork copies page tables, freezing the main thread | a periodic blip, bigger on bigger instances | smaller instances; save on a replica |
+| **Out of memory during a save** | copy-on-write under heavy writes; huge pages | memory climbs while the save runs, then the OS kills Redis | RAM headroom; huge pages off |
+| **Writes suddenly refused** | the last background save failed (disk full, permissions) | write errors, reads fine | fix the disk; alert on save status |
+| **Restart takes minutes** | loading a very large file | Redis not accepting connections after a restart | smaller instances; replicas take traffic meanwhile |
+| **Snapshot file is days old** | save rules never trigger (few writes), or saves disabled | a restart brings back stale data | check save time; scheduled saves |

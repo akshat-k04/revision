@@ -1,0 +1,24 @@
+---
+title: Snapshots every 5 minutes. The process crashes. What do you lose?
+order: 1
+---
+
+The snapshot rule is "save if at least 100 keys changed in the last 5 minutes". The last snapshot
+completed at 10:00. Redis is killed at 10:04.
+
+<Crux label="Answer">
+**Everything written since the snapshot began**, not since it finished — so a bit more than four minutes.
+
+The child process saves memory as it was at the moment of the **fork**. If the snapshot that "completed
+at 10:00" was forked at 09:59:20 (a large dataset takes a while to write), writes between 09:59:20 and
+10:04 are in no file.
+
+It can be worse:
+
+- if the 10:00 save **failed**, the newest good file may be from 09:55;
+- if fewer than 100 keys changed in the window, the rule didn't fire, and the last snapshot may be from an
+  hour ago.
+
+Snapshots bound loss to "since the last successful snapshot started". For loss measured in seconds, you
+need the append-only file.
+</Crux>

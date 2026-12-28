@@ -1,0 +1,26 @@
+---
+title: Every command is atomic. Is "read a value, then write it back" atomic?
+order: 3
+---
+
+Two clients each read a counter (10), add one in their own code, and write 11 back. One thread, no
+locks — is the result 12?
+
+<Crux label="Answer">
+No — it's 11. Each **command** is atomic, but the read and the write are two commands, and the other
+client's read can land between them:
+
+<Sequence title="Lost update" actors="Client A, Redis, Client B">
+  <Msg from="Client A" to="Redis">read counter</Msg>
+  <Msg from="Redis" to="Client A" reply>10</Msg>
+  <Msg from="Client B" to="Redis">read counter</Msg>
+  <Msg from="Redis" to="Client B" reply>10</Msg>
+  <Msg from="Client A" to="Redis">write 11</Msg>
+  <Msg from="Client B" to="Redis">write 11</Msg>
+  <Event tone="bad">two increments, counter is 11</Event>
+</Sequence>
+
+The fix is to make the server do the whole read-modify-write as **one** command — Redis has an
+increment command for exactly this. For logic no single command covers, you need a transaction or a
+server-side script, which run several steps with nothing in between.
+</Crux>

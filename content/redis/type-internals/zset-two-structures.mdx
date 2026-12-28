@@ -1,0 +1,21 @@
+---
+title: Why does a big sorted set keep a skiplist and a hash table?
+order: 2
+---
+
+Isn't that twice the memory for the same members? Couldn't one structure do it?
+
+<Crux label="Answer">
+Each structure is fast at exactly what the other is slow at:
+
+| Operation | Skiplist alone | Hash table alone | Both |
+| --- | --- | --- | --- |
+| score of a named member | scan, O(N) | O(1) | O(1) |
+| is X a member? | scan, O(N) | O(1) | O(1) |
+| top 10 / range by score | O(log N + 10) | impossible without sorting everything | O(log N + 10) |
+| rank of a member | O(log N) once found — but finding it by name is O(N) | impossible | O(1) to get the score, then O(log N) |
+
+Changing a member's score needs **both** abilities: find the member's current score by name, then remove
+and re-insert it in order. Both structures point at the **same** member strings, so the second costs only
+its own nodes and pointers, not another copy of every member.
+</Crux>

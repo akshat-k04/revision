@@ -2,155 +2,183 @@
 title: Pub/Sub and Streams
 slug: pubsub-streams
 part: patterns
-order: 11
+order: 8
 itemsLabel: Questions
-oneLiner: "Pub/Sub forgets everything the moment it's sent. Streams remember, track who read what, and redeliver."
+oneLiner: "A list hands each message to one worker and loses it on a crash; pub/sub broadcasts and forgets; streams keep a log with acknowledgements. Each fixes the last one's gap."
 ---
 
-## Two very different things with "messaging" in the name
+## Where this starts
 
-Redis has two messaging features, and the difference is the whole point:
+Services often need to pass messages: "order placed", "send this email", "invalidate this cache entry". Redis
+is already in the stack, fast, and shared — so it's tempting to use it as the message system too. There are
+three ways, and each exists because of the previous one's weakness:
 
-- **Pub/Sub** is a **broadcast**. A message goes to whoever is connected and subscribed *right now*,
-  then it's gone. Nothing is stored.
-- **Streams** are a **log stored in a key**. Entries stay until trimmed; readers track their own
-  position; consumer groups track who has acknowledged what, and redeliver what wasn't.
+```text
+list as a queue     each message to exactly one worker — lost if that worker crashes; no fan-out
+  └─ pub/sub        every subscriber gets every message — but only if connected right now; nothing stored
+       └─ stream    a stored log; readers keep positions; consumer groups with acknowledgements
+                    — but one node's RAM, and async replication
+```
 
-| | Pub/Sub | List as a queue (`LPUSH`/`BRPOP`) | Stream | Kafka |
-| --- | --- | --- | --- | --- |
-| Stored | no | yes, until popped | yes, until trimmed | yes, until retention |
-| Subscriber offline | misses everything | message waits | message waits | message waits |
-| Many independent readers | yes, all get a copy | no — a pop takes it away | yes, each group / reader at its own ID | yes, each group at its own offset |
-| Ack and redelivery | no | no (pop = gone; crash = lost) | yes — pending list, `XACK`, claim | commit offsets |
-| Replay old messages | no | no | yes, read from any ID | yes, from any offset |
-| Scale of one stream | — | one key, one node | one key, **one node**, in RAM | partitioned over many brokers, on disk |
+## A list as a queue
+
+From [data types](/redis/data-types): producers push onto one end of a list, workers pop from the other, and a
+worker can wait on an empty list until something arrives.
+
+### The disadvantages
+
+- **One message, one worker.** Popping removes it. If three services all need the "order placed" event, you
+  need three lists and the producer must push to all three.
+- **Pop means gone.** If the worker crashes after popping but before finishing, the message is lost. The reliable
+  variant (atomically move the item to a per-worker "in progress" list, remove it when done) works but leaves
+  you writing the recovery yourself: who scans in-progress lists of dead workers, and when?
+- **No history.** A new consumer can't read yesterday's messages.
+
+The first gap — fan-out — is what pub/sub addresses.
 
 ## Pub/Sub
 
-`SUBSCRIBE news` puts the connection in subscriber mode. `PUBLISH news "hello"` looks up every
-connection subscribed to `news` and writes the message into each one's **output buffer**. It returns
-the number of subscribers that received it — `0` means it went nowhere.
+### The problem
 
-- **Fire and forget.** No storage, no ack, no retry. A subscriber that was disconnected for one second
-  missed that second's messages forever, and nobody knows.
-- **Patterns.** `PSUBSCRIBE news.*` matches by glob. A client subscribed by both channel and pattern
-  receives the message twice.
-- **The connection is dedicated.** In RESP2 a subscribed connection can only (un)subscribe and `PING`.
-  RESP3 lets it run normal commands too, with messages arriving as push frames.
+Several services need to react to the same event the moment it happens: every app server must drop a cached
+item, every chat client in a room must see a message.
 
-### The slow subscriber
+### The solution
 
-`PUBLISH` never waits for a subscriber; it appends to that subscriber's output buffer and moves on. If
-the subscriber reads slower than messages arrive, the buffer grows in Redis's memory.
-`client-output-buffer-limit pubsub 32mb 8mb 60` (the default) says: disconnect the subscriber if its
-buffer passes **32 MB**, or stays above **8 MB for 60 s**. Disconnected = every message in that buffer
-is dropped, and the client must resubscribe — missing everything in between.
+Clients **subscribe** to named channels (or to patterns like "news.*"). A publisher sends a message to a channel;
+Redis immediately pushes it to **every** connection currently subscribed and then forgets it. Nothing is stored,
+not even for a moment beyond the push.
 
-### Pub/Sub in Cluster
-
-Classic `PUBLISH` in [Cluster](/redis/cluster) is **broadcast to every node** over the cluster bus,
-because a subscriber could be connected to any node. That bus traffic grows with nodes × messages.
-**Sharded Pub/Sub** (Redis 7.0) fixes it: `SPUBLISH`/`SSUBSCRIBE` hash the channel name to a slot like a
-key, so the message stays on the shard that owns that slot and its replicas.
-
-### Keyspace notifications
-
-Redis can publish events about keys — `__keyspace@0__:user:42 → del`, `__keyevent@0__:expired →
-session:9` — on ordinary Pub/Sub channels. Off by default; enabled with `notify-keyspace-events`.
-
-They inherit every Pub/Sub weakness (offline listener misses them), plus one trap: an **`expired` event
-fires when Redis actually deletes the key**, not when its TTL hits zero. Redis deletes an expired key
-when someone touches it or when the background sweep samples it (see
-[expiry](/redis/expiry-eviction)), so the event can arrive noticeably late. They're also node-local in
-Cluster: you must subscribe on every master. Never build "run a job when this key expires" on them
-for anything that must happen on time.
-
-## Streams
-
-A stream is a key holding an **append-only log of entries**, each a small map of field → value with a
-unique, increasing **ID**: `<milliseconds>-<sequence>`, e.g. `1735290000123-0`.
-
-- `XADD orders * item 42 qty 1` appends; `*` lets the server generate the ID from its clock (if the
-  clock goes backwards, it keeps the last millisecond and bumps the sequence, so IDs never decrease).
-- **Trimming.** Streams live in RAM, so they must be capped: `XADD orders MAXLEN ~ 100000 * …` trims
-  as it appends. The `~` allows Redis to trim only whole internal nodes, which is far cheaper than an
-  exact cut. `MINID` trims by age instead.
-- `XRANGE orders - +` reads by ID range; `XREAD BLOCK 5000 STREAMS orders $` waits up to 5 s for entries
-  newer than now (`$`). A plain reader keeps its own last-seen ID, exactly like a Kafka consumer keeps its
-  offset — Redis keeps no state for it.
-
-### Consumer groups
-
-A **consumer group** is server-side state on the stream that lets several workers share it: each entry
-goes to **one** consumer in the group, and the group remembers what each consumer has been given but not
-yet acknowledged.
-
-Group state is small:
-
-- **`last-delivered-id`** — the group's position: the newest entry handed to anyone.
-- **PEL (Pending Entries List)** — every entry delivered but not yet `XACK`ed: which consumer has it,
-  when it was delivered, and **how many times**.
-
-<Flow title="One entry through a consumer group">
-  <Step actor="Admin" title="Create the group">
-    `XGROUP CREATE orders billing $ MKSTREAM` — start from new entries (`0` would start from the
-    beginning).
+<Flow title="One published message">
+  <Step actor="Publisher" title="Publish to a channel">
+    The reply is the number of subscribers that received it — possibly zero.
+    <Breaks>No one is subscribed right now: the message is delivered to nobody, and that is not an error.</Breaks>
   </Step>
-  <Step actor="Producer" title="XADD">
-    Entry `…123-0` is appended to the stream.
-    <Breaks>The master acknowledges and dies before replicating it. Replication is asynchronous, so the promoted replica doesn't have it — the entry is gone. See [replication](/redis/replication).</Breaks>
+  <Step actor="Redis" title="Copy the message into every subscriber's output buffer">
+    On the single thread, as part of the publish.
+    <Breaks>A subscriber reads slower than messages arrive: its output buffer grows. Past the subscriber output-buffer limit, Redis disconnects it — and everything in its buffer is lost.</Breaks>
   </Step>
-  <Step actor="Worker c1" title="XREADGROUP GROUP billing c1 COUNT 10 BLOCK 5000 STREAMS orders >">
-    `>` means "entries never delivered to this group". Redis gives `…123-0` to c1, moves
-    `last-delivered-id` past it, and adds it to the PEL under c1 with delivery count 1.
-  </Step>
-  <Step actor="Worker c1" title="Process">
-    Charge the card, write the invoice.
-    <Breaks>c1 crashes here. The entry stays in the PEL, owned by c1. **Nothing redelivers it automatically** — `>` will never return it again. It sits there until someone claims it.</Breaks>
-  </Step>
-  <Step actor="Worker c1" title="XACK orders billing …123-0">
-    Removes it from the PEL. The entry itself stays in the stream until trimmed.
-    <Breaks>Crash after processing but before `XACK`: the entry is claimed and processed again. Delivery is **at-least-once** — make processing idempotent.</Breaks>
-  </Step>
-  <Step actor="Any worker" title="Recover the stuck ones">
-    `XAUTOCLAIM orders billing c2 60000 0` transfers entries idle for over 60 s to c2 and returns them;
-    each claim increments the delivery count. `XPENDING` shows idle times and counts.
-    <Breaks>A **poison** entry crashes every worker that claims it, forever. Check the delivery count; past a limit, copy it to a dead-letter stream and `XACK` it.</Breaks>
+  <Step actor="Subscriber" title="Receive and handle it">
+    <Breaks>The subscriber was disconnected, restarting, or deploying: every message published in that window is gone for it. There is no "catch up".</Breaks>
   </Step>
 </Flow>
 
-Two details that trip people up:
+### The disadvantages
 
-- On restart, a consumer should first read **its own pending entries** with ID `0` instead of `>`
-  (`XREADGROUP … STREAMS orders 0`), finishing what it was given before taking new work.
-- `NOACK` skips the PEL entirely — faster, but it's at-most-once.
+- **At-most-once.** No storage, no acknowledgements, no replay. A subscriber that wasn't connected misses
+  messages silently.
+- **Slow subscribers are cut off,** losing whatever was buffered for them.
+- **In a cluster, every message goes everywhere.** Classic pub/sub messages are broadcast to every node in a
+  [cluster](/redis/cluster), so pub/sub traffic doesn't scale with more nodes — it multiplies.
 
-### Streams vs Kafka
+### The added complexity
 
-The model is deliberately Kafka-like — log, IDs as offsets, groups — so see
-[Kafka in one picture](/kafka/overview) for the ideas. The differences are about scale and durability:
+- **Sharded pub/sub** (7.0) fixes the cluster problem: a channel name is hashed to a slot like a key, and its
+  messages stay on the node (and replicas) that own that slot.
+- **Keyspace notifications** reuse pub/sub to announce changes to keys — "this key was set", "this key expired".
+  They inherit every pub/sub weakness (lost if you're not listening), plus a subtle one: an **expired** event is
+  sent when Redis actually **deletes** the key, which — as shown in [expiry and eviction](/redis/expiry-eviction) —
+  can be well after its deadline. Using expiry events as precise timers doesn't work.
 
-- **One stream is one key, on one node, in RAM.** It isn't partitioned. For more throughput you create
-  several streams (`orders:0` … `orders:7`) and shard them yourself — and lose global ordering, as
-  Kafka does across partitions.
-- **Durability is Redis's**: [persistence](/redis/persistence) plus asynchronous replication. An
-  acknowledged `XADD` can be lost on failover; Kafka's `acks=all` exists precisely to prevent that.
-- **Redelivery is manual.** Kafka reassigns partitions on rebalance; Redis leaves pending entries with
-  the dead consumer until something claims them.
+Pub/sub is right for "nice to have, now or never" messages: cache invalidation broadcasts, live updates, chat
+presence. For messages that must not be lost, you need storage — streams.
 
-Streams fit job queues and event fan-out at moderate volume where Redis is already there. Kafka fits
-high-volume, long-retention, must-not-lose event logs.
+## Streams
 
-## Failure cases
+### The problem
+
+You need what a list doesn't have (fan-out, history) and what pub/sub doesn't have (storage, acknowledgement,
+recovery after a crash) — in effect, a small Kafka inside Redis.
+
+### The solution: an append-only log
+
+A **stream** is a key holding a log of entries. Each entry is a small set of field–value pairs with an **id**
+made of the time it was added (milliseconds) and a sequence number, so ids are unique and increasing.
+
+- **Reading doesn't delete.** Any number of readers can read the same entries, each from its own position — "give
+  me entries after id X", optionally waiting for new ones.
+- **History stays** until you trim it, by maximum length or by minimum id (approximate trimming is cheaper and
+  usual).
+
+This alone gives fan-out with replay. For splitting work among workers, there are consumer groups.
+
+### Consumer groups
+
+A **consumer group** is a named reader of the stream with **one shared position**, whose members (consumers)
+split the entries between them: each new entry goes to exactly one consumer in the group. Different groups are
+independent — the billing group and the email group each see every entry.
+
+The key structure is the **pending entries list**: every entry delivered to a consumer but **not yet
+acknowledged**, with who has it, how long ago it was delivered, and how many times it has been delivered.
+
+<Flow title="One entry through a consumer group">
+  <Step actor="Producer" title="Append an entry">
+    Redis assigns the next id and stores the entry.
+    <Breaks>The primary acknowledges, then crashes before the entry reached a replica. After failover, the entry is gone — replication is asynchronous (see [replication](/redis/replication)).</Breaks>
+  </Step>
+  <Step actor="Worker c1" title="Ask the group for new entries">
+    The group's position advances past the entry, and the entry is recorded as **pending, owned by c1**.
+  </Step>
+  <Step actor="Worker c1" title="Process it">
+    <Breaks>c1 crashes. The entry stays pending, owned by c1. Nothing redelivers it automatically — asking for "new" entries will never return it again.</Breaks>
+  </Step>
+  <Step actor="Worker c1" title="Acknowledge">
+    The entry is removed from the pending list. Done.
+    <Breaks>Crash after processing, before acknowledging: the entry is still pending and will be processed again later. Delivery is **at-least-once** — processing must be idempotent.</Breaks>
+  </Step>
+  <Step actor="Worker c2" title="Claim entries idle too long">
+    Another consumer periodically claims pending entries that have been idle longer than a threshold (say 60 s),
+    becoming their new owner. Each claim increases the entry's delivery count.
+    <Breaks>A "poison" entry crashes every worker that claims it, forever. Past a delivery-count limit, copy it to a dead-letter stream and acknowledge it.</Breaks>
+  </Step>
+</Flow>
+
+A restarting consumer should first re-read **its own** pending entries (the ones it took but never acknowledged)
+before asking for new ones.
+
+### The disadvantages (compared with Kafka)
+
+- **One stream lives on one node.** A stream is one key; in a cluster, a key isn't split across nodes. Kafka
+  partitions a topic across brokers; with Redis you shard by hand — several stream keys, with producers choosing
+  one.
+- **Bounded by RAM.** The log lives in memory, so retention is hours or days of data that fits in RAM, not weeks
+  on disk.
+- **Durability is Redis's durability:** asynchronous replication and the [append-only file](/redis/append-only-file)
+  settings decide what a crash loses. Kafka can wait for several replicas before acknowledging (see
+  [Kafka](/kafka/overview)).
+- **Recovery is manual.** Kafka reassigns partitions when a consumer dies; Redis leaves the dead consumer's
+  pending entries until someone claims them.
+
+### The added complexity
+
+You now operate a queue: trimming policy so the stream doesn't eat memory, a claimer loop, dead-lettering,
+idempotent consumers, and monitoring of pending-list size and idle times.
+
+## Choosing
+
+| | Pub/Sub | List queue | Stream | Kafka |
+| --- | --- | --- | --- | --- |
+| Stored? | no | until popped | until trimmed | until retention (disk) |
+| Every consumer type gets every message | yes, if connected | no (one list per type) | yes (one group per type) | yes (one group per type) |
+| Work split among workers | no | yes | yes (consumer group) | yes (by partition) |
+| Survives consumer crash | no | only with the move-to-processing trick | yes — pending + claim | yes — offsets |
+| Replay old messages | no | no | yes, by id | yes, by offset |
+| Scales across nodes | sharded pub/sub | by key | by key, manually | partitions |
+| Capacity | — | RAM | RAM | disk |
+
+Rule of thumb: pub/sub for live, lossy notifications; a stream for a modest, durable-enough work queue when you
+already run Redis; Kafka when the log is the backbone of the system.
+
+## Where it goes wrong
 
 | What happens | Why | You see | Protection |
 | --- | --- | --- | --- |
-| Subscriber misses messages | Pub/Sub stores nothing; it was disconnected or restarting | silent gaps | use a Stream when messages matter |
-| Subscriber disconnected by Redis | output buffer passed `client-output-buffer-limit pubsub` | client reconnects; burst of messages lost | faster consumer; don't publish big payloads |
-| Cluster bus saturated | classic `PUBLISH` broadcast to every node | high network use across the cluster | sharded Pub/Sub (`SPUBLISH`) |
-| "Expired" handler runs late | expired events fire on deletion, not at TTL | jobs run seconds to minutes late, or never if the listener was down | a sorted set of due times polled by a worker |
-| Stream eats all memory | no trimming | `used_memory` climbs; eviction or OOM | `MAXLEN ~` / `MINID` on every `XADD` |
-| Entries stuck in the PEL | consumer died holding them | `XPENDING` shows growing idle times | periodic `XAUTOCLAIM` |
-| Same entry processed twice | crash between process and `XACK`, or a claim racing a slow worker | duplicate side effects | idempotent processing |
-| Poison entry loops | claimed and crashing repeatedly | delivery count keeps rising | dead-letter after N deliveries |
-| Acked `XADD` vanishes | async replication + failover | missing entry, no error | `WAIT` for replicas (reduces, doesn't remove, the window) |
+| **Subscriber misses messages** | it was disconnected or restarting | gaps, no error anywhere | pub/sub only for lossy data; streams otherwise |
+| **Subscriber keeps getting disconnected** | slower than the publish rate; output-buffer limit | reconnect loop, bursts lost | faster consumers; smaller messages |
+| **Pub/sub load on every cluster node** | classic pub/sub broadcasts cluster-wide | network and CPU on all nodes | sharded pub/sub |
+| **Expired-key event arrives late** | fired on deletion, not at the deadline | timers fire seconds or minutes late | don't use expiry events as timers; use a sorted set of due times |
+| **Stream eats all memory** | never trimmed | memory climbs, eviction or out-of-memory | trim by length or by age on every append |
+| **Entries stuck pending** | consumer died holding them | pending list grows; idle times rise | periodic claiming |
+| **Same entry processed twice** | crash before acknowledging, or a claim racing a slow worker | duplicate side effects | idempotent processing |
+| **Poison entry loops forever** | it crashes every worker that claims it | delivery count keeps rising | dead-letter after N deliveries |
+| **Entries lost after failover** | async replication | acknowledged appends missing | accept it, or use Kafka for must-not-lose events |

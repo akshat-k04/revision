@@ -1,0 +1,22 @@
+---
+title: The policy is volatile-lru and memory is full. Why are writes failing instead of evicting?
+order: 1
+---
+
+There are millions of keys, memory is at the limit, and every write gets an out-of-memory error. Why
+doesn't Redis evict some?
+
+<Crux label="Answer">
+`volatile-*` policies may only evict keys that **have a TTL**. If the keys in memory don't have one, there
+is **nothing eligible**, and Redis behaves like noeviction: refuse writes, keep serving reads.
+
+How keys end up without a TTL even when "we always set one":
+
+- the value and the TTL were written in two separate steps, and the second never ran (crash, error, a code
+  path that forgot it);
+- a later write **replaced the whole value** without a TTL, which clears the old one;
+- another service shares the instance and writes permanent keys.
+
+Comparing the total key count with the count of keys that have a TTL shows it immediately. For a pure
+cache, an `allkeys-*` policy avoids the problem altogether.
+</Crux>

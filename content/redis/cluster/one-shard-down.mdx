@@ -1,22 +1,21 @@
 ---
-title: One master and its only replica die. Why does the whole cluster stop answering?
+title: One primary and its only replica die. Why does the whole cluster stop answering?
 order: 3
 ---
 
-Six nodes: three masters, three replicas. Host 2 dies, taking master B; B's replica was also on a host that
-was down for maintenance. Now even `GET`s for keys on A and C fail with `CLUSTERDOWN`.
+The cluster has 3 primaries, each with one replica. Primary B and B′ are on two VMs that fail together. Keys
+on A and C are fine — yet every request to every node fails.
 
 <Crux label="Answer">
-B's slots have **no owner** — no replica could take over. With the default
-`cluster-require-full-coverage yes`, a node that sees any slot uncovered refuses **all** queries. The
-reasoning: an application that silently gets a third of its keys missing is often worse off than one that
-gets a clear error.
+B's slots now have no owner and no replica to promote. By default the cluster's rule is "serve the whole
+keyspace or nothing", so every node refuses requests until those slots are covered again. The reasoning: an
+application that silently gets errors for a third of its keys is usually worse than a clear outage.
 
-Fixes:
+What to do:
 
-- keep each master's replica on a **different host and zone** from the master;
-- more than one replica for critical shards (Cluster also does **replica migration**: an orphaned master
-  borrows a spare replica from a master that has more than `cluster-migration-barrier`);
-- if partial availability suits the workload better, set `cluster-require-full-coverage no` — A and C keep
-  serving their slots.
+- put each primary and its replicas on **independent** machines (different hosts, racks or zones) so one
+  failure can't take a whole shard;
+- run more than one replica for important shards;
+- if partial availability really is better for you (a cache where misses are fine), switch the cluster to
+  keep serving the slots it still has.
 </Crux>

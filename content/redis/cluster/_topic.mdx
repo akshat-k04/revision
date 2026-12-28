@@ -1,212 +1,195 @@
 ---
 title: Redis Cluster
 slug: cluster
-part: scale
-order: 9
+part: scaling
+order: 11
 itemsLabel: Questions
-oneLiner: "16384 hash slots split across masters; clients route by slot, and nodes gossip to agree who owns what."
+oneLiner: "The keyspace is cut into 16384 slots spread over several primaries. Each key lives on exactly one of them, and clients go straight there."
 ---
 
-## Why Cluster exists
+## The problem: one primary is still the ceiling
 
-[Replication](/redis/replication) and [Sentinel](/redis/sentinel) give you copies and failover, but every
-write still goes to **one master**. That master caps you twice:
+With [replication](/redis/replication) and [Sentinel](/redis/sentinel), Redis survives a dead machine. But
+every key and every write still goes through **one primary**:
 
-- **Memory.** The whole dataset must fit in one machine's RAM.
-- **Write throughput.** One thread executes every write.
+- **Memory.** The whole dataset must fit in one machine's RAM (with headroom for forks). 500 GB of data needs
+  a 500+ GB machine — and every replica is that size too.
+- **Writes.** All writes run on one primary's single [execution thread](/redis/architecture). Replicas add
+  read capacity, never write capacity.
+- **Blast radius.** One primary's slowdown is everyone's slowdown.
 
-Cluster **shards** the keyspace across several masters, each with its own replicas, and builds failover in —
-no Sentinel needed. There is no proxy in the middle: clients talk to the right node directly.
+Adding replicas doesn't help any of these. The data itself has to be **split** across several primaries.
 
-## Hash slots
+## The solution: hash slots
 
-Redis doesn't assign keys to nodes. It assigns keys to **slots**, and slots to nodes.
+Redis Cluster divides the keyspace into **16384 hash slots**. Every key belongs to exactly one slot:
 
 ```text
 slot = CRC16(key) mod 16384
-
-  master A   slots     0 – 5460     + replica A1
-  master B   slots  5461 – 10922    + replica B1
-  master C   slots 10923 – 16383    + replica C1
 ```
 
-The indirection is the whole point. Moving data means **moving slots**: reassign slot 100 from A to D and
-only the keys in slot 100 move. Compare `hash(key) mod nodes`, where adding a node remaps almost every key.
+Each **primary owns a set of slots**, and each primary has its own replicas:
 
-Every node knows the full slot → node map, and a cluster-aware client caches it too.
+<Cluster title="3 shards · each a primary with one replica">
+  <Broker name="Primary A" note="slots 0 – 5460"><R leader>A</R><R>A′ replica</R></Broker>
+  <Broker name="Primary B" note="slots 5461 – 10922"><R leader>B</R><R>B′ replica</R></Broker>
+  <Broker name="Primary C" note="slots 10923 – 16383"><R leader>C</R><R>C′ replica</R></Broker>
+</Cluster>
 
-## Hash tags: putting keys together on purpose
+Why slots instead of "hash the key across N servers": slots are a fixed, stable layer in between. Adding a
+fourth primary doesn't rehash every key — you **move some slots** to it, and only the keys in those slots
+move. Which server owns a slot is just a table that can change; which slot a key is in never changes.
 
-A command touching several keys — `MGET`, `SUNION`, `RENAME`, a [`MULTI`/Lua script](/redis/transactions-lua) —
-runs on one node, so **all its keys must be in the same slot**. Otherwise you get:
+### Keeping related keys together: hash tags
 
-```text
-(error) CROSSSLOT Keys in request don't hash to the same slot
-```
+Normally `user:42:cart` and `user:42:orders` land in unrelated slots, probably on different primaries. But
+some operations need several keys at once — and a single command can only work on keys that live on the
+**same node**, in the **same slot**.
 
-A **hash tag** controls which part of the key is hashed: if the key contains `{`, and a `}` after it, with
-**at least one character between**, only that substring is hashed.
+A **hash tag** fixes this: if a key contains `{…}`, only the text inside the **first** pair of braces with
+something between them is hashed.
 
-| Key | Hashed part | Note |
+| Key | What is hashed | Effect |
 | --- | --- | --- |
-| `user:1000:cart` | the whole key | |
-| `{user:1000}:cart` | `user:1000` | same slot as `{user:1000}:profile` |
-| `foo{}{bar}` | the whole key | the **first** `{…}` is empty, so no tag |
-| `foo{{bar}}` | `{bar` | from the first `{` to the first `}` after it |
-| `foo{bar}{zap}` | `bar` | only the first tag counts |
+| `user:42:cart` | the whole key | some slot |
+| `{user:42}:cart` | `user:42` | same slot as every other `{user:42}…` key |
+| `{user:42}:orders` | `user:42` | same slot as the cart |
+| `x{}{user:42}` | the whole key — the first `{}` is empty | not tagged |
 
-Tags are a trade: everything with the same tag lands on **one** slot, so one huge tag (`{global}`) recreates
-a single-node bottleneck.
+The price: everything with the same tag lands on one slot, so a tag shared by too many keys recreates the
+"one big key" problem on one node.
+
+### Clients go straight to the owner
+
+There's no proxy in the middle. A cluster-aware client:
+
+1. asks any node for the **slot map** (which primary owns which slot ranges) and caches it;
+2. computes each key's slot itself and sends the request **directly** to the owner.
+
+When its map is out of date, the node that receives the request tells it where to go instead.
+
+### MOVED: the slot lives elsewhere now
+
+<Sequence title="Stale slot map" actors="Client, Node A, Node C">
+  <Msg from="Client" to="Node A">read user:42:cart (slot 12984)</Msg>
+  <Msg from="Node A" to="Client" reply>MOVED: slot 12984 is on Node C</Msg>
+  <Msg from="Client" to="Client">update the slot map</Msg>
+  <Msg from="Client" to="Node C">read user:42:cart</Msg>
+  <Msg from="Node C" to="Client" reply>value</Msg>
+</Sequence>
+
+**MOVED** means "this slot has a new permanent owner". The client retries there and updates its map (often
+by re-fetching the whole map), so subsequent requests go to the right node first time.
+
+### ASK: the slot is moving right now
+
+Moving a slot means copying its keys one by one from the old owner to the new one. In the middle, some keys of
+that slot are already on the new node and some are still on the old one.
+
+<Sequence title="Request during a slot migration" actors="Client, Node A (old owner), Node B (new owner)">
+  <Msg from="Client" to="Node A (old owner)">read user:42:cart</Msg>
+  <Msg from="Node A (old owner)" to="Node A (old owner)">key not here — already moved</Msg>
+  <Msg from="Node A (old owner)" to="Client" reply>ASK: try Node B, just this once</Msg>
+  <Msg from="Client" to="Node B (new owner)">"I was sent here" + read user:42:cart</Msg>
+  <Msg from="Node B (new owner)" to="Client" reply>value</Msg>
+</Sequence>
+
+**ASK** is a one-off detour: the slot still officially belongs to A, so the client must **not** update its
+map. It also has to tell B "I was sent by an ASK", because B doesn't own the slot yet and would otherwise
+reply MOVED back to A. Once the last key has moved, the slot officially changes owner and clients start
+getting MOVED.
+
+Try it: compare `user:1000:cart` with `{user:1000}:cart` and `{user:1000}:orders` to see hash tags put keys
+in one slot. Then migrate the slot of one of them, move a key, and look it up (ASK); finish the migration
+and look it up again (MOVED, until the client refreshes its map).
 
 <HashSlotDemo />
 
-Things to try: compare `user:1000:cart` with `{user:1000}:cart` and `{user:1000}:orders`. Then start
-migrating a slot range and look up a key whose slot is moving — the answer changes from a direct hit to `ASK`,
-and to `MOVED` once the migration finishes.
+### How nodes agree: the cluster bus
 
-## The topology
+Every node keeps its own copy of the cluster's layout and talks to the others on a second port (the client
+port + 10000) — the **cluster bus**. Nodes constantly ping each other, and every message carries the
+sender's view: which slots it owns, its **configuration epoch** (a version number for its claim), and gossip
+about a few other nodes. If two nodes ever claim the same slot, the claim with the **higher epoch wins**;
+every failover and every finished slot move takes a new, higher epoch.
 
-<Cluster title="3 masters · 1 replica each · replicas on different hosts">
-  <Broker name="Host 1" note="10.0.0.1"><R leader>A · 0–5460</R><R>replica of C</R></Broker>
-  <Broker name="Host 2" note="10.0.0.2"><R leader>B · 5461–10922</R><R>replica of A</R></Broker>
-  <Broker name="Host 3" note="10.0.0.3"><R leader>C · 10923–16383</R><R>replica of B</R></Broker>
-</Cluster>
+**Why 16384 slots?** The sender's slot ownership is sent as a bitmap in every ping — 16384 bits is 2 KB.
+65536 slots would make every heartbeat 8 KB. And Cluster is designed for at most about 1000 primaries, where
+16384 slots still gives each one plenty of granularity.
 
-Each node opens two ports:
+### Failover is built in
 
-- the **client port** (6379) for commands;
-- the **cluster bus** (client port + 10000, i.e. 16379, or `cluster-port`) — a binary protocol for gossip,
-  failure detection and failover votes. Firewalls that block it break the cluster silently.
+No Sentinel is needed; the primaries do the voting.
 
-## Gossip: how nodes agree
-
-There is no central metadata server. Every node periodically `PING`s a few random others and gets a `PONG`;
-each message carries the sender's **slot bitmap** (which slots it owns), its **configEpoch**, and gossip
-about a few other nodes it has heard of. Through these, the whole cluster converges on one slot map.
-
-**configEpoch** settles conflicts: if two nodes claim the same slot, the claim with the **higher**
-configEpoch wins. Every failover and every completed slot move takes a new, unique, higher epoch.
-
-### Why 16384 slots and not 65536?
-
-The slot bitmap travels in **every ping and pong header**. 16384 bits = **2 KB**; 65536 bits would be 8 KB
-per heartbeat. And Cluster is designed for up to ~1000 masters, where 16384 slots still gives each master
-plenty to rebalance. More slots would cost bandwidth and buy nothing.
-
-## Routing: smart clients, MOVED and ASK
-
-A client may send a command to **any** node. If that node doesn't own the key's slot, it doesn't proxy —
-it **redirects**.
-
-<Sequence title="MOVED — the slot lives elsewhere, permanently" actors="Client, Node A, Node B">
-  <Msg from="Client" to="Node A">GET user:42 (slot 7000)</Msg>
-  <Msg from="Node A" to="Client" reply>-MOVED 7000 10.0.0.2:6379</Msg>
-  <Msg from="Client" to="Client">update map: 7000 → B (often: refresh the whole map)</Msg>
-  <Msg from="Client" to="Node B">GET user:42</Msg>
-  <Msg from="Node B" to="Client" reply>value</Msg>
-</Sequence>
-
-A smart client loads the map at start-up (`CLUSTER SHARDS`, or the older `CLUSTER SLOTS`) and sends
-each command straight to the owner, so in steady state there are **no** redirects. `MOVED` only appears after
-the map changed — a failover, or a resharding — and tells the client to fix its cache.
-
-During a slot migration some keys of a slot are already on the target and some aren't yet. That needs a
-different, **one-off** redirect:
-
-<Sequence title="ASK — this slot is mid-migration from A to B" actors="Client, Node A, Node B">
-  <Msg from="Client" to="Node A">GET user:42 (slot 7000, MIGRATING on A)</Msg>
-  <Msg from="Node A" to="Node A">key not here any more</Msg>
-  <Msg from="Node A" to="Client" reply>-ASK 7000 10.0.0.2:6379</Msg>
-  <Msg from="Client" to="Node B">ASKING</Msg>
-  <Msg from="Client" to="Node B">GET user:42</Msg>
-  <Msg from="Node B" to="Client" reply>value</Msg>
-  <Event at="Client" tone="info">map NOT updated — next key in slot 7000 still goes to A first</Event>
-</Sequence>
-
-| | `MOVED` | `ASK` |
-| --- | --- | --- |
-| Means | the slot belongs to that node now | just this key, just this once, try that node |
-| Client updates its slot map | yes | no |
-| Needs `ASKING` first | no | yes — B only serves an `IMPORTING` slot to a client that said `ASKING` |
-
-## Resharding: moving a slot
-
-`redis-cli --cluster reshard` (or `rebalance`) moves slots one at a time:
-
-<Flow title="Move slot 7000 from A to B">
-  <Step actor="Operator → B" title="CLUSTER SETSLOT 7000 IMPORTING A">
-    B will now accept commands for slot 7000 — but only after `ASKING`.
+<Flow title="Primary B dies">
+  <Step actor="Each node" title="Possibly failing">
+    A node that hasn't heard from B within the node timeout (15 seconds by default) marks it "possibly
+    failing" — its own opinion only.
+    <Breaks>A long pause on B (a slow command, a huge fork) looks exactly like death and can trigger a needless failover.</Breaks>
   </Step>
-  <Step actor="Operator → A" title="CLUSTER SETSLOT 7000 MIGRATING B">
-    A keeps serving keys of 7000 it still has; for keys it doesn't have, it replies `ASK`.
-    <Breaks>A multi-key command whose keys are split between A and B right now gets `TRYAGAIN`. The client must retry later.</Breaks>
+  <Step actor="Primaries" title="Failed, by majority">
+    These opinions spread by gossip. When a node has reports from a **majority of primaries** that B is
+    unreachable, it marks B **failed** and broadcasts it.
   </Step>
-  <Step actor="Operator → A" title="CLUSTER GETKEYSINSLOT + MIGRATE, in batches">
-    `MIGRATE` atomically copies a batch of keys to B and deletes them from A. It **blocks** both nodes
-    while each batch transfers.
-    <Breaks>A single huge key (a 2 GB hash) blocks both nodes for the whole transfer — latency spike or even a failover triggered by the pause.</Breaks>
+  <Step actor="B's replica" title="Ask for votes">
+    B′ waits a short, rank-based delay (the most up-to-date replica tends to go first), increments the
+    cluster's epoch, and asks every primary to vote for it.
   </Step>
-  <Step actor="Operator → all" title="CLUSTER SETSLOT 7000 NODE B">
-    Slot ownership flips; B bumps its configEpoch and gossip spreads it. Clients still sending to A now get
-    `MOVED`.
+  <Step actor="Primaries" title="Vote">
+    Each primary votes for at most one replica of B per epoch. With a majority of primaries' votes, B′ wins.
+    <Breaks>Fewer than a majority of primaries are reachable: no replica can win, and B's slots stay without an owner.</Breaks>
+  </Step>
+  <Step actor="B′" title="Take over the slots">
+    B′ becomes a primary with a new, higher configuration epoch, and announces B's slots as its own. Clients
+    get MOVED to it. When B returns, it sees the higher epoch and becomes B′'s replica.
   </Step>
 </Flow>
 
-## Failover inside the cluster
+### Resharding: moving slots
 
-<Flow title="Master B stops answering">
-  <Step actor="Each node" title="PFAIL">
-    A node that gets no `PONG` from B within `cluster-node-timeout` (default 15 s) flags it **PFAIL** —
-    possibly failing, its own view.
-  </Step>
-  <Step actor="Masters" title="FAIL">
-    PFAIL reports travel in gossip. When a node collects PFAIL/FAIL reports about B from a **majority of
-    masters**, it marks B **FAIL** and broadcasts it. Now everyone agrees.
-  </Step>
-  <Step actor="B's replicas" title="Run an election">
-    Each replica of B waits a short delay — the **better its replication offset, the shorter the delay** — so
-    the most up-to-date replica usually asks first. It increments the cluster's `currentEpoch` and asks every
-    master for a vote.
-    <Breaks>A majority of masters is unreachable (or down): no replica can win. B's slots stay unserved.</Breaks>
-  </Step>
-  <Step actor="Masters" title="Vote">
-    Each master votes for at most one replica of B per epoch, and only if B is FAIL. A replica with votes
-    from a **majority of masters** wins.
-  </Step>
-  <Step actor="Winning replica" title="Take over the slots">
-    It becomes master, gets a new **configEpoch**, and announces B's slots as its own. Higher epoch wins, so
-    every node — and old B when it returns — accepts the new owner. Old B becomes its replica.
-  </Step>
-</Flow>
+Adding a node, removing one, or rebalancing is done by moving slots. For each slot: mark it "migrating" on
+the old owner and "importing" on the new one, copy its keys across in batches (each key moved atomically),
+then announce the new owner. The cluster keeps serving the whole time — that's what ASK is for.
 
-Note what decides failover: **masters vote, replicas don't**. Three masters is the minimum for a cluster to
-survive losing one. And as with Sentinel, writes acknowledged by B that hadn't reached the replica are lost;
-the window is bounded by `cluster-node-timeout`, because a master cut off from the majority of masters stops
-accepting writes after that long.
+## The disadvantages
 
-`CLUSTER FAILOVER` run on a replica does a **manual** failover with no data loss: the master stops clients,
-waits for the replica to catch up, then hands over.
+**Multi-key operations need one slot.** A command or a transaction that touches several keys fails with a
+cross-slot error unless they all hash to the same slot. Joins, set intersections across users, "read these
+50 keys at once" — all must be designed around hash tags, or done one key at a time by the client.
 
-## What changes for you in Cluster mode
+**Only database 0.** Cluster has a single keyspace; the numbered databases of standalone Redis aren't
+available.
 
-| Thing | Standalone | Cluster |
-| --- | --- | --- |
-| Databases | `SELECT 0–15` | only database 0; `SELECT` errors |
-| Multi-key commands, `MULTI`, Lua | any keys | all keys in one slot (use hash tags) |
-| `KEYS` / `SCAN` | whole dataset | one node only — iterate every master |
-| Pub/Sub | per server | `PUBLISH` broadcast to every node; `SPUBLISH` (7.0) sharded by channel slot |
-| Reads from replicas | connect to the replica | connect, then `READONLY` on that connection |
-| Partial availability | n/a | `cluster-require-full-coverage yes` (default): if **any** slot has no owner, **every** node refuses queries |
+**Hot keys and hot slots can't be split.** One key lives in one slot on one primary. A celebrity's
+follower counter that gets 30% of all traffic makes one primary hot no matter how many nodes you add.
 
-## Failure cases
+**Losing a shard can stop everything.** By default, if **any** slot has no working owner — a primary and
+all its replicas down, or no majority of primaries to elect a replacement — **every** node refuses requests,
+because the cluster can't serve the full keyspace. (It can be configured to keep serving the slots it does
+have.)
+
+**Writes can still be lost.** Replication inside each shard is still asynchronous. A primary cut off from the
+majority keeps accepting writes until its node timeout expires, then stops; writes in that window are lost
+when it rejoins as a replica.
+
+**Smarter clients.** Clients must understand slots, MOVED and ASK, and keep connections to every primary.
+
+## The added complexity
+
+- **Key design.** Deciding hash tags up front — what must be in one slot, without making any slot too big.
+- **Operations.** Resharding, rebalancing, adding and removing nodes are operational procedures with their
+  own failure modes (a migration interrupted halfway leaves slots in "migrating" state until finished).
+- **More nodes.** Three primaries is the minimum for a majority, and each needs at least one replica on a
+  different machine — six processes for the smallest safe cluster.
+- **Two ports per node.** The client port and the bus port must both be reachable between all nodes.
+
+## Where it goes wrong
 
 | What happens | Why | You see | Protection |
 | --- | --- | --- | --- |
-| **Hot key / hot slot** | one key (or one hash tag) gets most traffic; it lives on one node | one master at 100% CPU, others idle; adding nodes doesn't help | split the key; avoid broad tags; local caching for read-hot keys |
-| **`CROSSSLOT` errors** | multi-key command over keys in different slots | errors after moving from standalone | design keys with hash tags up front |
-| **Whole cluster down for one shard** | a master and all its replicas lost; full coverage required | `CLUSTERDOWN The cluster is down` from every node | ≥ 1 replica per master on other hosts; consider `cluster-require-full-coverage no` |
-| **No failover possible** | majority of masters lost or partitioned | failed slots stay down | odd number of masters ≥ 3, spread across zones |
-| **Writes lost after a partition** | isolated master accepted writes until `cluster-node-timeout` | missing writes after it rejoins as replica | shorter node timeout (more false failovers); `WAIT` |
-| **Stale client map** | client ignores `MOVED` or never refreshes | redirect storm, extra latency | cluster-aware client that refreshes on `MOVED` |
-| **Bus port blocked** | firewall allows 6379, not 16379 | nodes can't gossip; `cluster_state:fail` | open client port + 10000 |
-| **Migration stalls on a big key** | `MIGRATE` blocks both nodes for the transfer | latency spike, maybe a spurious failover | keep keys small; migrate off-peak |
+| **Cross-slot errors** | a multi-key operation spans slots | errors from code that worked on standalone Redis | hash tags; per-key operations |
+| **Whole cluster refuses requests** | a primary and all its replicas down (or no majority) | every node reports the cluster is down | ≥1 replica per primary on other machines; partial-coverage setting if acceptable |
+| **One node at 100% CPU** | hot key or a tag shared by too many keys | the others idle | spread keys; local caching; split hot counters |
+| **Extra latency, redirect storms** | client with a stale slot map or no cluster support | many MOVED replies | cluster-aware client that refreshes its map |
+| **Writes lost after a partition** | isolated primary accepted writes until its node timeout | writes missing after it rejoins | shorter node timeout (more false failovers); wait for replicas |
+| **Nodes can't see each other** | bus port blocked by a firewall | cluster never becomes healthy | open client port + 10000 between nodes |

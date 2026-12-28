@@ -1,0 +1,20 @@
+---
+title: A hash went from 2 KB to 12 KB after one write. Why?
+order: 3
+---
+
+A product hash with 20 short fields has used about 2 KB for months. After a deploy, the same keys use
+several times more memory. The number of fields didn't change.
+
+<Crux label="Answer">
+The deploy added a field whose value is **longer than 64 bytes** (a description, a JSON fragment). That
+one value broke the compact-layout limit, so the hash was rebuilt as a real hash table: each field became a
+separately allocated entry with pointers, instead of a few bytes in one packed block.
+
+Two follow-ons:
+
+- **It's one-way.** Removing the long field doesn't convert the key back. Only rewriting the key (or a
+  restart) brings it back to the compact layout.
+- **Fix the shape, not the limit.** Store the long value under its own key. Raising the 64-byte limit
+  instead makes every hash's operations scan longer values in a flat block.
+</Crux>

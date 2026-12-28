@@ -2,155 +2,187 @@
 title: Distributed Locks
 slug: distributed-locks
 part: patterns
-order: 13
+order: 6
 itemsLabel: Questions
-oneLiner: "A Redis lock is a key with a TTL. It's a lease, not a lock — and a lease can expire while you still think you hold it."
+oneLiner: "A Redis lock is a key with an expiry — a lease, not a lock. Every refinement makes the lease safer; none makes it a true lock."
 ---
 
-## Why a lock, and what kind
+## Where this starts
 
-Several instances of a service must not do the same thing at once: two workers charging the same
-invoice, two cron pods running the nightly job. Within one process you'd use a mutex. Across machines
-you need something all of them can see — and Redis, already there and fast, is the obvious candidate.
+Several instances of a service must not do the same thing at the same time: two workers charging the same
+invoice, two pods running the nightly job, two requests reserving the last seat. Inside one process you'd use a
+mutex. Across machines, you need something every instance can see — and Redis, fast and already shared, is the
+obvious candidate.
 
-Before choosing, ask **what happens if two holders overlap anyway**:
+Before choosing how, ask one question: **what happens if two holders overlap anyway?**
 
-- **Efficiency lock** — overlap wastes work (a report generated twice, an email sent twice). Rare
-  overlap is acceptable. A single Redis lock is a good fit.
-- **Correctness lock** — overlap corrupts data (a balance decremented twice, a file overwritten).
-  Then the lock alone is never enough: you need **fencing** at the resource, and ideally a consensus
-  system (etcd, ZooKeeper) rather than Redis.
+- **Efficiency lock** — overlap wastes work (a report generated twice, an email sent twice). Rare overlap is
+  acceptable. A single Redis lock is a good fit.
+- **Correctness lock** — overlap corrupts data (a balance charged twice, a file overwritten). Then a lock alone is
+  never enough, as this page shows.
 
-Everything below explains why that distinction matters.
+```text
+a key only one client can create            ← mutual exclusion while everything works
+  + an expiry                               ← a crashed holder doesn't block forever
+  + a random token, checked on release      ← you never release someone else's lock
+  + renewal while working                   ← long jobs don't lose the lock mid-way
+  + fencing token checked by the resource   ← a paused, expired holder can't do damage
+  (Redlock: majority of 5 independent nodes ← one node's failover doesn't hand the lock out twice)
+```
 
-## Acquire: one atomic command
+## Acquire: create-if-absent, with an expiry
 
-`SET lock:invoice:42 <random-token> NX PX 30000`
+### The problem
 
-- **`NX`** — only set if the key doesn't exist. Exactly one client wins; the rest get nil.
-- **`PX 30000`** — the key expires in 30 s. If the holder crashes, the lock frees itself. Without a TTL,
-  a crashed holder locks the resource forever.
-- **`<random-token>`** — a value unique to this acquisition (a UUID). It's how the holder later proves
-  the lock is still **its** lock.
+Every instance must agree on one winner, and the winner might crash while holding the lock.
 
-Why not the old `SETNX` then `EXPIRE`? Two commands. Crash between them and the key has no TTL — a
-permanent lock. One `SET … NX PX` is atomic.
+### The solution
 
-## Release: compare, then delete
+The lock is a key, e.g. `lock:invoice:42`. Acquiring means **creating it only if it doesn't exist** — Redis runs
+that as one atomic command, so exactly one client wins and the others are told it already exists. In the same
+command, the key gets an **expiry** (say 30 seconds), so if the holder crashes, the lock frees itself. And the
+value is a **random token** unique to this acquisition.
 
-A plain `DEL` is wrong. Consider: A acquires with a 30 s TTL, then stalls for 35 s. The lock expired at
-30 s and B acquired it. A wakes up and `DEL`s — **deleting B's lock**. Now C can acquire while B is
-still working.
+All three must happen in **one** command. Creating the key and then setting its expiry as a second step leaves a
+window where a crash produces a lock with no expiry — held forever.
 
-So release must be **"delete only if the value is still my token"**, and that check-and-delete must be
-atomic — a `GET` followed by a `DEL` has the same race in a smaller window. Classically this is a
-three-line Lua script (`if GET(key) == token then DEL(key)`), run with `EVAL` so nothing can run in
-between (see [Lua](/redis/transactions-lua)). Redis 8.4 added a native form, `DELEX key IFEQ token`.
+### The disadvantage: releasing naively
 
-<Flow title="Lifecycle of a lock">
-  <Step actor="Client A" title="SET lock token-A NX PX 30000">
-    Wins. A now holds a **lease** for at most 30 s.
-    <Breaks>The master acknowledges, then crashes before replicating the key. A replica is promoted without it, and B acquires the "same" lock. Replication is asynchronous — see [replication](/redis/replication).</Breaks>
+Release looks like "delete the key". But consider: A acquires with a 30-second expiry, then stalls for 35 seconds.
+At 30 s the key expired and B acquired it. A wakes up and deletes the key — **deleting B's lock** — and now C can
+acquire while B is still working.
+
+## Release: only if it's still mine
+
+### The solution
+
+Release must mean **"delete the key only if its value is still my token"** — and the check and the delete must be
+**one atomic step**. A read followed by a delete from the client has the same race in a smaller window. The classic
+way is a tiny server-side script (see [transactions and scripts](/redis/transactions-scripts)); Redis 8.4 added a
+native compare-and-delete that does the same.
+
+That's why the token must be random and unique per acquisition: it's the holder's proof of ownership.
+
+### The disadvantage: the lease can run out while you work
+
+The expiry was a guess about how long the work takes. Long jobs, slow dependencies or a pause can outlast it.
+
+## Renewal (watchdog)
+
+### The problem
+
+Pick a short expiry and long jobs lose the lock mid-way; pick a long one and a crashed holder blocks everyone for
+that long.
+
+### The solution
+
+Keep the expiry short and have the holder **extend** it periodically while it's still working — again
+"extend only if the value is still my token", atomically. Client libraries call this a watchdog: a background
+timer that renews the lock every third of its lifetime until the work finishes.
+
+### The disadvantage: a paused process can't renew
+
+The holder's whole process can stop: a long garbage-collection pause, the VM being suspended, memory swapped to
+disk, a network partition. Its watchdog stops too. The lease expires, someone else acquires — and then the first
+holder **resumes, still believing it holds the lock**. It has no way to notice in time: it can check right before
+writing and still be paused between the check and the write.
+
+<Flow title="Lifecycle of a lock, and where each step fails">
+  <Step actor="Client A" title="Create the lock key with a token and a 30 s expiry">
+    Wins. A holds a **lease** for at most 30 s.
+    <Breaks>The primary confirms, then crashes before the key reached its replica. The replica is promoted without the key, and B acquires the "same" lock. See [replication](/redis/replication).</Breaks>
   </Step>
-  <Step actor="Client A" title="Do the work">
-    Must finish well inside the TTL.
-    <Breaks>A stalls — GC pause, swapped-out process, slow disk, network partition — for longer than the TTL. The key expires; B acquires. **Two holders.** A has no way to notice until it next checks.</Breaks>
+  <Step actor="Client A" title="Do the work, renewing while it runs">
+    <Breaks>A pauses (GC, swap, suspended VM) longer than the expiry. The watchdog pauses too. The key expires; B acquires. **Two holders.**</Breaks>
   </Step>
-  <Step actor="Client A" title="Extend if needed">
-    Long jobs refresh the TTL periodically — also compare-then-`PEXPIRE`, so A only extends its own lock.
-    <Breaks>The extend arrives after the key already expired: it must fail, and A must stop working, not carry on.</Breaks>
+  <Step actor="Client A" title="Write to the protected resource">
+    <Breaks>A resumes and writes, unaware it lost the lock. Without fencing, the resource accepts it.</Breaks>
   </Step>
-  <Step actor="Client A" title="Release with compare-and-delete">
-    Deletes only if the value is still `token-A`.
+  <Step actor="Client A" title="Release: delete only if the token still matches">
+    <Breaks>The token no longer matches (B holds it now). The release correctly does nothing — but the damage from the previous step is already done.</Breaks>
   </Step>
 </Flow>
 
-### Watchdogs
+## Fencing tokens
 
-Picking a TTL is a trade-off: too short and slow-but-alive holders lose the lock; too long and a crashed
-holder blocks everyone for that long. Libraries such as Redisson use a **watchdog**: a short lease
-(30 s by default) renewed by a background thread every third of that, for as long as the process is
-alive. A crash stops the renewals and the lock expires quickly.
+### The problem
 
-It doesn't solve the pause problem — a stop-the-world GC also stops the watchdog thread, and the lease
-lapses exactly as before.
+No client-side check can stop a holder that was paused between its check and its write. The protection has to be
+where the write lands.
 
-## The fundamental problem: a lease can't stop a paused process
+### The solution
 
-No timeout-based lock can prevent this: the holder checks it has the lock, then pauses before acting.
-During the pause the lease expires and someone else gets it. When the holder resumes it acts on a
-belief that is no longer true. Clocks and pauses aren't bounded in real systems, so this can't be
-fixed on the lock side. Martin Kleppmann's 2016 critique of Redis locks makes exactly this point.
+Every successful acquisition also gets a **number that only ever increases** (for example, from an atomic counter
+incremented on each acquisition). The holder sends that number with every write to the protected resource, and the
+**resource** remembers the highest number it has seen and **rejects anything lower**.
 
-The fix is on the **resource** side: **fencing tokens**.
-
-- Every successful acquisition also gets a **number that only goes up** — e.g. `INCR lock:invoice:42:fence`
-  in the same script that acquires.
-- The holder sends that number with every write to the protected resource.
-- The resource **remembers the highest token it has seen and rejects anything lower**.
-
-<Sequence title="A GC pause, then fencing saves the data" actors="Client A, Redis, Client B, Storage">
-  <Msg from="Client A" to="Redis">acquire</Msg>
-  <Msg from="Redis" to="Client A" reply>OK, token 33</Msg>
-  <Event at="Client A" tone="bad">stop-the-world GC for 40 s</Event>
-  <Event at="Redis" tone="info">lease expires at 30 s</Event>
-  <Msg from="Client B" to="Redis">acquire</Msg>
-  <Msg from="Redis" to="Client B" reply>OK, token 34</Msg>
-  <Msg from="Client B" to="Storage">write (token 34)</Msg>
-  <Msg from="Storage" to="Client B" reply>OK — highest seen = 34</Msg>
-  <Msg from="Client A" to="Storage" fail>write (token 33)</Msg>
-  <Msg from="Storage" to="Client A" reply>rejected: 33 is older than 34</Msg>
+<Sequence title="A paused holder is fenced off" actors="Client A, Redis, Client B, Storage">
+  <Msg from="Client A" to="Redis">acquire lock</Msg>
+  <Msg from="Redis" to="Client A" reply>OK, fencing token 33</Msg>
+  <Event at="Client A" tone="bad">GC pause — 40 s</Event>
+  <Event at="Redis" tone="info">lock expires</Event>
+  <Msg from="Client B" to="Redis">acquire lock</Msg>
+  <Msg from="Redis" to="Client B" reply>OK, fencing token 34</Msg>
+  <Msg from="Client B" to="Storage">write, token 34</Msg>
+  <Msg from="Storage" to="Client B" reply>OK (highest seen: 34)</Msg>
+  <Msg from="Client A" to="Storage">write, token 33</Msg>
+  <Msg from="Storage" to="Client A" reply fail>rejected: 33 is lower than 34</Msg>
 </Sequence>
 
-Fencing needs the resource to cooperate — a database row with a `fence` column and a conditional
-update, for example. If the resource can't check tokens, the lock is an efficiency lock whether you like
-it or not. And the counter must itself never go backwards — if Redis can lose it on failover, so can
-your fencing.
+### The disadvantages
 
-## Redlock: surviving one Redis failure
+- **The resource must cooperate.** A database can check it with a conditional update ("only if the stored token is
+  lower"); an email provider or a payment gateway usually can't.
+- At that point, much of the safety comes from the resource's check, not from Redis — which is the point of the
+  criticism below.
 
-A single Redis master, or a master with asynchronous replicas, can lose a lock on crash/failover.
-**Redlock** (antirez) uses **N independent masters** — typically 5, no replication between them:
+## Failover and Redlock
 
-<Flow title="Redlock acquire, N = 5">
-  <Step actor="Client" title="Note the start time">
-    T1 = now.
-  </Step>
-  <Step actor="Client" title="SET … NX PX ttl on all 5, with a short per-node timeout">
-    A down node costs a few ms, not the whole TTL.
-  </Step>
-  <Step actor="Client" title="Count and check the time">
-    Acquired only if **a majority (≥ 3)** said OK **and** elapsed time (now − T1) is well under the TTL.
-    The lock's **validity** = TTL − elapsed − an allowance for clock drift.
-    <Breaks>A node that granted the lock crashes and restarts without it (no fsync of the key). Another client can now get a majority including it. Redlock asks crashed nodes to stay down for at least a TTL before rejoining.</Breaks>
-  </Step>
-  <Step actor="Client" title="Failed? Release on all nodes">
-    Including ones that didn't answer — they may have set it.
-  </Step>
-</Flow>
+### The problem
 
-The criticisms, which still stand:
+With one Redis primary and a replica, the lock key may not reach the replica before the primary dies; after
+failover the new primary doesn't have it, and a second client acquires. And without replication, the single node is
+a single point of failure.
 
-- It relies on **timing assumptions** — bounded pauses, bounded network delay, clocks that drift
-  slowly and don't jump. A clock step (NTP correction) on one node can expire its key early and break the
-  majority.
-- It provides **no fencing token**, so the paused-holder problem above remains in full.
-- It costs 5 independent Redis deployments for one lock.
+### The solution: Redlock
 
-antirez's response is that with monotonic clocks and reasonable operations the assumptions hold. The
-practical consensus: Redlock is more resilient than a single node for **efficiency** locks; for
-**correctness**, use a system built on consensus (etcd leases, ZooKeeper ephemeral nodes — both give you
-a fencing-capable version number) *and* fence at the resource.
+Use **N independent Redis primaries** (typically 5, no replication between them). To acquire:
 
-## Failure cases
+1. Note the current time.
+2. Try to create the lock key with the same token on all 5, each with a short per-node timeout.
+3. The lock is held only if it was created on a **majority** (3 of 5) **and** the time spent acquiring is well under
+   the expiry. The remaining validity is the expiry minus the time taken (minus an allowance for clock drift).
+4. If not, release it on all nodes and retry after a random delay.
+
+One node failing or losing the key doesn't hand the lock to someone else, because they would also need a majority.
+
+### The disadvantages and the criticism
+
+- **It still relies on timing.** Redlock assumes bounded process pauses, bounded network delay and clocks that run at
+  roughly the same rate. A GC pause after acquiring still produces two holders — so fencing is still needed for
+  correctness. Martin Kleppmann's well-known critique argues that if you need fencing anyway, Redlock's extra
+  machinery buys little; Redis's author replied that the timing assumptions are reasonable in practice. Both agree
+  it isn't a consensus protocol.
+- **Restarts need care.** A node that restarts without persisting the key can let a second client reach a majority;
+  restarted nodes should stay out of service for longer than the maximum lock expiry.
+- **Operational cost:** five independent Redis servers for locks alone.
+
+## Choosing
+
+| Need | Use |
+| --- | --- |
+| avoid duplicate work; rare overlap is acceptable | a single Redis lock: create-if-absent + expiry + token + safe release |
+| long jobs | the above + renewal |
+| overlap would corrupt data, resource can check a number | Redis lock (or Redlock) **plus fencing tokens** at the resource |
+| overlap would corrupt data, no fencing possible | a consensus system (etcd, ZooKeeper, a database row lock in the same transaction as the write) — and design for idempotency |
+
+## Where it goes wrong
 
 | What happens | Why | You see | Protection |
 | --- | --- | --- | --- |
-| Lock held forever | `SETNX` then crash before `EXPIRE`, or no TTL | every worker blocked | one `SET … NX PX` |
-| Someone else's lock deleted | plain `DEL` after own lease expired | three holders at once | compare-and-delete with a token |
-| Two holders | holder paused longer than the TTL | duplicate side effects | fencing tokens at the resource |
-| Two holders after failover | lock not replicated before master died | duplicate side effects, no errors | Redlock; consensus store; fencing |
-| Lock lost while working | TTL too short for the job | job races with another worker | watchdog/extend; stop work when extend fails |
-| Long blockage after a crash | TTL too long | nothing runs until expiry | short lease + watchdog |
-| Redlock majority broken | clock jump or a restarted node without the key | two clients both get ≥ 3 | monotonic clocks; delayed restart; fencing |
-| Lock contention melts Redis | all workers spin on `SET NX` | high Redis CPU | back off with jitter; queue the work instead |
+| **Lock held forever** | key created without an expiry (two-step acquire, crash in between) | nobody can acquire | create key and expiry in one command |
+| **Another holder's lock released** | plain delete on release after the lease expired | overlapping work | compare token and delete atomically |
+| **Two holders** | holder paused longer than the expiry | duplicate side effects | renewal; fencing tokens at the resource |
+| **Lock lost on failover** | key not replicated before the primary died | two holders right after a failover | Redlock, or fencing; accept for efficiency locks |
+| **Everyone waits after a crash** | long expiry chosen "to be safe" | work stalls for the full expiry | short expiry + renewal |
+| **Thundering retries** | all waiters retry at the same instant | spikes on the lock key | random backoff |

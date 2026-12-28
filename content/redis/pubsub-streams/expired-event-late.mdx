@@ -1,19 +1,18 @@
 ---
-title: Why did the "key expired" event arrive 40 seconds after the TTL ran out?
+title: Why did my "key expired" notification arrive minutes after the TTL?
 order: 3
 ---
 
-A service sets `SET hold:seat:12 … EX 600` and listens for `__keyevent@0__:expired` to release the
-seat. Sometimes the event comes late; once it never came.
+A team uses keyspace notifications as timers: set a key with a 30-minute TTL, and act when the "expired" event
+arrives. Some events arrive minutes late; a few never arrive.
 
 <Crux label="Answer">
-The `expired` event is published **when Redis deletes the key**, not when its TTL reaches zero. An
-expired key is deleted either when a command touches it, or when the background expiry cycle happens to
-sample it. A key nobody touches, in a large keyspace, can sit expired-but-present for a while.
+The expired event is sent when Redis **deletes** the key, not when its deadline passes. Deletion happens either
+when someone touches the key (lazy) or when the background sampler finds it (active) — see
+[expiry and eviction](/redis/expiry-eviction). For an untouched key among millions, that can be long after the TTL.
 
-It never came because keyspace notifications are plain Pub/Sub: if the listener was disconnected at
-that moment, the event is gone. (In Cluster it must also listen on the master that owns the key.)
+And "never arrive" is pub/sub: if the listener was disconnected when the event fired, it's gone.
 
-For timed work, store due times in a sorted set (`ZADD holds <expiry-ts> seat:12`) and have a worker
-poll `ZRANGE holds -inf <now> BYSCORE` — durable, on time, and visible.
+For timers, keep a **sorted set** scored by due time and have a worker take everything due "now or earlier" —
+it's exact, stored, and survives restarts.
 </Crux>

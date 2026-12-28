@@ -1,21 +1,20 @@
 ---
-title: Keys have expired, but memory hasn't gone down. Where is it?
+title: Keys expired an hour ago, but memory hasn't dropped. Are they leaking?
 order: 2
 ---
 
-A batch of 20 million keys was written with a 1-hour TTL. Two hours later `GET` on any of them returns
-nil, but `used_memory` has barely dropped. Are expired keys leaking?
+20 million keys were written with a 1-hour TTL. Two hours later, reading any of them returns nothing, but
+memory usage has barely moved.
 
 <Crux label="Answer">
-Probably not leaking — just not removed yet, or removed but not returned to the OS.
+Probably not a leak — either they haven't been removed yet, or they have but the OS hasn't got the memory
+back.
 
-- **Not yet sampled.** Expiry is lazy plus a sampler. Keys nobody reads are only removed when the
-  active cycle happens to pick them, and it is CPU-budgeted. `GET` returns nil because lazy expiry
-  deletes on access — but the untouched ones are still there. `INFO stats` → `expired_stale_perc`
-  estimates how many. Raising `active-expire-effort` makes the sampler work harder.
-- **Removed, but RSS is still high.** Freed memory goes back to the allocator (jemalloc), which may
-  not return it to the OS, especially when freed pages are partly used by other keys. Compare
-  `used_memory` (dropped) with `used_memory_rss` (didn't): a high `mem_fragmentation_ratio` is the tell.
-  `activedefrag yes` or `MEMORY PURGE` help.
-- **On a replica**, expired keys remain until the primary's `DEL` arrives.
+- **Not removed yet.** Reads return nothing because lazy expiry checks the deadline on access. Keys nobody
+  reads are removed only when the time-boxed active sampler finds them. With 20 million all expiring
+  together, it takes a while. Making the sampler work harder speeds it up at the cost of CPU.
+- **Removed, but not returned.** Freed memory goes back to Redis's allocator, which often can't hand whole
+  pages back to the OS when other keys still use parts of them. Redis's own count of used memory drops;
+  what the OS reports doesn't — that gap is fragmentation, which background defragmentation reduces.
+- **On a replica**, keys stay until the primary's delete for them arrives.
 </Crux>

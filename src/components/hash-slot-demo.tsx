@@ -68,10 +68,10 @@ export function HashSlotDemo() {
     let outcome: { tone: "ok" | "moved" | "ask"; text: string };
     if (mig && mig.slot === slot && sendTo === mig.from) {
       outcome = mig.moved.includes(k)
-        ? { tone: "ask", text: `-ASK ${slot} → ${mig.to}; client sends ASKING + command to ${mig.to}, map unchanged` }
+        ? { tone: "ask", text: `ASK → ${mig.to}: this key already moved; client asks ${mig.to} once, keeps its map` }
         : { tone: "ok", text: `served by ${mig.from} (key not migrated yet)` };
     } else if (sendTo !== owner(slot)) {
-      outcome = { tone: "moved", text: `-MOVED ${slot} → ${owner(slot)}; client retries and updates its map` };
+      outcome = { tone: "moved", text: `MOVED → ${owner(slot)}: slot has a new owner; client retries there and updates its map` };
     } else outcome = { tone: "ok", text: `served by ${sendTo}` };
     return { k, slot, tag, sendTo, outcome };
   });
@@ -153,7 +153,7 @@ export function HashSlotDemo() {
                       )}
                       {mig && mig.slot === r.slot && !mig.moved.includes(r.k) && (
                         <button type="button" onClick={() => moveKey(r.k)} className={`${BTN} border-insight-border text-insight`}>
-                          MIGRATE key
+                          move this key
                         </button>
                       )}
                     </td>
@@ -167,10 +167,10 @@ export function HashSlotDemo() {
             {mig && (
               <>
                 <span className="font-mono text-[12px] text-insight">
-                  slot {mig.slot}: {mig.from} MIGRATING → {mig.to} IMPORTING · {mig.moved.length} key(s) copied
+                  slot {mig.slot}: {mig.from} → {mig.to} migration in progress · {mig.moved.length} key(s) moved
                 </span>
                 <button type="button" onClick={finish} className={`${BTN} border-proof-border text-proof hover:bg-proof-bg`}>
-                  finish (SETSLOT NODE {mig.to})
+                  finish migration → {mig.to} owns it
                 </button>
               </>
             )}
