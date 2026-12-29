@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getSubjects, getTopic, getTopicNeighbours, splitBody } from "@/lib/content";
+import { getSubject, getSubjects, getTopic, getTopicNeighbours, splitBody } from "@/lib/content";
+import { RandomTopicButton } from "@/components/random-topic";
 import { Mdx } from "@/lib/mdx";
 import { QuestionCard } from "@/components/question-card";
 
@@ -29,13 +30,24 @@ export default async function TopicPage({
   const topic = getTopic(subject, slug);
   if (!topic) notFound();
 
+  const subjectData = getSubject(subject);
   const { prev, next } = getTopicNeighbours(subject, slug);
   const segments = splitBody(topic.body);
 
   return (
     <main className="min-w-0 flex-1 px-1 py-9 lg:ml-6">
       <header className="content-dark max-w-none rounded-xl border border-border-base bg-bg px-5 py-4">
-        <h1 className="text-2xl font-semibold tracking-tight">{topic.title}</h1>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <h1 className="text-2xl font-semibold tracking-tight">{topic.title}</h1>
+          {subjectData && (
+            <RandomTopicButton
+              variant="inline"
+              hrefs={subjectData.topics.map((t) => `/${subject}/${t.slug}/`)}
+              label={`Random in ${subjectData.title}`}
+              title={`Open another random ${subjectData.title} topic`}
+            />
+          )}
+        </div>
         <p className="mt-1.5 text-sm text-fg-muted">{topic.oneLiner}</p>
       </header>
 
