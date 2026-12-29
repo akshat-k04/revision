@@ -1,0 +1,93 @@
+---
+title: Digital Signatures
+slug: signatures
+part: trust
+order: 1
+itemsLabel: Questions
+oneLiner: "Hash the bytes, sign the hash with a private key, verify with the public key. JWT, signed PDFs and TLS all work this way."
+---
+
+## How it works
+
+<Flow title="Sign (issuer)">
+  <Step actor="Issuer" title="Hash the data">`h = SHA-256(data)` gives 32 bytes. Change one bit of the data and the hash changes completely.</Step>
+  <Step actor="Issuer" title="Sign the hash">`sig = Sign(privateKey, h)`. Only the private key can make a signature that verifies.</Step>
+  <Step actor="Issuer" title="Send both">The data stays readable. `sig` travels with it.</Step>
+</Flow>
+
+<Flow title="Verify (anyone)">
+  <Step actor="Verifier" title="Hash what you received">`h' = SHA-256(data)`</Step>
+  <Step actor="Verifier" title="Check">`Verify(publicKey, h', sig)` returns true only if these exact bytes were signed by that private key.</Step>
+</Flow>
+
+- **Why hash first:** the signing maths only takes a small number and is slow. Hashing gives one fixed
+  32-byte input whatever the data size.
+- **HMAC (shared secret):** the same key signs and verifies, so anyone who can verify can also forge. Fine
+  when the issuer and the verifier are the same backend.
+- **Key pair (RSA / ECDSA):** the private key signs and the public key verifies. Anyone can check, and only
+  the issuer can sign.
+
+## Whose public key is it? Certificates
+
+A certificate says *"this public key belongs to X"* and is signed by a CA. You verify the CA's signature
+with the CA's key, and so on up the chain, until you reach a root that is already installed on your machine.
+
+```text
+Root CA (pre-installed)  ──signs──►  Intermediate CA  ──signs──►  "key K belongs to X"  ──K verifies──►  document
+```
+
+## JWT
+
+```text
+base64url(header) . base64url(payload) . signature
+{"alg":"RS256","kid":"k1"}   {"sub":"42","role":"user","exp":…}   Sign(key, "header.payload")
+```
+
+1. The server verifies the signature over `header.payload`, using the algorithm it expects, never the one in
+   the token's header.
+2. Then it checks the claims `exp`, `iss` and `aud`.
+3. If both pass, it trusts `sub` and `role` with no DB lookup.
+
+| | HS256 | RS256 / ES256 |
+| --- | --- | --- |
+| key | one shared secret | private signs, public verifies |
+| verifiers | must hold the secret, so they can also forge | fetch public keys from a JWKS URL (`kid` picks one) |
+
+- The payload is only encoded, so **anyone can read it**.
+- Nothing is stored on the server, so a token **can't be revoked** before `exp`. Use short access tokens
+  plus revocable refresh tokens.
+
+<JwtTamperDemo />
+
+## e-Aadhaar PDF
+
+The signature is stored inside the file, but it covers every byte except its own slot:
+
+```text
+[ bytes 0 … a ][ /Contents <signature> ][ bytes b … end ]
+   hashed            skipped                hashed
+
+/ByteRange [0 a b len]
+```
+
+1. UIDAI hashes the two ranges and signs the hash. It stores the signature plus **its certificate chain**
+   in `/Contents`.
+2. The reader hashes the same ranges, verifies with the key from the embedded certificate, then checks
+   that chain up to a root it trusts.
+
+- **Edited after signing:** if the signed bytes are changed, the signature is invalid. If edits are
+  appended at the end, the reader shows "modified after signing".
+- **"Validity unknown" in Adobe:** the signature matches, but UIDAI's chain ends at India's CCA root, which
+  often isn't in Adobe's trust list. Once you trust it, the signature shows as valid.
+- **The PDF password** is encryption. It hides the content and proves nothing about who made the file.
+- **Secure QR:** the QR holds your details plus UIDAI's signature over them. A scanning app with UIDAI's
+  public key verifies it offline, which still works on a printed copy.
+
+## Same pattern everywhere
+
+| | Signed bytes | Verifier gets the key from |
+| --- | --- | --- |
+| JWT | header.payload | config / JWKS URL |
+| Aadhaar PDF | file minus the signature slot | embedded certificate → CCA root |
+| Aadhaar QR | the details in the QR | key built into the app |
+| TLS | "this key is google.com's" | root CAs in the OS or browser |

@@ -1,0 +1,10 @@
+---
+title: What happens when a signed PDF is edited and saved?
+order: 4
+---
+
+<Crux label="Answer">
+- **Edits appended (incremental save):** the signed bytes are untouched, so the signature still verifies,
+  but the reader flags "modified after signing".
+- **Signed bytes changed:** the hash differs, so the signature is invalid.
+</Crux>

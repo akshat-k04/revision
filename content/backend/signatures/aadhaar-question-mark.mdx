@@ -1,0 +1,9 @@
+---
+title: Why does a genuine e-Aadhaar show "validity unknown" in Adobe?
+order: 3
+---
+
+<Crux label="Answer">
+The signature matches the bytes, so the file is unchanged. But UIDAI's certificate chains to India's CCA
+root, which Adobe often doesn't trust by default, so it can't confirm whose key it is. Unknown ≠ invalid.
+</Crux>

@@ -1,0 +1,11 @@
+---
+title: Can a user read a JWT, change it, or use it after logout?
+order: 2
+---
+
+<Crux label="Answer">
+- **Read:** yes. It's base64url, not encrypted.
+- **Change:** no. The signature stops matching, and only the server's key can re-sign.
+- **After logout:** yes, until `exp`. The server stores nothing to delete. Use short access tokens plus
+  revocable refresh tokens.
+</Crux>

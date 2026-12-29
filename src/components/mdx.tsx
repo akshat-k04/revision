@@ -14,6 +14,7 @@ import { RedisArchitecture } from "@/components/redis-architecture";
 import { EncodingDemo } from "@/components/encoding-demo";
 import { HashSlotDemo } from "@/components/hash-slot-demo";
 import { PersistenceCrashDemo } from "@/components/persistence-crash-demo";
+import { JwtTamperDemo } from "@/components/jwt-tamper-demo";
 import { PacketJourney } from "@/components/packet-journey";
 import { DnsDemo } from "@/components/dns-demo";
 import { FdTableDemo } from "@/components/fd-table-demo";
@@ -325,4 +326,5 @@ export const mdxComponents: MDXComponents = {
   EncodingDemo,
   HashSlotDemo,
   PersistenceCrashDemo,
+  JwtTamperDemo,
 };

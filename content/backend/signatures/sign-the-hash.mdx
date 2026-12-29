@@ -1,0 +1,9 @@
+---
+title: Why sign the hash instead of the document?
+order: 1
+---
+
+<Crux label="Answer">
+The signing maths only takes a number about the size of the key, and it's slow. A hash gives one fixed
+32-byte input. Cost: the signature is only as strong as the hash, which is why MD5 and SHA-1 are out.
+</Crux>
