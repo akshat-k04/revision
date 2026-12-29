@@ -15,6 +15,13 @@ import { EncodingDemo } from "@/components/encoding-demo";
 import { HashSlotDemo } from "@/components/hash-slot-demo";
 import { PersistenceCrashDemo } from "@/components/persistence-crash-demo";
 import { JwtTamperDemo } from "@/components/jwt-tamper-demo";
+import { PacketJourney } from "@/components/packet-journey";
+import { DnsDemo } from "@/components/dns-demo";
+import { FdTableDemo } from "@/components/fd-table-demo";
+import { TcpDemo } from "@/components/tcp-demo";
+import { CertChainDemo } from "@/components/cert-chain-demo";
+import { RouteLookupDemo } from "@/components/route-lookup-demo";
+import { LoadBalancerDemo } from "@/components/load-balancer-demo";
 import { Flow, Step, Breaks, Sequence, Msg, Event, Cluster, Broker, R } from "@/components/diagrams";
 
 /* ------------------------------------------------------------------ *
@@ -309,6 +316,13 @@ export const mdxComponents: MDXComponents = {
   VendingMachineDemo,
   EvictionDemo,
   RedisArchitecture,
+  PacketJourney,
+  DnsDemo,
+  FdTableDemo,
+  TcpDemo,
+  CertChainDemo,
+  RouteLookupDemo,
+  LoadBalancerDemo,
   EncodingDemo,
   HashSlotDemo,
   PersistenceCrashDemo,

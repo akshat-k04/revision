@@ -1,0 +1,10 @@
+---
+title: Small responses work, large responses hang forever. What's going on?
+order: 3
+---
+
+Over a VPN, health checks and small API calls pass, but any response over a couple of KB hangs until timeout.
+
+<Crux label="Answer">
+A **PMTU black hole**. The tunnel shrinks the path MTU; full-size "don't fragment" packets are dropped, and a firewall blocks the ICMP "too big" reply, so the server keeps resending packets that vanish. Fix: allow that ICMP, or clamp the TCP MSS on the tunnel.
+</Crux>

@@ -1,0 +1,11 @@
+---
+title: DNS only returns an IP. Where does port 443 come from, and how does it reach the app on 3000?
+order: 2
+---
+
+<Crux label="Answer">
+**443 comes from the URL scheme**: `https://` means port 443. On the server, usually a **reverse proxy** listens on 443,
+ends TLS and opens its own connection to `127.0.0.1:3000`. The alternative is kernel **DNAT** (Docker `-p 443:3000`, a
+Kubernetes Service's `targetPort`), which rewrites the port on the same connection. See
+[the table](#from-public-port-443-to-your-app-on-port-3000).
+</Crux>

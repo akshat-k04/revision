@@ -1,0 +1,10 @@
+---
+title: Do Google's edge routers act as load balancers by rewriting the destination IP?
+order: 4
+---
+
+A request for `google.com` (`142.250.1.1`) reaches one of Google's routers. Does it rewrite the destination to a backend's IP?
+
+<Crux label="Answer">
+**No — the destination stays `142.250.1.1` until a proxy terminates the connection.** Anycast picks the site, the edge router's ECMP hash picks an L4 machine without rewriting anything, and Maglev **encapsulates** the untouched packet to a backend, which replies directly (DSR). Rewriting (DNAT) would need per-connection state and replies through the same box.
+</Crux>

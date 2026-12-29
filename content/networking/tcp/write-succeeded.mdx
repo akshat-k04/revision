@@ -1,0 +1,12 @@
+---
+title: write() returned success. Did the server receive the request?
+order: 2
+---
+
+A payment request is written; the call returns the full byte count; then the connection drops.
+
+<Crux label="Answer">
+**You can't tell.** Success means the bytes were copied into your **own** kernel's send buffer. They may be unsent,
+lost, ACKed but unread, or processed with the reply lost. Only an application reply proves handling — so
+state-changing requests carry an idempotency key and are retried with the same key.
+</Crux>

@@ -1,0 +1,12 @@
+---
+title: Your app works inside its container but the host gets "connection refused". Why?
+order: 3
+---
+
+The container publishes 8080. `curl localhost:8080` works inside it; from the host, refused.
+
+<Crux label="Answer">
+The app bound **`127.0.0.1`**, not `0.0.0.0`. The container has its own network namespace; published traffic
+arrives on its network interface, not its loopback, so nothing listens there and the kernel resets. "Refused"
+(not a timeout) means the packet arrived and the port was closed.
+</Crux>

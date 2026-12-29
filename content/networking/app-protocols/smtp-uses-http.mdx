@@ -1,0 +1,10 @@
+---
+title: Does SMTP use HTTP?
+order: 3
+---
+
+<Crux label="Answer">
+**No.** SMTP is a separate layer-7 protocol: plain-text commands (`EHLO`, `MAIL FROM`, `RCPT TO`, `DATA`) on its own TCP
+connection, port 25 between servers and 587 from mail clients. HTTP is only involved when you read mail in a browser
+(Gmail's web interface is HTTPS).
+</Crux>

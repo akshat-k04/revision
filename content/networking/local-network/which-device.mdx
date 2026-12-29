@@ -1,0 +1,13 @@
+---
+title: Your phone and laptop share the Wi-Fi. How does a reply for the phone reach the phone and not the laptop?
+order: 2
+---
+
+Both devices hear everything the access point transmits.
+
+<Crux label="Answer">
+**Three lookups.** The router maps the phone's IP to its MAC with ARP. The AP finds that MAC in its association
+table and transmits with receiver = phone, encrypted with the **phone's** key. The laptop's card sees a receiver
+address that isn't its own and drops the frame, and it couldn't decrypt it anyway. The phone's kernel then matches
+the 4-tuple to the app's socket.
+</Crux>

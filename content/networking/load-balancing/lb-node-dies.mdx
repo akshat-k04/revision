@@ -1,0 +1,10 @@
+---
+title: One of eight load-balancer machines dies. Do its connections break?
+order: 1
+---
+
+Eight L4 balancer machines share one VIP via ECMP. One loses power.
+
+<Crux label="Answer">
+**Mostly not.** The router drops the machine when its BGP session ends and re-hashes its connections onto the other seven. They've never seen those connections, but run the **same consistent hash over the same backend list**, so they pick the same backend. Only in-flight packets (retransmitted) and connections whose backend list changed in the same window are at risk.
+</Crux>

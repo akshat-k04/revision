@@ -1,0 +1,352 @@
+---
+title: "Handbook: A Load Balancer by Hand"
+slug: handbook-scale
+part: handbook
+order: 3
+itemsLabel: Exercises
+oneLiner: "An L4 TCP load balancer in Go — round robin, consistent hashing, health checks — then the nginx config that does the same in production."
+---
+
+## Setup
+
+Go 1.22+ and `curl`. Each program is one file:
+
+```bash
+$ go build -o backend backend.go
+$ go build -o lb lb.go
+```
+
+Concepts: [load balancing](/networking/load-balancing). Socket calls: [page 1](/networking/kernel-sockets).
+
+## 1. Something to balance
+
+<Template name="A backend that says who answered" note="three copies on three ports">
+
+```go
+// CONCRETE — an HTTP server that says which copy answered, so you can see where the balancer sent you.
+//   go run backend.go -port 9101 -name A
+//   curl localhost:9101   ->  A answered on port 9101 (you are 127.0.0.1:61665)
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+)
+
+func main() {
+	port := flag.Int("port", 9101, "port to listen on")
+	name := flag.String("name", "A", "name to put in every reply")
+	flag.Parse()
+
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		// RemoteAddr is whoever opened THIS connection — behind an L4 balancer, the balancer.
+		fmt.Fprintf(w, "%s answered on port %d (you are %s)\n", *name, *port, r.RemoteAddr)
+	})
+	log.Printf("%s listening on :%d", *name, *port)
+	log.Fatal(http.ListenAndServe(fmt.Sprintf(":%d", *port), nil)) // keep-alive is on by default
+}
+```
+
+</Template>
+
+```bash
+$ ./backend -port 9101 -name A &
+$ ./backend -port 9102 -name B &
+$ ./backend -port 9103 -name C &
+```
+
+## 2. An L4 load balancer
+
+Accept a client, pick a backend, open a **second** connection to it, copy bytes both ways. It never looks inside:
+no URL routing, and the backend sees the balancer as the client. One goroutine per client; the runtime parks idle
+ones on `epoll` / `kqueue` ([page 1](/networking/kernel-sockets)).
+
+The four blocks below are **one file, `lb.go`**, in order.
+
+<Template name="lb.go 1/4 — state and the accept loop" note="backends · flags · one goroutine per client" open>
+
+```go
+// lb — an L4 TCP load balancer: accept a client, pick a backend, open a second connection, copy bytes both ways.
+//   go run lb.go -listen :9000 -mode roundrobin 127.0.0.1:9101 127.0.0.1:9102 127.0.0.1:9103
+package main
+
+import (
+	"flag"
+	"hash/fnv"
+	"io"
+	"log"
+	"net"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type backend struct {
+	address string
+	healthy atomic.Bool // written by the health checker and by failed connects, read by every client goroutine
+}
+
+var (
+	backends []*backend
+	mode     string        // "roundrobin" or "hash"
+	nextTurn atomic.Uint64 // round-robin counter, shared by all client goroutines
+)
+
+func main() {
+	listenAddress := flag.String("listen", ":9000", "address to accept clients on")
+	flag.StringVar(&mode, "mode", "roundrobin", "roundrobin | hash")
+	flag.Parse()
+	for _, address := range flag.Args() {
+		b := &backend{address: address}
+		b.healthy.Store(true) // assume healthy until the first check says otherwise
+		backends = append(backends, b)
+	}
+	if len(backends) == 0 {
+		log.Fatal("usage: lb [-listen :9000] [-mode roundrobin|hash] BACKEND_ADDRESS...")
+	}
+
+	go healthCheck()
+
+	listener, err := net.Listen("tcp", *listenAddress) // socket + bind + listen
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("balancing %s across %d backends (%s)", *listenAddress, len(backends), mode)
+	for {
+		client, err := listener.Accept() // one finished connection off the accept queue
+		if err != nil {
+			log.Print(err)
+			continue
+		}
+		go handle(client) // one goroutine per client
+	}
+}
+```
+
+</Template>
+
+<Template name="lb.go 2/4 — choosing a backend" note="round robin · rendezvous hashing · skip the unhealthy" open>
+
+```go
+// candidates returns the backends to try for this client, best first.
+// Only healthy ones — unless none is healthy, then everyone (better to try than to refuse).
+func candidates(client net.Addr) []*backend {
+	var order []*backend
+	if mode == "hash" {
+		order = byRendezvous(clientIP(client))
+	} else {
+		start := int((nextTurn.Add(1) - 1) % uint64(len(backends)))
+		for i := range backends {
+			order = append(order, backends[(start+i)%len(backends)])
+		}
+	}
+	var healthy []*backend
+	for _, b := range order {
+		if b.healthy.Load() {
+			healthy = append(healthy, b)
+		}
+	}
+	if len(healthy) == 0 {
+		return order
+	}
+	return healthy
+}
+
+// byRendezvous ranks backends by hash(key + backend). The top one is this key's backend.
+// Removing a backend only moves the keys that ranked it first; everyone else keeps their winner.
+// (Modulo hashing, hash(key) % N, would move most keys when N changes.)
+func byRendezvous(key string) []*backend {
+	score := func(b *backend) uint64 {
+		h := fnv.New64a()
+		h.Write([]byte(key + "|" + b.address))
+		return h.Sum64()
+	}
+	order := append([]*backend(nil), backends...)
+	sort.Slice(order, func(i, j int) bool { return score(order[i]) > score(order[j]) })
+	return order
+}
+
+func clientIP(addr net.Addr) string {
+	host, _, _ := net.SplitHostPort(addr.String()) // "127.0.0.1:61665" -> "127.0.0.1"
+	return host
+}
+```
+
+</Template>
+
+<Template name="lb.go 3/4 — connecting and relaying" note="fall back to the next backend · copy both ways · half-close" open>
+
+```go
+// handle serves one client connection from start to finish.
+func handle(client net.Conn) {
+	defer client.Close()
+
+	var server net.Conn
+	for _, b := range candidates(client.RemoteAddr()) {
+		conn, err := net.DialTimeout("tcp", b.address, 2*time.Second) // the SECOND connection
+		if err != nil {
+			// Passive health check: mark it down now and try the next one. The client never notices.
+			if b.healthy.Swap(false) {
+				log.Printf("backend %s DOWN (connect failed: %v)", b.address, err)
+			}
+			continue
+		}
+		server = conn
+		log.Printf("%s -> %s", client.RemoteAddr(), b.address)
+		break
+	}
+	if server == nil {
+		log.Printf("%s: no backend reachable", client.RemoteAddr())
+		return // closing the client connection is all we can do
+	}
+	defer server.Close()
+
+	// Two directions, each in its own goroutine. Done when both have finished.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go pipe(server, client, &wg) // client  -> backend
+	go pipe(client, server, &wg) // backend -> client
+	wg.Wait()
+}
+
+// pipe copies one direction until the source has nothing more to send (FIN or error),
+// then passes the FIN on so the other side knows — while the opposite direction keeps flowing.
+func pipe(destination, source net.Conn, wg *sync.WaitGroup) {
+	defer wg.Done()
+	// io.Copy reads into a buffer and writes it out. When the destination's send buffer is full,
+	// the write blocks, so we stop reading from the source: TCP flow control passes straight through.
+	io.Copy(destination, source)
+	if tcp, ok := destination.(*net.TCPConn); ok {
+		tcp.CloseWrite() // shutdown(SHUT_WR): send FIN, keep reading
+	}
+}
+```
+
+</Template>
+
+<Template name="lb.go 4/4 — health checks" note="a TCP connect every 2 s">
+
+```go
+// healthCheck tries a TCP connect to every backend every 2 s and flips its state.
+// (A real checker would usually make an HTTP request: "accepts connections" is not "works".)
+func healthCheck() {
+	for {
+		for _, b := range backends {
+			conn, err := net.DialTimeout("tcp", b.address, time.Second)
+			up := err == nil
+			if up {
+				conn.Close()
+			}
+			if b.healthy.Swap(up) != up { // log only changes
+				state := "DOWN"
+				if up {
+					state = "UP"
+				}
+				log.Printf("backend %s %s", b.address, state)
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+```
+
+</Template>
+
+```bash
+$ ./lb -listen :9000 -mode roundrobin 127.0.0.1:9101 127.0.0.1:9102 127.0.0.1:9103 &
+$ for i in 1 2 3 4 5 6; do curl -s localhost:9000; done
+A answered on port 9101 (you are 127.0.0.1:62791)   # "you are" is the BALANCER's address, not yours
+B answered on port 9102 (you are 127.0.0.1:62793)
+C answered on port 9103 (you are 127.0.0.1:62795)
+A answered ...
+```
+
+## 3. Experiments
+
+**Kill a backend.** `kill` B and keep curling. The connect to B fails, B is marked down (passive check), and the
+client goes to the next backend without seeing the failure. Restart B: within 2 s the log says `UP`.
+
+**Per connection, not per request.** `curl -s localhost:9000 localhost:9000` reuses one connection: both answers
+come from the **same** backend. That's why HTTP/2 and gRPC pin to one backend behind an L4 balancer.
+
+**Consistent hashing.** `./lb -listen :9000 -mode hash 127.0.0.1:9101 127.0.0.1:9102 127.0.0.1:9103`: you always
+land on one backend (key = client IP). Kill another backend: you stay. Kill yours: only you move. With `hash % N`,
+most clients would move.
+
+**Big transfers and half-close.** The checksums must match however reads and writes were split:
+
+```bash
+$ head -c 5242880 /dev/urandom > big.bin && shasum big.bin
+$ python3 -m http.server 9104 &                      # serves the current directory
+$ ./lb -listen :9001 127.0.0.1:9104 &
+$ curl -s localhost:9001/big.bin | shasum            # same hash as above
+```
+
+A slow client blocks `io.Copy`'s write, so the balancer stops reading the backend and the backend's writes block:
+[flow control](/networking/tcp) passes straight through. A FIN from one side is forwarded with `CloseWrite` while
+the other direction keeps flowing.
+
+**Watch the two connections.** `ss -tnp | grep -E '9000|910[123]'` (macOS: `lsof -nP -iTCP -a -c lb`) shows two
+sockets per client — twice the file descriptors and ports.
+
+## 4. The production version: nginx
+
+`stream` is L4 (any TCP), `http` is L7 (parses requests).
+
+<Template name="nginx — L4 and L7 balancing" note="stream vs http · health · timeouts">
+
+```nginx
+# L4: like lb.go — bytes in, bytes out, one decision per connection.
+stream {
+    upstream echo_backends {
+        hash $remote_addr consistent;          # consistent hashing on client IP (omit for round robin)
+        server 127.0.0.1:9101 max_fails=2 fail_timeout=10s;   # passive health check
+        server 127.0.0.1:9102 max_fails=2 fail_timeout=10s;
+        server 127.0.0.1:9103 max_fails=2 fail_timeout=10s;
+    }
+    server {
+        listen 9000;
+        proxy_pass echo_backends;
+        proxy_connect_timeout 2s;
+        proxy_timeout 60s;                     # idle connection timeout, both directions
+    }
+}
+
+# L7: terminates HTTP, picks a backend PER REQUEST, can route by path and retry.
+http {
+    upstream api {
+        least_conn;                            # fewest active connections wins
+        server 127.0.0.1:9101;
+        server 127.0.0.1:9102;
+        server 127.0.0.1:9103;
+        keepalive 32;                          # reuse connections to backends
+    }
+    server {
+        listen 8080;
+        location / {
+            proxy_pass http://api;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";    # needed for upstream keep-alive
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;  # the real client IP
+            proxy_next_upstream error timeout; # retry another backend on failure
+            proxy_connect_timeout 2s;
+            proxy_read_timeout 30s;
+        }
+    }
+}
+```
+
+</Template>
+
+```bash
+$ docker run --rm --network host -v $PWD/nginx.conf:/etc/nginx/nginx.conf:ro nginx   # Linux
+$ for i in 1 2 3 4 5 6; do curl -s localhost:8080; done
+```
+
+Add `events {}` at the top for a complete `nginx.conf`. `--network host` works on Linux; on macOS run nginx natively.
+
+**Try this:** `curl -s localhost:8080 localhost:8080` against the L7 config: the two requests can land on
+**different** backends — L7 decides per request.

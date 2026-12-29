@@ -1,0 +1,11 @@
+---
+title: Under load, calls to another service fail with "cannot assign requested address". Why?
+order: 3
+---
+
+Each request opens a new connection to a downstream service and closes it. At a few hundred req/s, connects fail.
+
+<Crux label="Answer">
+**Ephemeral ports exhausted by TIME_WAIT.** Your side closes first, so each connection holds its local port for 60 s:
+~28,000 ports ÷ 60 s ≈ 470 connections/s to one destination. `connect` fails locally. Fix: keep-alive and a pool.
+</Crux>

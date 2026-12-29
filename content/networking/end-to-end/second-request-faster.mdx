@@ -1,0 +1,11 @@
+---
+title: Why is the second request to the same API much faster than the first?
+order: 2
+---
+
+Same endpoint, same payload: first call 300 ms, second call 40 ms.
+
+<Crux label="Answer">
+The first paid DNS, the TCP handshake and the TLS handshake (~3 RTTs) plus slow start. The second reused the pooled
+connection — one RTT — with DNS cached and the congestion window already open.
+</Crux>

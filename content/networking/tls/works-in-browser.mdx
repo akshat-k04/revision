@@ -1,0 +1,10 @@
+---
+title: The site opens fine in a browser, but your service's HTTP client fails the TLS handshake. Why?
+order: 1
+---
+
+Same URL. Chrome shows the padlock; your Go or Java service gets "unable to get local issuer certificate".
+
+<Crux label="Answer">
+Usually the server sends **only its leaf, without the intermediate**. Browsers fill the gap from cached or fetched intermediates; most API clients don't, so no trusted root is reachable. Other cause: the service's trust store differs (slim image without CA bundle, old keystore, private CA). Fix the server's chain; never disable verification.
+</Crux>

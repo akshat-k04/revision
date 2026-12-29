@@ -1,0 +1,11 @@
+---
+title: accept() gives a new socket for each client. Does that socket get a new port?
+order: 2
+---
+
+The server listens on `:8080`. Is each accepted conversation moved to some other server port?
+
+<Crux label="Answer">
+**No — every accepted socket keeps local port 8080.** Only the client side differs, so the kernel tells them apart by
+the full 4-tuple: exact match first, and only a new SYN with no match goes to the listening socket.
+</Crux>

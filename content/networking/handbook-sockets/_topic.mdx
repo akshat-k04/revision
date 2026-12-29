@@ -1,0 +1,730 @@
+---
+title: "Handbook: Sockets by Hand"
+slug: handbook-sockets
+part: handbook
+order: 1
+itemsLabel: Exercises
+oneLiner: "In Go: a TCP server from raw system calls, many clients at once, a client with timeouts, message framing, UDP, Unix sockets — and letting people on the internet connect to you."
+---
+
+## Setup
+
+Each program is one Go file, standard library only. You need Go 1.22+ and `nc` (netcat).
+
+```bash
+$ go run file.go ARGS            # compile and run
+$ go build -o name file.go       # or build a binary, then ./name ARGS
+```
+
+`ss` is Linux; on macOS use `lsof -iTCP -sTCP:LISTEN -n -P` and `netstat -an -p tcp`.
+
+## 1. A server from raw system calls
+
+The six calls from [page 1](/networking/kernel-sockets), in order. Go's `syscall` package calls the kernel
+directly: each line is one system call, and file descriptors are plain integers.
+
+<Template name="TCP server from raw system calls — socket, bind, listen, accept" note="syscall package · one client at a time" open>
+
+```go
+// CONCRETE — a TCP server on port 8080 that greets each client, echoes one line back, and closes.
+// Raw system calls through Go's syscall package: the same six calls as the kernel page, nothing hidden.
+//   $ nc localhost 8080
+//   hello            ->  "you said: hello"
+package main
+
+import (
+	"fmt"
+	"os"
+	"syscall"
+)
+
+func main() {
+	// socket(): the kernel allocates a socket object and returns a file descriptor (just an int).
+	listenFd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0) // Internet family, stream type = TCP
+	if err != nil {
+		fmt.Println("socket:", err)
+		os.Exit(1)
+	}
+
+	// Let a restarted server bind the port while old connections sit in TIME_WAIT.
+	syscall.SetsockoptInt(listenFd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+
+	// bind(): attach a local address and port. Addr left as zeros = 0.0.0.0 = every interface.
+	address := &syscall.SockaddrInet4{Port: 8080} // try Addr: [4]byte{127, 0, 0, 1} = loopback only
+	if err := syscall.Bind(listenFd, address); err != nil {
+		fmt.Println("bind:", err) // "address already in use" if another socket holds the port
+		os.Exit(1)
+	}
+
+	// listen(): from now on the kernel completes handshakes by itself; 128 = accept-queue size.
+	if err := syscall.Listen(listenFd, 128); err != nil {
+		fmt.Println("listen:", err)
+		os.Exit(1)
+	}
+	fmt.Println("listening on 0.0.0.0:8080")
+
+	for {
+		// accept(): take one finished connection off the accept queue -> a NEW fd for that client.
+		connFd, peer, err := syscall.Accept(listenFd)
+		if err == syscall.EINTR {
+			continue // Go's runtime interrupts long system calls with a signal; just retry
+		}
+		if err != nil {
+			fmt.Println("accept:", err) // e.g. "too many open files"
+			continue
+		}
+		client := peer.(*syscall.SockaddrInet4)
+		fmt.Printf("client %d.%d.%d.%d:%d is fd %d\n",
+			client.Addr[0], client.Addr[1], client.Addr[2], client.Addr[3], client.Port, connFd)
+
+		// write(): copies into this socket's kernel send buffer and returns — not "delivered".
+		syscall.Write(connFd, []byte("say something\n"))
+
+		// read(): copies whatever is in the receive buffer; may be part of a line. 0 = peer closed.
+		buffer := make([]byte, 1024)
+		n, err := syscall.Read(connFd, buffer)
+		for err == syscall.EINTR {
+			n, err = syscall.Read(connFd, buffer)
+		}
+		if n > 0 {
+			syscall.Write(connFd, append([]byte("you said: "), buffer[:n]...))
+		}
+
+		// close(): the kernel sends FIN; we closed first, so this side ends in TIME_WAIT.
+		syscall.Close(connFd)
+	}
+}
+```
+
+</Template>
+
+```bash
+$ go run server.go
+$ nc localhost 8080          # second terminal; type a line, press enter
+```
+
+**Try this:**
+
+- Bind `Addr: [4]byte{127, 0, 0, 1}` and connect from another machine: **connection refused**.
+- Start a second copy: `bind: address already in use`.
+- Stop the server and connect: refused (the kernel sends a reset).
+
+In practice `net.Listen("tcp", ":8080")` does `socket` + `bind` + `listen`; the rest of the page uses it.
+
+## 2. Many clients at once: a goroutine per connection
+
+The server above serves one client at a time. In Go you write one goroutine per connection as if it blocked;
+underneath, the runtime makes every socket non-blocking and runs one `epoll` / `kqueue` loop
+([page 1](/networking/kernel-sockets)). A waiting goroutine costs a few KB.
+
+<Template name="TCP echo server" note="net.Listen · one goroutine per client">
+
+```go
+// CONCRETE — a TCP echo server: every line a client sends comes straight back. Many clients at once.
+//   $ go run echo_server.go 9500
+//   $ nc localhost 9500      (open two or three; each gets its own echo)
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"net"
+	"os"
+)
+
+func main() {
+	port := "9500"
+	if len(os.Args) > 1 {
+		port = os.Args[1]
+	}
+
+	// net.Listen = socket() + bind() + listen() in one call. ":9500" = 0.0.0.0:9500, every interface.
+	listener, err := net.Listen("tcp", ":"+port) // "127.0.0.1:9500" would be loopback only
+	if err != nil {
+		fmt.Println(err) // "bind: address already in use" if something holds the port
+		os.Exit(1)
+	}
+	fmt.Println("listening on", listener.Addr())
+
+	for {
+		conn, err := listener.Accept() // accept(): one finished connection -> a new socket
+		if err != nil {
+			fmt.Println("accept:", err) // e.g. "too many open files"
+			continue
+		}
+		go handle(conn) // one goroutine per connection; the runtime parks it while it waits
+	}
+}
+
+func handle(conn net.Conn) {
+	defer conn.Close() // close in every path: a missed close is a CLOSE_WAIT leak
+	fmt.Println("open ", conn.RemoteAddr())
+
+	lines := bufio.NewScanner(conn) // reads from the socket and cuts the stream at '\n'
+	for lines.Scan() {
+		// Write copies into the kernel send buffer. If the client stops reading and that buffer
+		// fills, Write blocks — only this goroutine; every other client keeps going.
+		if _, err := conn.Write(append(lines.Bytes(), '\n')); err != nil {
+			break
+		}
+	}
+	fmt.Println("close", conn.RemoteAddr()) // Scan returned false: the client closed (read returned 0)
+}
+```
+
+</Template>
+
+```bash
+$ go run echo_server.go 9500
+$ nc localhost 9500           # open two or three of these; each gets its own echo
+```
+
+<Template name="TCP client with timeouts" note="connect, write and read deadlines">
+
+```go
+// CONCRETE — connect with a timeout, send one line, wait (with a timeout) for the line back.
+//   $ go run client.go 127.0.0.1 9500 hello      ->  from local port 53122 / reply: hello
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"net"
+	"os"
+	"time"
+)
+
+func main() {
+	if len(os.Args) < 4 {
+		fmt.Println("usage: go run client.go IP PORT MESSAGE")
+		os.Exit(2)
+	}
+	address := net.JoinHostPort(os.Args[1], os.Args[2])
+
+	// connect(): the kernel picks an ephemeral port and runs the three-way handshake.
+	// Without a timeout, a silently dropped SYN keeps retrying for about two minutes.
+	conn, err := net.DialTimeout("tcp", address, 3*time.Second)
+	if err != nil {
+		fmt.Println(err) // "connection refused" (reset) or "i/o timeout" (no answer at all)
+		os.Exit(1)
+	}
+	defer conn.Close()
+	fmt.Println("from local port", conn.LocalAddr().(*net.TCPAddr).Port) // the ephemeral port
+
+	// Write deadline: catches a peer that stopped reading (our send buffer is full).
+	conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Write([]byte(os.Args[3] + "\n")); err != nil {
+		fmt.Println("write:", err)
+		os.Exit(1)
+	}
+
+	// Read deadline: catches a dead peer or a lost NAT mapping. Without it, this waits forever.
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	reply, err := bufio.NewReader(conn).ReadString('\n') // keep reading until a whole line arrived
+	if err != nil {
+		fmt.Println("read:", err)
+		os.Exit(1)
+	}
+	fmt.Print("reply: ", reply)
+}
+```
+
+</Template>
+
+Connect timeout → a silently dropped SYN. Write deadline → a peer that stopped reading. Read deadline → a dead peer
+or lost NAT mapping ([TCP](/networking/tcp)).
+
+**Try this:**
+
+- `go run client.go 127.0.0.1 9999 hi` (nothing listening): `connection refused` at once.
+- `go run client.go 10.255.255.1 9500 hi` (nobody answers): `i/o timeout` after 3 s. With plain `net.Dial` it hangs
+  over a minute while the kernel retries the SYN.
+
+## 3. Framing: turning a byte stream into messages
+
+TCP keeps no message boundaries ([TCP](/networking/tcp)). A length prefix is the simplest fix — Kafka, Redis and
+gRPC all do a form of it.
+
+<Template name="Length-prefixed messages" note="io.ReadFull handles partial reads">
+
+```go
+// CONCRETE — TCP keeps no message boundaries, so put a 4-byte length in front of every message.
+// The client sends three messages in ONE write; the server still gets exactly three back out.
+//   terminal 1: go run framing.go server 9600
+//   terminal 2: go run framing.go client 127.0.0.1 9600   ->  server prints alpha, bravo, charlie
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"os"
+)
+
+const maxMessage = 1 << 20 // refuse absurd lengths: a corrupt or hostile prefix must not allocate 4 GB
+
+// writeMessage: [4-byte big-endian length][payload]. Write sends all of it or returns an error.
+func writeMessage(w io.Writer, payload []byte) error {
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame, uint32(len(payload)))
+	copy(frame[4:], payload)
+	_, err := w.Write(frame)
+	return err
+}
+
+// readMessage: a single Read may return part of a message or several at once, so read
+// EXACTLY 4 bytes, then EXACTLY that many more. io.ReadFull keeps calling Read until it has them.
+func readMessage(r io.Reader) ([]byte, error) {
+	header := make([]byte, 4)
+	if _, err := io.ReadFull(r, header); err != nil {
+		return nil, err // io.EOF here = the peer closed cleanly between messages
+	}
+	length := binary.BigEndian.Uint32(header)
+	if length > maxMessage {
+		return nil, fmt.Errorf("message of %d bytes is too big", length)
+	}
+	payload := make([]byte, length)
+	_, err := io.ReadFull(r, payload) // io.ErrUnexpectedEOF = the peer died mid-message
+	return payload, err
+}
+
+func server(port string) {
+	listener, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			continue
+		}
+		go func() {
+			defer conn.Close()
+			for {
+				message, err := readMessage(conn)
+				if err != nil {
+					if err != io.EOF {
+						fmt.Println("error:", err)
+					}
+					return
+				}
+				fmt.Printf("message (%d bytes): %s\n", len(message), message)
+			}
+		}()
+	}
+}
+
+func client(ip, port string) {
+	conn, err := net.Dial("tcp", net.JoinHostPort(ip, port))
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	defer conn.Close()
+
+	// Build three frames into one buffer and send them with a single Write — on the wire they
+	// are one run of bytes. Only the length prefixes let the server cut them apart again.
+	var batch []byte
+	for _, word := range []string{"alpha", "bravo", "charlie"} {
+		frame := make([]byte, 4, 4+len(word))
+		binary.BigEndian.PutUint32(frame, uint32(len(word)))
+		batch = append(batch, append(frame, word...)...)
+	}
+	conn.Write(batch)
+	writeMessage(conn, []byte("delta, sent on its own"))
+}
+
+func main() {
+	if len(os.Args) >= 3 && os.Args[1] == "server" {
+		server(os.Args[2])
+	} else if len(os.Args) >= 4 && os.Args[1] == "client" {
+		client(os.Args[2], os.Args[3])
+	} else {
+		fmt.Println("usage: go run framing.go server PORT | client IP PORT")
+		os.Exit(2)
+	}
+}
+```
+
+</Template>
+
+**Try this:** replace `io.ReadFull(r, payload)` with one `r.Read(payload)` and send messages of a few hundred KB.
+Some come out truncated and the next length is read from mid-payload: the "one read = one message" bug.
+
+## 4. UDP: datagrams, no connection
+
+<Template name="UDP server and client" note="one datagram per call · the client retries itself">
+
+```go
+// CONCRETE — UDP: no connection, no handshake; each write is one datagram, each read gets one whole.
+//   terminal 1: go run udp.go server 9700
+//   terminal 2: go run udp.go client 127.0.0.1 9700 ping   ->  reply: PING
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"time"
+)
+
+func server(port string) {
+	// ListenPacket("udp") = socket(AF_INET, SOCK_DGRAM) + bind(). No listen(), no accept():
+	// one socket receives from everybody.
+	conn, err := net.ListenPacket("udp", ":"+port)
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	buffer := make([]byte, 65536)
+	for {
+		// One call = one datagram, boundaries kept. If the socket's receive queue overflowed
+		// while we were busy, those datagrams are simply gone — no backpressure.
+		n, from, err := conn.ReadFrom(buffer)
+		if err != nil {
+			continue
+		}
+		fmt.Printf("%d bytes from %s\n", n, from)
+		conn.WriteTo(bytes.ToUpper(buffer[:n]), from) // every datagram carries its sender's address
+	}
+}
+
+func client(ip, port, message string) {
+	// Dial("udp") sends nothing: it only fixes the destination, and lets the kernel report an
+	// ICMP "port unreachable" back to us as "connection refused".
+	conn, err := net.Dial("udp", net.JoinHostPort(ip, port))
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	defer conn.Close()
+
+	reply := make([]byte, 65536)
+	for attempt := 1; attempt <= 3; attempt++ { // reliability is OUR job: retry on silence
+		if _, err := conn.Write([]byte(message)); err != nil {
+			fmt.Println(err) // "message too long": bigger than one datagram can be
+			os.Exit(1)
+		}
+		conn.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := conn.Read(reply)
+		if err == nil {
+			fmt.Printf("reply: %s\n", reply[:n])
+			return
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			fmt.Printf("attempt %d: no reply within 1 s\n", attempt)
+		} else {
+			fmt.Printf("attempt %d: %v\n", attempt, err)
+		}
+	}
+	fmt.Println("no reply")
+	os.Exit(1)
+}
+
+func main() {
+	if len(os.Args) >= 3 && os.Args[1] == "server" {
+		server(os.Args[2])
+	} else if len(os.Args) >= 5 && os.Args[1] == "client" {
+		client(os.Args[2], os.Args[3], os.Args[4])
+	} else {
+		fmt.Println("usage: go run udp.go server PORT | client IP PORT MESSAGE")
+		os.Exit(2)
+	}
+}
+```
+
+</Template>
+
+**Try this:** send 70,000 bytes — `message too long` (UDP max ~65,507). Stop the server and run the client: on
+loopback some attempts get `connection refused` (from ICMP "port unreachable"), others time out; across a real
+network, usually silence.
+
+## 5. Local sockets: no IP, no port
+
+Same API with `"unix"` and a **file path** instead of IP and port ([why](/networking/kernel-sockets)).
+
+<Template name="Unix socket server and client" note="listen on a path · permissions instead of firewalls · who connected">
+
+```go
+// CONCRETE — a Unix domain socket: a stream between two processes on one machine, named by a file path.
+// No IP address, no port, no TCP. The kernel copies bytes straight from one socket's buffer to the other's.
+//   terminal 1: go run local.go server /tmp/echo.sock
+//   terminal 2: go run local.go client /tmp/echo.sock hello      ->  reply: HELLO
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"runtime"
+	"syscall"
+)
+
+// peerPID asks the kernel which process is on the other end — it knows, because both ends are on
+// this machine. Linux: SO_PEERCRED (its first field is the pid). macOS: LOCAL_PEERPID.
+func peerPID(conn *net.UnixConn) int {
+	level, option := syscall.SOL_SOCKET, 17 // Linux: SOL_SOCKET, SO_PEERCRED
+	if runtime.GOOS == "darwin" {
+		level, option = 0, 2 // macOS: SOL_LOCAL, LOCAL_PEERPID
+	}
+	pid := -1
+	raw, err := conn.SyscallConn() // access to the underlying file descriptor
+	if err != nil {
+		return pid
+	}
+	raw.Control(func(fd uintptr) {
+		pid, _ = syscall.GetsockoptInt(int(fd), level, option)
+	})
+	return pid
+}
+
+func server(path string) {
+	os.Remove(path) // a crashed server leaves the file behind; Listen would fail with "address already in use"
+
+	// Same call as TCP, different network: "unix" = socket(AF_UNIX, SOCK_STREAM) + bind(path) + listen().
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	os.Chmod(path, 0660) // access control = file permissions: owner and group may connect
+	fmt.Println("listening on", path)
+
+	for {
+		conn, err := listener.Accept() // from here on, identical to a TCP server
+		if err != nil {
+			continue
+		}
+		go func() {
+			defer conn.Close()
+			fmt.Println("peer: pid", peerPID(conn.(*net.UnixConn)))
+			data, _ := io.ReadAll(conn) // read until the client says it's done sending
+			conn.Write(bytes.ToUpper(data))
+		}()
+	}
+}
+
+func client(path, message string) {
+	// No DNS, no handshake packets: the kernel finds the listening socket through the file.
+	// "no such file or directory" = server never started; "connection refused" = stale file, nobody listening.
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	defer conn.Close()
+	fmt.Println("my pid:", os.Getpid())
+
+	conn.Write([]byte(message))
+	conn.(*net.UnixConn).CloseWrite() // "done sending" — the server's read sees the end
+	reply, _ := io.ReadAll(conn)
+	fmt.Printf("reply: %s\n", reply)
+}
+
+func main() {
+	if len(os.Args) >= 3 && os.Args[1] == "server" {
+		server(os.Args[2])
+	} else if len(os.Args) >= 4 && os.Args[1] == "client" {
+		client(os.Args[2], os.Args[3])
+	} else {
+		fmt.Println("usage: go run local.go server PATH | client PATH MESSAGE")
+		os.Exit(2)
+	}
+}
+```
+
+</Template>
+
+**Try this:**
+
+- `ls -l /tmp/echo.sock`: type `s`, mode `rw-rw----`. A user outside the group gets `permission denied`.
+- `kill` the server: the file stays, dial gets `connection refused`; delete it: `no such file or directory`. Without
+  the `os.Remove` line, a restart fails with `address already in use` (a crash leaves the file behind).
+- `tcpdump -i lo0` / `-i lo` shows nothing: no packets are built.
+
+<Template name="Passing a file descriptor to another process" note="SCM_RIGHTS · the receiver reads a file it never opened">
+
+```go
+// CONCRETE — hand an open file descriptor to an unrelated process over a Unix socket.
+// The server opens a file the client may not be allowed to open itself, and sends the *open file*:
+// the kernel installs a new descriptor in the client's table pointing at the same open file description.
+//   terminal 1: go run fdpass.go serve /tmp/fd.sock /etc/hosts
+//   terminal 2: go run fdpass.go get /tmp/fd.sock          ->  got descriptor 5, first line: ...
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"net"
+	"os"
+	"syscall"
+)
+
+func serve(path, file string) {
+	os.Remove(path)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	for {
+		conn, err := listener.AcceptUnix()
+		if err != nil {
+			continue
+		}
+		f, err := os.Open(file) // opened HERE, with the server's permissions
+		if err != nil {
+			fmt.Println(err)
+			conn.Close()
+			continue
+		}
+		// The descriptor travels as "ancillary data" (SCM_RIGHTS) alongside at least one normal byte.
+		rights := syscall.UnixRights(int(f.Fd()))
+		if _, _, err := conn.WriteMsgUnix([]byte("F"), rights, nil); err != nil {
+			fmt.Println("send:", err)
+		}
+		fmt.Printf("sent my descriptor %d for %s\n", f.Fd(), file)
+
+		f.Close()    // drops only OUR reference; the client's copy keeps the open file alive
+		conn.Close()
+	}
+}
+
+func get(path string) {
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	defer conn.Close()
+
+	data := make([]byte, 1)
+	control := make([]byte, syscall.CmsgSpace(4)) // room for one descriptor
+	_, controlLen, _, _, err := conn.ReadMsgUnix(data, control)
+	if err != nil {
+		fmt.Println("receive:", err)
+		os.Exit(1)
+	}
+	messages, err := syscall.ParseSocketControlMessage(control[:controlLen])
+	if err != nil || len(messages) == 0 {
+		fmt.Println("no descriptor received")
+		os.Exit(1)
+	}
+	fds, err := syscall.ParseUnixRights(&messages[0])
+	if err != nil || len(fds) == 0 {
+		fmt.Println("no descriptor received")
+		os.Exit(1)
+	}
+
+	// A NEW number in OUR table — the lowest free one. Go's runtime already holds a few
+	// descriptors (its epoll/kqueue, the socket), so it's rarely 3.
+	passed := os.NewFile(uintptr(fds[0]), "passed file")
+	defer passed.Close()
+	firstLine, _ := bufio.NewReader(passed).ReadString('\n') // read a file we never opened
+	fmt.Printf("got descriptor %d, first line: %s", fds[0], firstLine)
+}
+
+func main() {
+	if len(os.Args) >= 4 && os.Args[1] == "serve" {
+		serve(os.Args[2], os.Args[3])
+	} else if len(os.Args) >= 3 && os.Args[1] == "get" {
+		get(os.Args[2])
+	} else {
+		fmt.Println("usage: go run fdpass.go serve SOCKET_PATH FILE | get SOCKET_PATH")
+		os.Exit(2)
+	}
+}
+```
+
+</Template>
+
+**Try this:** `chmod 600 secret.txt`, run `serve` as yourself and `get` as another user. They read it anyway: they
+got an *open* file, and the permission check already happened in the server.
+
+## 6. Let people on the internet connect to you
+
+Each step removes one obstacle from [the local network](/networking/local-network) and
+[IP and NAT](/networking/ip-routing) pages.
+
+<Template name="Exposing a local server — the checklist" note="bind → firewall → NAT → public address" open>
+
+```text
+Goal: a friend anywhere runs  nc YOUR_PUBLIC_IP 9500  and reaches your echo server.
+
+1. Bind to every interface, not loopback.
+     net.Listen("tcp", ":9500")    // ":9500" = 0.0.0.0:9500, as in echo_server.go
+   Check:  $ ss -tlnp | grep 9500        →  *:9500 or 0.0.0.0:9500  (not 127.0.0.1:9500)
+
+2. Let it through the machine's own firewall.
+     Linux (ufw):   $ sudo ufw allow 9500/tcp
+     macOS:         System Settings → Network → Firewall → allow the binary
+   Check from another device on the same Wi-Fi:  $ nc 192.168.1.20 9500
+
+3. Get through NAT: the router only forwards traffic it has a mapping for.
+   Add a permanent mapping (port forward) in the router's admin page:
+     external TCP 9500  →  192.168.1.20 : 9500
+   Give the laptop a fixed LAN IP (DHCP reservation) or the forward breaks
+   the next time it gets a new address.
+
+4. Find your public address and test from OUTSIDE your network (phone on mobile data):
+     $ curl -s https://ifconfig.me      →  e.g. 198.51.100.7
+     $ nc 198.51.100.7 9500
+   Testing from inside your own Wi-Fi often fails even when it works — many
+   routers don't loop traffic back to their own public IP ("NAT hairpinning").
+
+5. If it still fails, compare the router's WAN IP with ifconfig.me:
+     different, or WAN IP in 100.64.0.0/10 / 10.x  →  CGNAT
+   Your ISP put another NAT in front of yours. You can't add a forward on
+   the ISP's box, so no inbound connection can reach you. Use 6 or 7.
+
+6. A machine with a public IP — a small cloud VM:
+     - run the server there, bound to 0.0.0.0
+     - allow inbound TCP 9500 in the security group / cloud firewall
+       (the cloud drops it silently otherwise → clients see a timeout)
+
+7. A tunnel — no public IP or router access needed:
+     $ cloudflared tunnel --url http://localhost:8080     (HTTP)
+     $ ngrok tcp 9500                                     (raw TCP)
+   Your laptop dials OUT to the tunnel provider and keeps that connection
+   open; the provider gives you a public address and pushes incoming
+   connections down it. Outbound works through any NAT — that's the trick.
+```
+
+</Template>
+
+Now everyone can reach it — bots scan all of IPv4 in minutes. Require authentication and remove the port forward
+when done ([security](/networking/security)).
+
+## 7. Watch it happen
+
+Run the echo server, then in other terminals:
+
+```bash
+# Listening sockets, with the owning process
+$ ss -tlnp                      # Linux   (Recv-Q on a LISTEN line = accept queue length)
+$ lsof -iTCP -sTCP:LISTEN -n -P # macOS
+
+# Every TCP socket and its state: ESTABLISHED, TIME_WAIT, CLOSE_WAIT...
+$ ss -tan
+$ ss -tan state time-wait | wc -l
+
+# The three-way handshake and the close, live (loopback interface; macOS: lo0)
+$ sudo tcpdump -i lo -n 'tcp port 9500'
+$ nc localhost 9500             # type a line, then Ctrl-C
+```
+
+<Crux label="What you should see in tcpdump">
+Connect: `[S]`, `[S.]`, `[.]` (SYN, SYN-ACK, ACK). Each typed line: `[P.]` then an ACK. Ctrl-C: `[F.]` from each
+side, and the side that closed first sits in **TIME_WAIT** for about a minute.
+</Crux>
+
+**Make a CLOSE_WAIT leak:** delete `defer conn.Close()` in `echo_server.go`, connect with `nc` and Ctrl-C a few
+times. `ss -tan | grep CLOSE-WAIT` (macOS: `netstat -an -p tcp | grep CLOSE_WAIT`) shows them piling up: the peer
+closed, your code never did.

@@ -1,0 +1,139 @@
+---
+title: 2. DNS — Turning a Name into an IP
+slug: dns
+part: journey
+order: 2
+itemsLabel: Questions
+oneLiner: "A tree of names where each owner answers for its own branch, and caches at every level so almost no lookup walks the whole tree."
+---
+
+[Page 1](/networking/kernel-sockets) ended with a socket ready to `connect`, but `connect` needs an IP and your
+config has a name like `api.example.com`. DNS turns the name into the IP. A name lets you move a server, put many
+machines behind one name, or host many names on one machine, all without touching clients.
+
+## The tree: each branch owned by someone
+
+Read a name **right to left**. `api.example.com` is really `api.example.com.`, and the final dot is the **root**:
+
+```text
+.                    the root
+└── com              a top-level domain (TLD)
+    └── example      example.com — a domain someone registered
+        └── api      api.example.com — a name inside it
+```
+
+No server holds the whole tree. Each level only knows **who answers for the level below**:
+
+- **root servers** → which servers answer for `com`, `org`, `in`, …
+- **`.com` servers** → which servers answer for `example.com` (nothing about names inside it)
+- **`example.com`'s authoritative servers** → the actual records: `api` → `203.0.113.10`
+
+Handing a branch to someone else is **delegation**, and the branch one party manages is a **zone**. The owner of
+`example.com` changes its records without asking anyone above it, and that independence is why DNS scales. If
+`example.com`'s name server is `ns1.example.com`, finding it would need `example.com` itself, which is a loop. So the
+`.com` servers also hand out that server's IP, called a **glue** record.
+
+## The machines involved
+
+| Piece | Where it runs | What it does |
+| --- | --- | --- |
+| **Stub resolver** | a library inside your process | asks one question and expects a final answer; reads the hosts file and resolver address from OS config |
+| **Hosts file** | a file on the machine | fixed name → IP lines, checked before DNS |
+| **OS cache** | a local service, if any | caches answers for the machine; many Linux servers and containers have **none** |
+| **Recursive resolver** | office, ISP, cloud, or public (8.8.8.8) | walks the tree for you and caches everything for all its clients |
+| **Root servers** | 13 names, each many anycast copies | point to TLD servers |
+| **TLD servers** | each TLD's operator | point to a domain's authoritative servers |
+| **Authoritative servers** | domain owner or DNS provider | hold the real records, give the final answer |
+
+Your machine sends **one recursive** query and gets a final answer. The resolver then makes **iterative** queries,
+asking each level in turn and getting a referral to the next.
+
+## One lookup, step by step
+
+Pick what's already cached and see which steps disappear. Click a step for what breaks there.
+
+<DnsDemo />
+
+A cold lookup is several round trips to servers that may be far away, often 100 ms or more. In practice nearly
+every lookup hits a cache somewhere: root and TLD answers are cached for days, and popular names are cached by the
+resolver. So the usual cost is one short round trip, or nothing.
+
+## Records
+
+Each answer is a set of records, and every record has a name, a type, a value and a **TTL** (how long it may be cached).
+
+| Type | Maps | Used for |
+| --- | --- | --- |
+| **A** / **AAAA** | name → IPv4 / IPv6 | the normal case; clients usually ask for both |
+| **CNAME** | name → another name | alias (`www.shop.com` → `shop.cdn.net`); the resolver continues from there |
+| **NS** | zone → its name servers | delegation |
+| **SOA** | zone → admin details | serial number; how long "doesn't exist" may be cached |
+| **MX** | domain → mail servers | email delivery |
+| **TXT** | name → text | domain ownership proofs, email anti-spoofing |
+| **SRV** | service → host **and port** | services that need a port as well |
+| **PTR** | IP → name | reverse lookups |
+
+A CNAME must be the only record at its name. The bare domain (`example.com`) must carry NS and SOA, so it can't be
+a CNAME, and providers offer their own "alias" record type, resolved on their side, to cover that case.
+
+**DNS returns no port** for an ordinary web request. The port comes from the URL scheme: `https` means 443.
+
+## Caching and TTL
+
+The zone owner picks a TTL for each record, and any cache may reuse the answer until it expires. Delegations from
+the root and `.com` usually last about two days, and ordinary records anywhere from 30 s to a day.
+**Negative caching**: a "doesn't exist" answer is also cached, for a time set in the SOA. So if you look up a name just
+before creating it, resolvers can keep saying it doesn't exist for minutes afterwards.
+
+| Effect | Why |
+| --- | --- |
+| A change is not instant | every cache keeps the old answer until its TTL ends. Lower the TTL before a migration (and wait out the old TTL first), then raise it again afterwards |
+| Low TTL has costs | more lookups wait on the network, and if your provider goes down, names expire from caches sooner |
+| Caches inside your process | the JVM caches successes for 30 s and failures for 10 s; Go's own resolver doesn't cache at all; browsers keep their own cache |
+| Connections ignore DNS | a name is resolved when a connection **opens**. Pooled connections keep using the old IP, so DNS failover moves only **new** connections |
+
+## On the wire: UDP port 53
+
+A query is one small UDP packet out and one back, with no handshake ([UDP is on page 6](/networking/tcp)).
+
+- **Loss means a timeout.** UDP doesn't retransmit, so the client asks again after its own timeout, which is 5 s by
+  default on Linux. That's why DNS trouble so often shows up as requests taking "exactly +5 s".
+- **Large answers move to TCP.** Clients advertise the largest UDP answer they accept. If the answer is bigger, the
+  server sets a *truncated* flag and the client retries over TCP 53, so a firewall that allows only UDP 53 breaks large answers.
+- **Matching replies.** Each query has a random 16-bit ID and a random source port, and a reply must match both.
+  Anything weaker lets a forged reply win the race ([security](/networking/security)).
+- **Plaintext.** Anyone on the path sees the names you look up. DNS over TLS or over HTTPS encrypts the hop to the resolver.
+
+## DNS as a traffic switch
+
+The answer can depend on who asks and when. A DNS provider can return several IPs, the nearest region's IP, or stop
+returning an IP whose health check failed. Caching limits this, because clients keep using a dead IP until the TTL
+runs out. The full picture is on [load balancing](/networking/load-balancing).
+
+## DNS inside Kubernetes
+
+The cluster runs its own resolver, **CoreDNS**. A Service `orders` in namespace `shop` gets the name
+`orders.shop.svc.cluster.local`, which resolves to the Service's virtual IP. Each pod's resolver config has a
+**search list** and **`ndots:5`**:
+
+- A name with **fewer than 5 dots** is first tried with each search suffix appended. That's how the short name
+  `orders` works.
+- External names pay for it. `api.example.com` has 2 dots, so the pod first asks for
+  `api.example.com.shop.svc.cluster.local`, `…svc.cluster.local` and `…cluster.local`, all "doesn't exist", each for
+  A and AAAA. That's up to **8 queries** for one call.
+- Fixes: a trailing dot (`api.example.com.`), a lower `ndots`, or a DNS cache on each node.
+- A and AAAA leave together from one socket, and a race in Linux connection tracking can drop one of them. The
+  client then waits its 5 s timeout, which shows up as random 5 s spikes; a node-local cache avoids this.
+
+## Where things go wrong
+
+| Where | Symptom | Protection |
+| --- | --- | --- |
+| Hosts file has a stale entry | one machine talks to the wrong server | keep it empty in production |
+| Resolver down | every name fails at once and it looks like a total outage | redundant resolvers, local cache |
+| Lost UDP packet | requests take +5 s | node-local cache, fewer queries |
+| Domain expired or wrong NS at the registrar | the whole domain disappears for everyone | auto-renew, registrar alerts |
+| Old IP kept by caches and pools | DNS failover "didn't work" | lower TTL first; cap connection lifetime |
+
+Next, the kernel has `203.0.113.10` and must get the packet off this machine:
+[the local network](/networking/local-network).

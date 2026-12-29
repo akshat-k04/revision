@@ -1,0 +1,12 @@
+---
+title: Every machine has an IP address. Why do we also need MAC addresses?
+order: 1
+---
+
+If the IP already says where the packet is going, what does the MAC add?
+
+<Crux label="Answer">
+**IP = the final destination, the same for the whole trip. MAC = which device on *this* link takes the frame,
+rewritten at every hop.** Link hardware delivers by MAC. MACs say nothing about location, so they can't be grouped
+into routes, but IPs can (`/24` = 256 machines in one route).
+</Crux>

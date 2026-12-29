@@ -1,0 +1,12 @@
+---
+title: Can a server handle more than 65,535 connections on port 443?
+order: 1
+---
+
+Ports are 16 bits. Does that cap how many clients one server port can serve?
+
+<Crux label="Answer">
+**No.** A connection is a 4-tuple; all connections to `:443` share the server half and differ in client IP and port.
+The limit bites only for **one client IP → one server IP:port** (a proxy or NAT gateway), where the client port is
+the only variable — about 28,000 with Linux's default ephemeral range. Real limits are fds, memory and CPU.
+</Crux>
