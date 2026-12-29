@@ -1,0 +1,12 @@
+---
+title: Why do SSDs get slower when they are nearly full?
+order: 3
+---
+
+Same drive, same workload: fast at 30% full, slow at 95%.
+
+<Crux label="Answer">
+Flash can't overwrite: each write goes to a fresh page, and erasing works only on whole erase blocks. With little
+free space, the firmware must keep copying live pages out of blocks before erasing them (**garbage collection**), so
+each of your writes costs several internal writes.
+</Crux>

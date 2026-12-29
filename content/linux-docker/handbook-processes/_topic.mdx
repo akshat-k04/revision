@@ -1,0 +1,560 @@
+---
+title: "Handbook: Processes, Signals and /proc"
+slug: handbook-processes
+part: handbook
+order: 1
+itemsLabel: Exercises
+oneLiner: "In Go: run children and decode how they died, make and reap a zombie, shut down gracefully on SIGTERM, a tiny ps from /proc, watch page faults, mmap a file, and catch a data race."
+---
+
+## Setup
+
+One module, one directory per program, standard library only. Go 1.22+. Programs marked **Linux only** read
+`/proc`; on a Mac run them in a Linux VM (Lima, OrbStack) or a container:
+
+```bash
+$ go mod init oshandbook                      # once, in an empty directory
+$ mkdir exitcode && $EDITOR exitcode/main.go  # one directory per program
+$ go run ./exitcode
+$ GOOS=linux GOARCH=arm64 go build -o exitcode ./exitcode   # build on a Mac, copy the binary into the VM
+```
+
+## 1. Run a child and read how it ended
+
+`exec.Cmd.Run` is fork + exec + wait ([processes](/linux-docker/processes)). The parent gets back a **wait
+status**: an exit code, or the signal that killed the child.
+
+<Template name="Exit codes and signal deaths" note="os/exec · syscall.WaitStatus · 128 + signal" open>
+
+```go
+// CONCRETE — run three children and decode how each one ended: normal exit, non-zero exit, killed by a signal.
+//
+//	go run ./exitcode
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os/exec"
+	"syscall"
+	"time"
+)
+
+func report(name string, cmd *exec.Cmd) {
+	err := cmd.Run() // fork + exec + wait, in one call
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
+		fmt.Printf("%-22s could not start: %v\n", name, err) // e.g. binary not found: exec never happened
+		return
+	}
+	// The kernel hands the parent a "wait status": either an exit code or the signal that killed the child.
+	status := cmd.ProcessState.Sys().(syscall.WaitStatus)
+	switch {
+	case status.Exited():
+		fmt.Printf("%-22s exited with code %d\n", name, status.ExitStatus())
+	case status.Signaled():
+		// Shells report a signal death as 128 + signal number: SIGKILL (9) -> 137, SIGTERM (15) -> 143.
+		fmt.Printf("%-22s killed by signal %d (%v) -> a shell shows $? = %d\n", name, int(status.Signal()), status.Signal(), 128+int(status.Signal()))
+	}
+}
+
+func main() {
+	report("true", exec.Command("true"))
+	report(`sh -c "exit 3"`, exec.Command("sh", "-c", "exit 3"))
+
+	// Start a long sleep, then kill it: what the OOM killer or `docker kill` does.
+	sleeper := exec.Command("sleep", "30")
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		sleeper.Process.Signal(syscall.SIGKILL)
+	}()
+	report("sleep 30 (SIGKILL)", sleeper)
+
+	terminated := exec.Command("sleep", "30")
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		terminated.Process.Signal(syscall.SIGTERM)
+	}()
+	report("sleep 30 (SIGTERM)", terminated)
+
+	report("no-such-binary", exec.Command("no-such-binary"))
+}
+```
+
+</Template>
+
+```bash
+$ go run ./exitcode
+true                   exited with code 0
+sh -c "exit 3"         exited with code 3
+sleep 30 (SIGKILL)     killed by signal 9 (killed) -> a shell shows $? = 137
+sleep 30 (SIGTERM)     killed by signal 15 (terminated) -> a shell shows $? = 143
+no-such-binary         could not start: exec: "no-such-binary": executable file not found in $PATH
+```
+
+**137 in a container's exit code = SIGKILL** — usually the OOM killer or a grace period that ran out. 143 = it
+was asked to stop with SIGTERM and didn't handle it.
+
+## 2. Make a zombie, then reap it
+
+A child that exits stays in the process table as a **zombie** (state `Z`) until its parent calls `wait`. Go's
+`exec` always waits, so this uses the raw `syscall.ForkExec`. **Linux only.**
+
+<Template name="Zombie on purpose" note="ForkExec without wait · /proc/<pid>/stat · Wait4">
+
+```go
+// CONCRETE — make a zombie on purpose: start a child that exits at once, don't wait for it, look at it in /proc,
+// then reap it with wait4 and watch it disappear. Linux only.
+//
+//	go run ./zombie
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// state reads field 3 of /proc/<pid>/stat: R running, S sleeping, Z zombie ...
+func state(pid int) string {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return "gone (no /proc entry)"
+	}
+	// Format: "pid (comm) state ppid ..." — comm may contain spaces, so split after the last ')'.
+	rest := string(data[strings.LastIndexByte(string(data), ')')+2:])
+	return strings.Fields(rest)[0]
+}
+
+func main() {
+	// ForkExec = fork + exec, and nothing else: unlike exec.Cmd.Run it does NOT wait.
+	pid, err := syscall.ForkExec("/bin/true", []string{"true"}, &syscall.ProcAttr{
+		Files: []uintptr{0, 1, 2},
+	})
+	if err != nil {
+		panic(err)
+	}
+	time.Sleep(300 * time.Millisecond) // the child has long since exited
+
+	fmt.Printf("child %d exited, parent has not waited -> state %s\n", pid, state(pid))
+
+	// wait4 collects the exit status; only now can the kernel free the process-table entry.
+	var status syscall.WaitStatus
+	if _, err := syscall.Wait4(pid, &status, 0, nil); err != nil {
+		panic(err)
+	}
+	fmt.Printf("after wait4: exit code %d, state %s\n", status.ExitStatus(), state(pid))
+}
+```
+
+</Template>
+
+```bash
+$ go run ./zombie
+child 8766 exited, parent has not waited -> state Z
+after wait4: exit code 0, state gone (no /proc entry)
+```
+
+A parent that never waits leaks one zombie per child. If the parent dies, PID 1 adopts the zombies and reaps them —
+which is why a container's PID 1 must reap too (or run under `tini` / `docker run --init`).
+
+## 3. Graceful shutdown on SIGTERM
+
+`docker stop` and Kubernetes send **SIGTERM**, wait a grace period (10 s / 30 s), then send **SIGKILL**. A server
+should stop accepting, finish in-flight requests, and exit inside that window.
+
+<Template name="HTTP server that drains on SIGTERM" note="signal.NotifyContext · http.Server.Shutdown · deadline">
+
+```go
+// CONCRETE — an HTTP server that shuts down gracefully on SIGTERM, as Kubernetes expects on pod stop:
+// stop accepting, let in-flight requests finish (up to a deadline), then exit 0.
+//
+//	go run ./graceful &                 # listens on :8080
+//	curl localhost:8080/slow &          # a 3-second request
+//	kill -TERM %1                       # the request still completes, then the server exits
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(3 * time.Second) // stands in for real work
+		fmt.Fprintln(w, "slow request done")
+	})
+	server := &http.Server{Addr: ":8080", Handler: mux}
+
+	// ctx is cancelled when SIGTERM (kubelet, docker stop, systemd) or SIGINT (Ctrl-C) arrives.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	go func() {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+	log.Printf("pid %d listening on :8080", os.Getpid())
+
+	<-ctx.Done()
+	log.Println("signal received: closing the listener, waiting for in-flight requests")
+
+	// Must finish before the orchestrator's grace period ends (Kubernetes: 30 s, then SIGKILL).
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("forced shutdown: %v", err) // deadline hit: remaining connections are cut
+		os.Exit(1)
+	}
+	log.Println("clean exit")
+}
+```
+
+</Template>
+
+```bash
+$ go run ./graceful &
+2026/12/29 15:58:08 pid 8848 listening on :8080
+$ curl -s localhost:8080/slow &          # starts a 3 s request
+$ kill -TERM %1                          # 0.5 s later
+2026/12/29 15:58:09 signal received: closing the listener, waiting for in-flight requests
+$ curl -s -m1 localhost:8080/slow        # new connections are refused at once
+$ echo $?
+7
+slow request done                        # the in-flight request still finishes
+2026/12/29 15:58:12 clean exit
+```
+
+**Try this:** remove the `signal.NotifyContext` line and send SIGTERM again — the process dies instantly (exit
+143) and the curl gets an empty reply. In a container, also check your program *is* PID 1 (exec form
+`CMD ["./app"]`, not `CMD ./app`), or the shell receives the signal instead of your app.
+
+## 4. A tiny ps from /proc
+
+`/proc` is not on disk: the kernel generates each file when you read it. Every numeric directory is a process.
+**Linux only.**
+
+<Template name="ps from /proc" note="/proc/<pid>/stat · /proc/<pid>/status">
+
+```go
+// CONCRETE — a tiny `ps`: every process is a directory in /proc; read its stat and status files. Linux only.
+//
+//	go run ./minips
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+type proc struct {
+	pid, ppid      int
+	state, name    string
+	threads, rssKB string
+}
+
+func read(pid int) (proc, bool) {
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return proc{}, false // the process exited while we were looking
+	}
+	s := string(stat)
+	open, close := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
+	fields := strings.Fields(s[close+2:]) // fields[0] = state, fields[1] = ppid
+	p := proc{pid: pid, name: s[open+1 : close], state: fields[0]}
+	p.ppid, _ = strconv.Atoi(fields[1])
+
+	// /proc/<pid>/status is the human-readable version: "Threads:", "VmRSS:" (resident memory) ...
+	f, err := os.Open(fmt.Sprintf("/proc/%d/status", pid))
+	if err == nil {
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			k, v, _ := strings.Cut(sc.Text(), ":")
+			switch k {
+			case "Threads":
+				p.threads = strings.TrimSpace(v)
+			case "VmRSS":
+				p.rssKB = strings.TrimSuffix(strings.TrimSpace(v), " kB")
+			}
+		}
+	}
+	if p.rssKB == "" {
+		p.rssKB = "0" // kernel threads have no user memory
+	}
+	return p, true
+}
+
+func main() {
+	entries, _ := os.ReadDir("/proc")
+	var procs []proc
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name()) // numeric directories are processes
+		if err != nil {
+			continue
+		}
+		if p, ok := read(pid); ok {
+			procs = append(procs, p)
+		}
+	}
+	sort.Slice(procs, func(i, j int) bool { return procs[i].pid < procs[j].pid })
+	fmt.Printf("%7s %7s %-2s %4s %9s  %s\n", "PID", "PPID", "S", "THR", "RSS(kB)", "NAME")
+	for _, p := range procs {
+		fmt.Printf("%7d %7d %-2s %4s %9s  %s\n", p.pid, p.ppid, p.state, p.threads, p.rssKB, p.name)
+	}
+}
+```
+
+</Template>
+
+```bash
+$ go run ./minips
+    PID    PPID S   THR   RSS(kB)  NAME
+      1       0 S     1     14704  systemd
+      2       0 S     1         0  kthreadd
+      3       2 S     1         0  pool_workqueue_release
+      4       2 I     1         0  kworker/R-rcu_gp
+   ...
+   8735    1941 S     1      1564  sh
+   8783    8735 R     5      3292  minips
+```
+
+PID 2 (`kthreadd`) is the parent of all kernel threads — they have no user memory, so RSS 0. `minips` itself has 5
+threads: the Go runtime's OS threads ([threads](/linux-docker/scheduling)). Also look at
+`/proc/<pid>/fd` (open descriptors), `/proc/<pid>/maps` (memory regions) and `/proc/<pid>/limits`.
+
+## 5. Virtual vs resident memory
+
+Allocating memory only reserves **virtual** addresses. Physical pages arrive one at a time, on first touch, through
+a **page fault** ([memory](/linux-docker/virtual-memory)). **Linux only.**
+
+<Template name="Watch RSS and page faults" note="VmRSS · minflt · lazy allocation">
+
+```go
+// CONCRETE — virtual vs resident memory: allocating 512 MB costs almost nothing until you touch it,
+// and touching it costs one minor page fault per 4 KB page. Linux only.
+//
+//	go run ./memwatch
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+// rss returns VmRSS from /proc/self/status; faults returns minflt (field 10) from /proc/self/stat.
+func rss() string {
+	data, _ := os.ReadFile("/proc/self/status")
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "VmRSS:") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "VmRSS:"))
+		}
+	}
+	return "?"
+}
+
+func faults() string {
+	data, _ := os.ReadFile("/proc/self/stat")
+	s := string(data)
+	return strings.Fields(s[strings.LastIndexByte(s, ')')+2:])[7] // field 10 overall = index 7 after ") "
+}
+
+func main() {
+	fmt.Printf("start:                  RSS %-10s minor faults %s\n", rss(), faults())
+
+	buf := make([]byte, 512<<20) // 512 MB of virtual address space; the kernel maps pages lazily
+	fmt.Printf("after make(512 MB):     RSS %-10s minor faults %s\n", rss(), faults())
+
+	for i := 0; i < len(buf); i += 4096 { // write one byte per page: each first touch = page fault
+		buf[i] = 1
+	}
+	fmt.Printf("after touching it all:  RSS %-10s minor faults %s\n", rss(), faults())
+}
+```
+
+</Template>
+
+```bash
+$ go run ./memwatch
+start:                  RSS 2104 kB    minor faults 223
+after make(512 MB):     RSS 2992 kB    minor faults 543
+after touching it all:  RSS 529360 kB  minor faults 131618
+```
+
+512 MB ÷ 4 KB = 131,072 pages ≈ the 131,075 new faults: **one fault per page**. This is why a container's memory
+limit can be hit long after the allocation, at the moment the memory is first written.
+
+## 6. Map a file into memory
+
+`mmap` makes a file's page-cache pages part of your address space: reading and writing are plain memory accesses,
+no `read`/`write` calls ([files](/linux-docker/files), [I/O models](/linux-docker/io-models)).
+
+<Template name="mmap a file and edit it in place" note="syscall.Mmap · MAP_SHARED · page cache">
+
+```go
+// CONCRETE — map a file into memory and change it with plain slice writes: no write() call.
+// The bytes go into the page cache; the kernel writes them back to disk later. Linux/macOS.
+//
+//	go run ./mmapfile
+package main
+
+import (
+	"fmt"
+	"os"
+	"syscall"
+)
+
+func main() {
+	const path = "mapped.txt"
+	if err := os.WriteFile(path, []byte("hello from the page cache\n"), 0o644); err != nil {
+		panic(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		panic(err)
+	}
+	defer f.Close()
+	info, _ := f.Stat()
+
+	// MAP_SHARED: writes go to the file's pages in the page cache, visible to every process mapping or reading it.
+	data, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("mapped %d bytes: %q\n", len(data), data)
+
+	copy(data, "HELLO") // an ordinary memory write — the first touch is a page fault, not a system call
+
+	if err := syscall.Munmap(data); err != nil {
+		panic(err)
+	}
+	after, _ := os.ReadFile(path) // read() sees the change: same page-cache pages
+	fmt.Printf("file now reads:   %q\n", after)
+}
+```
+
+</Template>
+
+```bash
+$ go run ./mmapfile
+mapped 26 bytes: "hello from the page cache\n"
+file now reads:   "HELLO from the page cache\n"
+```
+
+The change is visible to `read` immediately — both see the same page-cache pages — and reaches the disk when the
+kernel writes dirty pages back (or on `msync`/`fsync`).
+
+## 7. A data race, found and fixed
+
+`counter++` is three steps — load, add, store — so two threads can both load the same old value
+([locks, page 7](/linux-docker/locks)).
+
+<Template name="Lost updates, then mutex and atomic" note="sync.Mutex · sync/atomic · go run -race">
+
+```go
+// CONCRETE — 1000 goroutines each add 1000 to a counter. Unprotected, updates are lost;
+// with a mutex or an atomic, the total is exact.
+//
+//	go run ./race              # wrong total, different every run
+//	go run -race ./race        # the race detector names the two lines that collide
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+func main() {
+	const goroutines, perGoroutine = 1000, 1000
+	var wg sync.WaitGroup
+
+	// 1. Data race: counter++ is load, add, store — two threads can load the same old value.
+	unsafeCounter := 0
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perGoroutine; j++ {
+				unsafeCounter++
+			}
+		}()
+	}
+	wg.Wait()
+
+	// 2. Mutex: only one goroutine at a time runs the critical section.
+	var mu sync.Mutex
+	lockedCounter := 0
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perGoroutine; j++ {
+				mu.Lock()
+				lockedCounter++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	// 3. Atomic: the CPU does load-add-store as one indivisible instruction (LOCK XADD on x86, LDADD on ARM).
+	var atomicCounter atomic.Int64
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perGoroutine; j++ {
+				atomicCounter.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	fmt.Printf("want     %d\n", goroutines*perGoroutine)
+	fmt.Printf("unsafe   %d\n", unsafeCounter)
+	fmt.Printf("mutex    %d\n", lockedCounter)
+	fmt.Printf("atomic   %d\n", atomicCounter.Load())
+}
+```
+
+</Template>
+
+```bash
+$ go run ./race
+want     1000000
+unsafe   293315                      # different on every run
+mutex    1000000
+atomic   1000000
+
+$ go run -race ./race
+WARNING: DATA RACE
+Read at 0x00c00000e138 by goroutine 10:
+  main.main.func1()
+      .../race/main.go:25 +0x94
+Previous write at 0x00c00000e138 by goroutine 6:
+  main.main.func1()
+      .../race/main.go:25 +0xa4
+...
+Found 2 data race(s)
+exit status 66
+```
+
+The race detector reports the exact line (25: `unsafeCounter++`) from both goroutines. Run tests with `-race` in
+CI; it costs 5–10× CPU, so not in production.

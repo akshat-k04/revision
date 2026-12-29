@@ -1,0 +1,259 @@
+---
+title: 3. Many Processes, One RAM — Virtual Memory
+slug: virtual-memory
+part: run
+order: 3
+itemsLabel: Questions
+oneLiner: "Every process sees its own private address space; the MMU translates each address through a per-process page table to a physical frame — and the kernel decides which pages live in RAM at all."
+---
+
+[Page 2](/linux-docker/processes) gave every process the same-looking memory layout, with code at the same address.
+There is only one RAM, though — so how do many processes share it without seeing each other?
+
+## Logical vs physical addresses
+
+- A **logical (virtual) address** is what the program uses: every pointer, every jump target.
+- A **physical address** is a real location in RAM.
+- The **MMU** (memory management unit, part of each core) translates one to the other on **every** memory access,
+  using tables the kernel sets up per process.
+
+So two processes can both use address `0x401000`; each translation leads to a different place in RAM, and neither can
+even name the other's memory.
+
+## First attempt: contiguous allocation
+
+The oldest scheme gives each process **one contiguous block** of RAM and two registers:
+
+| Register | Holds | On every access |
+| --- | --- | --- |
+| **Base** | where the process's block starts in RAM | physical = base + logical |
+| **Limit** | the block's size | if logical ≥ limit → trap: protection fault |
+
+The kernel loads base and limit on every context switch. Isolation works — but placing the blocks is the problem.
+
+- **Fixed partitions:** RAM cut into fixed-size slots in advance. A 3 MB process in a 4 MB slot wastes 1 MB inside the
+  slot — **internal fragmentation**.
+- **Variable partitions:** each process gets exactly what it asks for. As processes come and go, RAM becomes a
+  patchwork of used blocks and **holes**. Total free memory may be 100 MB, but if no single hole is 50 MB, a 50 MB
+  process can't start — **external fragmentation**.
+
+### Placing into holes
+
+The kernel keeps a **free list** of holes (or a bitmap of free units) and picks one per request:
+
+| Policy | Picks | Effect |
+| --- | --- | --- |
+| **First fit** | the first hole big enough | fast; small leftovers pile up near the start |
+| **Best fit** | the smallest hole big enough | leaves tiny, useless slivers |
+| **Worst fit** | the largest hole | keeps leftovers large, but uses up big holes |
+| **Compaction** | move processes together to merge holes | needs relocation (just change base) but stops everything while copying |
+
+Simulations show first fit and best fit waste about the same: roughly a third of memory can be lost to external
+fragmentation. The real fix was to stop needing contiguous blocks at all.
+
+## Paging
+
+**Paging** cuts both sides into small fixed-size pieces:
+
+- virtual memory into **pages** of 4 KB,
+- physical memory into **frames** of 4 KB,
+
+and maps any page to any frame through a per-process **page table**. A process's memory is contiguous only in its
+own virtual view; in RAM its frames can be anywhere. **External fragmentation disappears** — any free frame fits any
+page. Internal fragmentation is limited to the unused part of a process's last page in each region.
+
+### Translating one address
+
+Take a page size of 4,096 bytes and a process that reads virtual address **12,345**:
+
+1. **Which page?** 12,345 ÷ 4,096 = **page 3**, remainder **57**. The remainder is the **offset**: byte 57 inside
+   that page.
+2. **Look up page 3** in this process's page table. Say the entry says **frame 7**.
+3. **Physical address** = frame 7 × 4,096 + 57 = **28,729**. The offset is copied unchanged; only the page number
+   is swapped for a frame number.
+
+Because 4,096 = 2¹², the hardware doesn't divide: the **low 12 bits** of the address are the offset and **all the
+bits above** are the page number. The CPU unit that does this on every memory access is the **MMU**.
+
+### What a page-table entry holds
+
+A page table is a list of rows, one per page. Each row has a **frame number** and a few yes/no **flags**. Here is a
+small process:
+
+| Page | Frame | Present | Writable | User | Executable | What's there |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 5 | ✓ | — | ✓ | ✓ | program code |
+| 1 | 2 | ✓ | ✓ | ✓ | — | global variables |
+| 2 | — | — | ✓ | ✓ | — | heap page not touched yet |
+| 3 | 7 | ✓ | ✓ | ✓ | — | heap |
+| 511 | 9 | ✓ | ✓ | — | — | kernel data |
+
+The MMU checks the flags on **every** access, and anything not allowed **traps into the kernel**
+([page 5](/linux-docker/interrupts)):
+
+| The process tries to… | Flag that decides | Result |
+| --- | --- | --- |
+| read page 3 | Present ✓ | allowed — frame 7 |
+| read page 2 | Present ✗ | **page fault** — the kernel gives it a frame now (demand paging, below) |
+| write page 0 (its own code) | Writable ✗ | **protection fault** → SIGSEGV. Copy-on-write uses the same trap: shared pages are marked not-writable, and the fault makes a private copy ([page 2](/linux-docker/processes)) |
+| read page 511 in user mode | User ✗ | fault → SIGSEGV; only kernel mode may touch it |
+| jump to code in page 3 (heap) | Executable ✗ | fault — stops injected code from running out of data memory |
+
+The hardware also sets two more bits by itself: **Accessed** when the page is used and **Dirty** when it is written.
+The kernel reads them later to decide which pages to evict, and whether an evicted page must be written out first.
+
+### Why the page table is a tree
+
+A 64-bit CPU uses 48-bit virtual addresses: 48 − 12 offset bits = 36 bits of page number, so a plain list would
+need 2³⁶ ≈ 68 billion rows × 8 bytes = **512 GB per process** — even though a typical process uses a few hundred MB
+spread over a few regions.
+
+So the page number is split into **four 9-bit pieces**, like an address written as country → state → city →
+street. Each piece indexes one level of tables; each table has 512 rows (2⁹) and is exactly one 4 KB page. A table
+for a level is created **only if something in its range is used** — an empty region costs nothing.
+
+Translating virtual address `0x00007F8A12345678`:
+
+| Step | Address bits | Value here | Look in | Row gives |
+| --- | --- | --- | --- | --- |
+| 1 | 47–39 | 255 | level-4 table — its location is in the core's `CR3` register | where the level-3 table is |
+| 2 | 38–30 | 40 | that level-3 table | where the level-2 table is |
+| 3 | 29–21 | 145 | that level-2 table | where the level-1 table is |
+| 4 | 20–12 | 325 | that level-1 table | the **frame number** + the flags above |
+| 5 | 11–0 | 0x678 (1,656) | — | byte offset inside the frame |
+
+A process using 10 MB in one region needs one table at each of the top three levels plus three level-1 tables —
+**6 pages, 24 KB** of page tables instead of 512 GB.
+
+Each process has its own tree. A **context switch** to another process writes its level-4 table's address into
+`CR3` — that single register write makes a different set of virtual addresses visible.
+
+### The TLB
+
+A walk costs four extra memory reads per access. Each core therefore caches recent translations in the **TLB**
+(translation lookaside buffer), a few hundred to a few thousand entries:
+
+- **TLB hit:** translation in about a cycle — the common case.
+- **TLB miss:** walk the tree (the hardware does it), then cache the result.
+- **Context switch:** entries of the old process are no longer valid; they're flushed or tagged by process
+  (PCID), so the new process starts with a cold TLB.
+
+**Huge pages** let a level-2 entry map a **2 MB** page directly (level 3: 1 GB). One TLB entry then covers 512× more
+memory — a big win for databases and JVMs with large heaps. Linux can do it automatically (*transparent huge pages*),
+but the background compaction this needs can cause latency spikes, so many databases recommend turning it off.
+
+Try it on a toy machine — 16 pages, 8 frames, a 4-entry TLB. Run the presets in order: a TLB miss, then a hit on
+the same page, then a page fault, then switch process and watch the TLB empty.
+
+<AddressTranslationDemo />
+
+## Segmentation, briefly
+
+**Segmentation** splits memory into variable-sized logical **segments** (code, data, stack), each with its own base
+and limit. It matches how programs think about memory, but each segment is a contiguous block, so external
+fragmentation comes back. Paging won: x86-64 keeps segment registers only as a formality (base 0, no limit), except
+`fs`/`gs`, which point at thread-local storage.
+
+## Demand paging and page faults
+
+The kernel fills page tables **lazily**. `execve`, `malloc` and `mmap` only record a region — a range with
+permissions and a backing (a file, or anonymous zeroed memory). No frame is used until the page is touched.
+
+<Flow title="First touch of a page">
+  <Step actor="CPU (MMU)" title="Entry not present → page fault: trap into the kernel">
+    (<a href="/linux-docker/interrupts">page 5</a>)
+  </Step>
+  <Step actor="Kernel" title="Find the region containing the address">
+    <Breaks>No region, or a write to a read-only one: SIGSEGV to the process.</Breaks>
+  </Step>
+  <Step actor="Kernel" title="Get a free frame and fill it">
+    Anonymous memory → a zeroed frame. File-backed (code, mapped files) → the file's page from the page cache, read
+    from disk if it isn't there. Swapped out → read it back from swap.
+  </Step>
+  <Step actor="Kernel" title="Write the page-table entry; return — the faulting instruction runs again and succeeds">
+  </Step>
+</Flow>
+
+| Fault | The data was | Cost |
+| --- | --- | --- |
+| **Minor** | already in RAM (zero page, page cache, page shared with another process) — only the mapping was missing | ~1 µs |
+| **Major** | on disk (file not cached, or swapped out) | 0.1–10 ms |
+
+**Copy-on-write** after `fork` is the same mechanism: pages shared read-only, the first write faults, and the kernel
+copies just that page ([page 2](/linux-docker/processes)).
+
+## Swap and page replacement
+
+When no frame is free, the kernel must take one from some other page:
+
+- a **clean file page** can simply be dropped — it can be re-read from its file;
+- a **dirty file page** is written back to its file first;
+- an **anonymous page** (heap, stack) has no file, so it's written to **swap** — a disk area — and its page-table entry
+  remembers where.
+
+Which page to evict is the classic **page replacement** problem. Each policy is judged by how many faults it causes on
+a sequence of page references:
+
+| Algorithm | Evicts | Notes |
+| --- | --- | --- |
+| **FIFO** | the page loaded longest ago | simple; can evict a page in constant use; suffers **Bélády's anomaly** — more frames can cause *more* faults |
+| **Optimal** | the page not needed for the longest time in future | fewest faults possible, but needs the future — only a yardstick |
+| **LRU** | the page used least recently | close to optimal; exact LRU needs a timestamp per access — too expensive in hardware |
+| **Clock (second chance)** | sweeps frames in a circle: accessed bit set → clear it and move on; clear → evict | cheap LRU approximation using the hardware **accessed** bit |
+
+Linux uses a refined LRU approximation: pages live on **active** and **inactive** lists (newer kernels: several
+generations, "MGLRU"), promoted when their accessed bit is found set, and evicted from the cold end — file pages
+before anonymous ones by default.
+
+Run the textbook reference string through all four at once, then load the Bélády preset and compare FIFO with 3
+and 4 frames:
+
+<PageReplacementDemo />
+
+## Thrashing and the working set
+
+A process's **working set** is the pages it touches in a short window. If the working sets of all running processes
+don't fit in RAM, every eviction removes a page that is needed again almost at once: the system spends its time on
+major faults instead of work — **thrashing**. CPU use drops while the disk is saturated. The cure is less demand (fewer
+processes, smaller caches) or more RAM; Linux's last resort is the OOM killer below.
+
+## The page cache
+
+All regular file I/O goes through the **page cache**: file pages held in otherwise idle RAM.
+
+- **read:** page cached → copy to the user buffer. Miss → read from disk into the cache first (plus read-ahead for
+  sequential access).
+- **write:** copy into the cached page, mark it **dirty**, return — not on disk yet ([page 9](/linux-docker/files)).
+- **mmap of a file:** maps the page-cache frames straight into the process — no copy.
+
+Cached pages are the first thing reclaimed, which is why a healthy Linux box always looks "full".
+
+## When RAM runs out
+
+The kernel reclaims in order of cost:
+
+1. **Clean page-cache pages** — drop them.
+2. **Dirty page-cache pages** — write back, then drop.
+3. **Anonymous pages** — write to swap, then drop. Without swap, anonymous memory can't be reclaimed at all.
+4. **OOM killer** — nothing left: pick a process by `oom_score` (mostly its share of memory, adjusted by
+   `oom_score_adj`) and SIGKILL it — exit code 137.
+
+**Overcommit:** because memory is lazy, Linux lets processes reserve more virtual memory than RAM + swap; the default
+heuristic refuses only absurd requests. So `malloc` rarely returns NULL — failure arrives later as an OOM kill.
+
+In a container the same logic runs per **memory cgroup**: exceed its limit and reclaim, then the OOM killer, act
+inside that cgroup only ([page 13](/linux-docker/cgroups)).
+
+## Reading memory numbers
+
+| Number | Means | Trap |
+| --- | --- | --- |
+| **VSZ** (virtual size) | total size of all regions | huge and meaningless — reserved, untouched ranges count |
+| **RSS** (resident) | frames currently mapped by this process | shared pages counted in every process that maps them |
+| **PSS** (proportional) | RSS with each shared page divided among its sharers | the number that adds up correctly |
+| **free** | RAM used by nothing | near zero on a healthy box |
+| **available** | free + reclaimable cache | what new work can actually get — alert on this |
+| **swap in/out rate** | pages moving to and from swap | swap used is fine; a high swap-in rate is thrashing |
+
+The kernel hands out memory in whole pages. A program allocates 40-byte objects — what turns pages into small
+objects is the next page: [allocators](/linux-docker/allocators).

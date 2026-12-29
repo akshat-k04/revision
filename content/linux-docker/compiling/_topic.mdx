@@ -1,0 +1,98 @@
+---
+title: 1. Compiling — Source to Machine Code
+slug: compiling
+part: run
+order: 1
+itemsLabel: Questions
+oneLiner: "The CPU only understands numbered instructions on registers. The compiler translates your text into those instructions and the linker packs them into an executable file."
+---
+
+`main.go` is text on disk ([page 0](/linux-docker/code-on-disk)). The CPU can't run text — it runs **machine code**.
+First, what the CPU actually is; then how text becomes something it can run.
+
+## The hardware
+
+| Part | What it does |
+| --- | --- |
+| **Core** | runs one instruction stream. A **control unit** fetches and decodes instructions; **ALUs** do arithmetic and logic. A CPU has several cores, each independent |
+| **Registers** | ~16 general 64-bit slots inside the core (`rax`, `rbx`… on x86-64), plus the **program counter** (address of the next instruction), the **stack pointer**, and a **flags/mode** register that includes whether the core is in user or kernel mode ([page 5](/linux-docker/interrupts)) |
+| **Caches** L1, L2, L3 | small fast copies of recently used memory, moved in **64-byte cache lines**; L1 and L2 per core, L3 shared ([page 7](/linux-docker/locks)) |
+| **RAM** | where running programs' code and data live; addressed byte by byte; lost on power-off |
+| **Disk** | where files live ([page 0](/linux-docker/code-on-disk)) |
+| **Interrupt controller** | lets devices and timers get the CPU's attention ([page 5](/linux-docker/interrupts)) |
+
+The further from the core, the bigger and slower:
+
+| Data is in | Takes roughly | Size |
+| --- | --- | --- |
+| Register | < 1 ns | ~1 KB |
+| L1 cache | ~1 ns | 32–64 KB per core |
+| L2 cache | ~4 ns | 1–2 MB per core |
+| L3 cache | ~15 ns | tens of MB, shared |
+| RAM | ~100 ns | GBs |
+| NVMe SSD | ~100 µs | TBs |
+| Hard disk seek | ~10 ms | TBs |
+
+**64-bit** means registers and addresses are 64 bits wide (x86-64 uses 48 of them for addresses — 256 TB of virtual
+space). A 32-bit address can name only 4 GB.
+
+## What machine code is
+
+An **instruction set** (x86-64, ARM64) is a fixed list of operations the core understands, each encoded as bytes:
+
+```text
+x := a + b        →   mov  rax, [rbp-16]     48 8B 45 F0      load a from memory into register rax
+                      add  rax, [rbp-24]     48 03 45 E8      add b
+                      mov  [rbp-8], rax      48 89 45 F8      store into x
+```
+
+Instructions only move data between memory and registers, compute on registers, compare, and **jump** to another
+address (that's how `if`, loops and function calls work). Everything a program does is built from these.
+
+## The core's loop: fetch, decode, execute
+
+1. **Fetch** the bytes at the program counter (from L1 cache if possible).
+2. **Decode** them: which operation, which registers or memory address.
+3. **Execute**, write the result, and advance the program counter — or set it to a new address for a jump.
+
+Real cores overlap dozens of instructions (pipelining, out-of-order execution, branch prediction), but the result is
+always as if they ran one by one. Nothing in this loop knows about files, processes or other programs — that comes
+from the kernel and from interrupts ([page 5](/linux-docker/interrupts)).
+
+## go build: text to machine code
+
+<Flow title="go build">
+  <Step actor="Compiler · front end" title="Read the source bytes; split into tokens; parse into a syntax tree; type-check">
+    <Breaks>Syntax or type errors stop here — nothing is produced.</Breaks>
+  </Step>
+  <Step actor="Compiler · middle" title="Lower to an intermediate form (SSA), optimise: inline, remove dead code, keep values in registers">
+  </Step>
+  <Step actor="Compiler · back end" title="Choose real instructions for the target CPU and assign registers">
+    Output per package: an <strong>object file</strong> — machine code with holes where addresses of other functions go.
+  </Step>
+  <Step actor="Linker" title="Join all object files plus the Go runtime, fix every address, write one executable">
+    Go links <strong>statically</strong> by default: everything is inside. C usually links <strong>dynamically</strong>,
+    leaving <code>libc.so</code> to be loaded when the program starts.
+  </Step>
+</Flow>
+
+The compiler and linker are ordinary processes: they read files, compute in their own memory, write a file.
+
+## The executable file: ELF
+
+On Linux the output is an **ELF** file (macOS: Mach-O, Windows: PE):
+
+| Part | Holds |
+| --- | --- |
+| **ELF header** | magic bytes `7F 45 4C 46` ("\x7FELF"), target CPU, and the **entry point** — address of the first instruction |
+| **Program headers** | which byte ranges to load into memory, at which addresses, with which permissions |
+| **.text** | machine code — will be mapped read + execute |
+| **.rodata / .data** | constants / initialised globals |
+| **.bss** | zero-initialised globals — only their size is stored, no bytes |
+| Symbols, debug info | function names for stack traces and debuggers |
+
+A binary is tied to a **CPU** (instruction bytes) and an **OS** (file format and system-call numbers). Go
+cross-compiles by setting `GOOS` and `GOARCH`.
+
+Now `app` sits on disk with its execute bit set. Making it run — giving it memory, loading those segments, pointing
+a core's program counter at the entry point — is the start of [page 2](/linux-docker/processes).

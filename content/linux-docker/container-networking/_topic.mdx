@@ -1,0 +1,145 @@
+---
+title: 15. Container Networking
+slug: container-networking
+part: isolation
+order: 5
+itemsLabel: Questions
+oneLiner: "Each container gets its own network stack; a veth cable plugs it into a virtual switch on the host, and iptables NAT connects that switch to the world."
+---
+
+A container has its own **network namespace** ([page 12](/linux-docker/namespaces)): its own interfaces, IP addresses,
+routing table, iptables rules and port space. Two containers can both listen on port 80 because they are two separate
+network stacks inside one kernel. This page is how those stacks get wired together and to the outside.
+
+## The pieces
+
+| Piece | What it is | Physical equivalent |
+| --- | --- | --- |
+| **Network namespace** | a full, separate copy of the kernel's network stack | a separate machine |
+| **veth pair** | two virtual interfaces joined back to back: a frame sent into one comes out of the other | a network cable |
+| **Linux bridge** (`docker0`) | a kernel virtual switch: learns MACs, forwards frames between attached interfaces | a switch ([networking page 3](/networking/local-network)) |
+| **iptables / nftables NAT rules** | address rewriting in the host's netfilter hooks, tracked by conntrack | a home router's NAT ([networking page 4](/networking/ip-routing)) |
+
+## Default bridge network
+
+```mermaid
+flowchart LR
+  subgraph C1["container A (netns)"]
+    A["eth0 172.17.0.2"]
+  end
+  subgraph C2["container B (netns)"]
+    B["eth0 172.17.0.3"]
+  end
+  subgraph H["host (root netns)"]
+    VA["vethA"] --- BR["docker0 bridge 172.17.0.1"]
+    VB["vethB"] --- BR
+    BR --- NAT["iptables NAT"] --- ETH["eth0 10.0.0.5"]
+  end
+  A --- VA
+  B --- VB
+  ETH --- NET(("network"))
+```
+
+When a container starts on the default network, dockerd:
+
+1. creates a **veth pair**, moves one end into the container's namespace and renames it `eth0`;
+2. attaches the other end (`vethXXXX`) to the **docker0** bridge;
+3. gives the container's `eth0` an IP from the bridge subnet (**172.17.0.0/16** by default) and a default route via
+   the bridge's own address, **172.17.0.1**.
+
+Container to container on the same bridge is plain layer 2: ARP for the peer's IP, the bridge forwards the frame
+between the two veths. No NAT, no routing.
+
+## Outbound: container → internet
+
+The container's address is private and exists only on this host. Leaving the host needs **source NAT**:
+
+<Flow title="Container 172.17.0.2 opens a connection to 93.184.216.34:443">
+  <Step actor="Container" title="Route lookup: not on 172.17.0.0/16 → default via 172.17.0.1">
+    The packet goes out <code>eth0</code>, through the veth, onto docker0 — which is the host's interface for that subnet.
+  </Step>
+  <Step actor="Host kernel" title="IP forwarding: route via the host's eth0">
+    Requires <code>net.ipv4.ip_forward=1</code>; dockerd sets it.
+    <Breaks>Forwarding off, or a host firewall that drops FORWARD traffic: containers can't reach anything outside, while the host itself can.</Breaks>
+  </Step>
+  <Step actor="Host netfilter" title="POSTROUTING: MASQUERADE — rewrite source 172.17.0.2:40112 to 10.0.0.5:51544">
+    conntrack records the mapping, exactly like a home router.
+  </Step>
+  <Step actor="Host netfilter" title="Reply arrives for 10.0.0.5:51544 → conntrack reverses it to 172.17.0.2:40112">
+    Forwarded back across docker0 and the veth into the container.
+  </Step>
+</Flow>
+
+## Inbound: `-p 8080:80`
+
+Publishing a port adds a **destination NAT** rule on the host: "TCP to host port 8080 → 172.17.0.2:80".
+
+<Flow title="Internet client → host 10.0.0.5:8080 → nginx on container port 80">
+  <Step actor="Host NIC" title="Packet for 10.0.0.5:8080 arrives">
+  </Step>
+  <Step actor="Host netfilter" title="PREROUTING (nat table, DOCKER chain): DNAT to 172.17.0.2:80">
+    conntrack remembers the rewrite for this connection.
+    <Breaks>Host firewall rules placed in INPUT don't apply: DNAT'd traffic goes through FORWARD, so a published port is reachable even if "ufw" seems to block it.</Breaks>
+  </Step>
+  <Step actor="Host kernel" title="Routing: 172.17.0.2 is on docker0 → forward">
+  </Step>
+  <Step actor="docker0 + veth" title="Bridge delivers the frame into the container's eth0">
+  </Step>
+  <Step actor="Container kernel" title="Socket lookup: something listening on port 80 on eth0's address?">
+    <Breaks>The app bound 127.0.0.1 inside the container: nothing listens on eth0, the container's kernel resets — "connection refused" (see <a href="/networking/kernel-sockets">networking page 1</a>).</Breaks>
+  </Step>
+  <Step actor="Host netfilter" title="Replies: conntrack rewrites the source back to 10.0.0.5:8080">
+    The client only ever sees the host's address.
+  </Step>
+</Flow>
+
+- **From the host itself** (`curl localhost:8080`), packets don't pass PREROUTING. Docker covers that with an OUTPUT
+  rule and, as a fallback, **docker-proxy** — a small user-space process listening on 8080 that copies bytes to the
+  container.
+- `-p 8080:80` binds **all host interfaces**; `-p 127.0.0.1:8080:80` publishes only to the host itself.
+- The same mechanism is what [networking page 8](/networking/app-protocols) calls kernel DNAT: one connection,
+  rewritten, not proxied.
+
+## Network modes
+
+| Mode | Namespace | Reaching it | Use |
+| --- | --- | --- | --- |
+| **bridge** (default) | own | published ports via DNAT | most single-host setups |
+| **user-defined bridge** | own, on a separate bridge and subnet | as above, plus **name-based discovery** | compose projects, anything multi-container |
+| **host** | the host's — no isolation | the app's port *is* the host's port | max performance, no NAT; port conflicts with the host |
+| **none** | own, only loopback | nothing | batch jobs that must not use the network |
+| **container:&lt;id&gt;** | another container's | shares its IP and ports | sidecars — the model Kubernetes pods use |
+
+On a **user-defined network**, dockerd runs an **embedded DNS server** that containers reach at **127.0.0.11**; it
+resolves other containers' names (`db`, `api`) to their current IPs and forwards everything else to the host's
+resolvers. The default `docker0` network has no name resolution — one reason compose creates its own network.
+
+## Across hosts: overlay networks
+
+Two containers on **different hosts** with private addresses from the same overlay subnet (say 10.0.1.2 and 10.0.1.3)
+can't be routed by the physical network, which knows nothing about those addresses. An **overlay** tunnels them:
+
+```text
+outer Ethernet | outer IP  host1 → host2 | UDP :4789 | VXLAN (8 bytes, network ID) | inner Ethernet | inner IP 10.0.1.2 → 10.0.1.3 | TCP | data
+```
+
+- Each host runs a **VTEP** (VXLAN tunnel endpoint) that wraps frames for remote containers in UDP and unwraps
+  arriving ones; a control plane (Swarm, Flannel, Calico in VXLAN mode) tells each host which container lives where.
+- **MTU cost:** the wrapping adds **50 bytes**. Inside a 1500-byte network the container MTU must be 1450, or large
+  packets fragment or vanish ([networking page 5](/networking/layers)).
+- Alternative without tunnels: **routed** setups (Calico with BGP) announce each host's container subnet to the
+  physical routers, so packets travel unwrapped.
+
+## Kubernetes networking
+
+| Concept | Mechanism |
+| --- | --- |
+| **Pod** | one network namespace shared by all its containers, held open by a tiny **pause** container; containers in a pod talk over `localhost` and share the port space |
+| **Every pod gets a routable IP** | the Kubernetes model: any pod reaches any pod by IP with **no NAT** |
+| **CNI plugin** | the program the container runtime calls at pod creation to create the veth, assign the IP and set routes — Flannel (VXLAN overlay), Calico (BGP routing or overlay), Cilium (eBPF), AWS VPC CNI (real VPC IPs) |
+| **Service** | a stable virtual IP; **kube-proxy** programs iptables/IPVS DNAT rules on every node that rewrite it to one pod's IP ([networking: load balancing](/networking/load-balancing)) |
+| **NodePort / LoadBalancer** | a port on every node, or a cloud load balancer in front, that DNATs into the Service |
+| **DNS** | CoreDNS resolves `svc.namespace.svc.cluster.local` to Service IPs |
+
+Same parts as Docker — namespaces, veths, NAT rules — arranged so that pod IPs are routable cluster-wide instead of
+hidden behind each host.

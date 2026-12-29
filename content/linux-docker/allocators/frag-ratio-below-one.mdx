@@ -1,0 +1,11 @@
+---
+title: Redis reports mem_fragmentation_ratio = 0.7. Good news?
+order: 3
+---
+
+RSS is smaller than `used_memory`.
+
+<Crux label="Answer">
+**No — part of Redis is swapped out.** RSS counts only pages in RAM; when it's below the bytes Redis allocated, the
+rest is on swap, and every access to it is a major page fault. A ratio well above 1.5 means fragmentation instead.
+</Crux>

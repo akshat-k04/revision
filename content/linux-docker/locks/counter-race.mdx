@@ -1,0 +1,11 @@
+---
+title: Two threads each increment a shared counter 1,000,000 times. Why is the result often less than 2,000,000?
+order: 1
+---
+
+No exceptions, no errors — just a smaller number.
+
+<Crux label="Answer">
+`counter++` is **load, add, store**. Both threads can load the same value, both add 1, and both store it — one
+increment is lost. Fix with an atomic add (`lock xadd`, `atomic.AddInt64`) or a mutex around the update.
+</Crux>

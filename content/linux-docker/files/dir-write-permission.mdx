@@ -1,0 +1,11 @@
+---
+title: A file is read-only for you, but you deleted it anyway. How?
+order: 3
+---
+
+The file is `r--r--r--`, owned by someone else.
+
+<Crux label="Answer">
+Deleting edits the **directory**, not the file: it needs **w + x on the directory**. The file's own bits don't matter.
+The **sticky bit** (as on `/tmp`) is what restricts deletion to the file's owner.
+</Crux>

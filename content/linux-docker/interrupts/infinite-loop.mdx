@@ -1,0 +1,12 @@
+---
+title: On a single core, a process runs `for {}` forever. How does anything else ever run?
+order: 3
+---
+
+The loop makes no system calls and never gives up the CPU voluntarily.
+
+<Crux label="Answer">
+The **timer interrupt**. The core's timer fires every few milliseconds; the CPU jumps into the kernel between two
+loop iterations, the scheduler sees the time slice is used up, and switches to another process. The loop resumes
+later, unaware.
+</Crux>

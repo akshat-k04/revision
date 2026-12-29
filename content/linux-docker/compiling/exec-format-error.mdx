@@ -1,0 +1,11 @@
+---
+title: A binary built on your Mac fails on the Linux server with "exec format error". Why?
+order: 1
+---
+
+Same Go code, `go build` on an M-series Mac, copied to an x86-64 Linux server.
+
+<Crux label="Answer">
+The file is **Mach-O for ARM64**; the kernel's `execve` expects **ELF** with x86-64 instructions. A binary is tied to
+both OS (format, system call numbers) and CPU (instruction bytes). Build with `GOOS=linux GOARCH=amd64 go build`.
+</Crux>

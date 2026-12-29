@@ -1,0 +1,153 @@
+---
+title: 8. Deadlock
+slug: deadlock
+part: run
+order: 8
+itemsLabel: Questions
+oneLiner: "Threads holding resources while waiting for each other in a circle wait forever. Four conditions cause it; you prevent one, avoid unsafe states (Banker's), or detect the cycle and break it."
+---
+
+Locks ([page 7](/linux-docker/locks)) make one thread wait for another. When the waiting forms a circle, nobody can
+ever proceed: a **deadlock**.
+
+## How a thread uses a resource
+
+Every resource — a lock, a database row, a file, a fixed pool of memory or connections — is used the same way:
+
+1. **Request** — wait if it isn't available.
+2. **Use**.
+3. **Release**.
+
+A set of threads is deadlocked when each one is waiting, in step 1, for a resource held by another thread in the set.
+
+## The four conditions
+
+A deadlock can happen only if **all four** hold at once (Coffman conditions):
+
+| Condition | Meaning |
+| --- | --- |
+| **Mutual exclusion** | a resource can be held by only one thread at a time |
+| **Hold and wait** | a thread holds at least one resource while waiting for another |
+| **No preemption** | a resource can't be taken away; only its holder releases it |
+| **Circular wait** | T1 waits for T2, T2 waits for T3, …, Tn waits for T1 |
+
+Break any one and deadlock is impossible.
+
+## The resource-allocation graph
+
+Draw threads and resources as nodes: an edge **resource → thread** means "held by", **thread → resource** means
+"waiting for".
+
+```mermaid
+graph LR
+  T1((T1)) -->|waits for| B[Lock B]
+  B -->|held by| T2((T2))
+  T2 -->|waits for| A[Lock A]
+  A -->|held by| T1
+```
+
+- **One instance per resource** (plain locks): a **cycle means deadlock**.
+- **Several instances** (a pool of 3 connections): a cycle is **necessary but not sufficient** — another holder outside
+  the cycle may finish and release an instance, breaking it.
+
+## Four ways to handle it
+
+| Strategy | Idea | Used by |
+| --- | --- | --- |
+| **Prevention** | design so one of the four conditions can never hold | application code (lock ordering) |
+| **Avoidance** | before granting a request, check it can't lead to deadlock | Banker's algorithm — textbooks, some embedded systems |
+| **Detection + recovery** | let it happen, find the cycle, break it | databases |
+| **Ignore it** ("ostrich") | deadlocks are rare; let the programmer or a restart deal with it | Linux, Windows — for user-space locks |
+
+## Prevention: break one condition
+
+| Break | How | Cost |
+| --- | --- | --- |
+| Mutual exclusion | make the resource shareable — read-only data, lock-free structures | not possible for most resources |
+| Hold and wait | request everything at once, or release all before requesting more | resources held longer than needed; may starve |
+| No preemption | if a request fails, release what you hold and retry (`trylock` with back-off, timeouts) | wasted work; possible livelock |
+| **Circular wait** | **impose a global order** — every thread acquires resources in increasing order | the practical one: no cycle can form |
+
+Lock ordering in practice: when `transfer(a, b)` must lock two accounts, always lock the **lower account ID first**,
+whichever direction money moves. Two opposite transfers then both start with the same lock — one waits, neither holds
+half.
+
+## Avoidance: safe states and the Banker's algorithm
+
+Each thread declares in advance the **maximum** it may ever need. A state is **safe** if there is some order in which
+every thread can get its remaining need and finish. The system grants a request only if the state after granting is
+still safe.
+
+An unsafe state is not yet a deadlock — but the system can no longer guarantee avoiding one.
+
+**Example:** 5 processes, 3 resource types A, B, C with 10, 5 and 7 instances.
+
+| Process | Allocation (A B C) | Max (A B C) | Need = Max − Allocation |
+| --- | --- | --- | --- |
+| P0 | 0 1 0 | 7 5 3 | 7 4 3 |
+| P1 | 2 0 0 | 3 2 2 | 1 2 2 |
+| P2 | 3 0 2 | 9 0 2 | 6 0 0 |
+| P3 | 2 1 1 | 2 2 2 | 0 1 1 |
+| P4 | 0 0 2 | 4 3 3 | 4 3 1 |
+
+**Available** = total − allocated = (10 5 7) − (7 2 5) = **3 3 2**.
+
+**Safety check:** start with Work = Available; repeatedly find a process whose Need ≤ Work, let it finish, and add its
+Allocation back to Work.
+
+| Step | Pick | Need ≤ Work? | Work after it finishes |
+| --- | --- | --- | --- |
+| start | | | 3 3 2 |
+| 1 | P1 | 1 2 2 ≤ 3 3 2 ✓ | 3 3 2 + 2 0 0 = 5 3 2 |
+| 2 | P3 | 0 1 1 ≤ 5 3 2 ✓ | + 2 1 1 = 7 4 3 |
+| 3 | P4 | 4 3 1 ≤ 7 4 3 ✓ | + 0 0 2 = 7 4 5 |
+| 4 | P0 | 7 4 3 ≤ 7 4 5 ✓ | + 0 1 0 = 7 5 5 |
+| 5 | P2 | 6 0 0 ≤ 7 5 5 ✓ | + 3 0 2 = 10 5 7 |
+
+Everyone finishes: the state is **safe**, with safe sequence **⟨P1, P3, P4, P0, P2⟩**.
+
+**A request that is granted:** P1 asks for (1 0 2). It's ≤ its Need (1 2 2) and ≤ Available (3 3 2). Pretend to grant:
+Available becomes 2 3 0, P1's Need 0 2 0. Re-running the check, ⟨P1, P3, P4, P0, P2⟩ still works → **grant**.
+
+**A request that is denied:** from the original state, P4 asks for (3 3 0). It's ≤ Need (4 3 1) and ≤ Available
+(3 3 2), so it *could* be given. Pretend: Available becomes 0 0 2. Now no process's Need fits in 0 0 2 (P3 needs one B,
+P4 still needs one A) → the state would be **unsafe** → P4 **waits**, even though the resources are free.
+
+Why real systems rarely use it: processes must know their maximum need in advance, the number of processes and
+resources must be fixed, and every request runs an O(n² × m) check.
+
+## Detection and recovery
+
+- **Single-instance resources:** keep a **wait-for graph** (thread → thread it waits on) and periodically search it
+  for a cycle.
+- **Multiple instances:** run the Banker's safety check with each thread's **current request** instead of its maximum
+  need. Threads that can never be marked finished are the deadlocked ones.
+
+**Recovery:**
+
+| Option | How |
+| --- | --- |
+| Abort | kill all deadlocked threads/transactions, or one at a time until the cycle breaks — choose the cheapest victim |
+| Preempt | take a resource away and roll its holder back to a safe point (databases roll back the transaction) |
+
+Choosing the same victim every time causes **starvation**; count rollbacks in the cost.
+
+## Deadlocks in real systems
+
+| Where | What happens |
+| --- | --- |
+| Your code with two mutexes | nothing detects it — the threads just hang. Fix by design: lock ordering, holding one lock at a time, timeouts |
+| **Databases** (Postgres, MySQL InnoDB) | build a wait-for graph of transactions waiting on row locks; on a cycle, **abort one** ("deadlock detected") — the application must retry |
+| **Go runtime** | if every goroutine is blocked (on channels, mutexes, `select{}`), it crashes with `fatal error: all goroutines are asleep - deadlock!`. A partial deadlock (some goroutines stuck, others running) is not detected |
+| Kernel | built-in lock validator (lockdep) in debug builds checks lock ordering at run time |
+| Distributed systems | locks across machines: no global view, so use lease timeouts and fencing tokens |
+
+**Related, but different:**
+
+- **Livelock:** threads aren't blocked — they keep reacting to each other (both back off, both retry, forever) and make
+  no progress. Random back-off fixes it.
+- **Starvation:** the system progresses, but one thread never gets its turn (a writer behind endless readers, a low
+  priority behind high ones). Fixes: fairness, aging ([page 6](/linux-docker/scheduling)).
+
+So far every page has been about memory and CPU. The other resource every program uses is files — how they are read and
+written through the kernel is [page 9](/linux-docker/files).

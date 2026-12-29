@@ -1,0 +1,12 @@
+---
+title: The host firewall blocks port 8080, yet a container published with -p 8080:80 is reachable from the internet. How?
+order: 2
+---
+
+`ufw deny 8080` is in place.
+
+<Crux label="Answer">
+Docker's **DNAT** rule rewrites the destination in PREROUTING, before the INPUT chain where ufw's rules live. The
+packet is then **forwarded** to 172.17.0.x, not delivered to the host, so INPUT never sees it. Publish to
+`127.0.0.1:8080:80`, or filter in Docker's `DOCKER-USER` chain.
+</Crux>

@@ -1,0 +1,12 @@
+---
+title: Redis "asks the allocator for memory". Is that allocator part of the OS?
+order: 1
+---
+
+jemalloc, malloc, `new` — kernel or library?
+
+<Crux label="Answer">
+A **library inside the process**, running in user mode. Redis links jemalloc; C programs use libc's malloc. The
+allocator gets big page-aligned ranges from the kernel with `brk`/`mmap` now and then, and carves them into objects
+itself — no system call for most allocations.
+</Crux>

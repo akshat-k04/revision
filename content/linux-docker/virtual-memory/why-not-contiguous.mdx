@@ -1,0 +1,12 @@
+---
+title: 100 MB of RAM is free, yet a 50 MB process can't be loaded. How — and why can't that happen with paging?
+order: 4
+---
+
+Contiguous allocation, many processes started and stopped.
+
+<Crux label="Answer">
+**External fragmentation:** the 100 MB is split into holes between live blocks, none 50 MB long. Paging needs no
+contiguous block — any free 4 KB frame can hold any page — so as long as 50 MB worth of frames are free, the process
+fits.
+</Crux>

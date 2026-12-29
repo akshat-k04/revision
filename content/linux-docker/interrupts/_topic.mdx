@@ -1,0 +1,177 @@
+---
+title: 5. Interrupts, Traps and System Calls
+slug: interrupts
+part: run
+order: 5
+itemsLabel: Questions
+oneLiner: "A core runs your code until something forces it into the kernel: a device (interrupt), a mistake (trap), or your own request (system call). Each is the same hardware jump, with a mode bit flipped."
+---
+
+Pages 2–4 left a process running its own instructions in its own memory. But a core's fetch–decode–execute loop
+([page 1](/linux-docker/compiling)) never stops by itself — so how does the kernel ever get control back, and how does
+a program reach a disk or a network card it isn't allowed to touch?
+
+## Two CPU modes
+
+The CPU enforces the split between your code and the kernel with a **mode bit** in a core register:
+
+| | User mode (ring 3 on x86, EL0 on ARM) | Kernel mode (ring 0, EL1) |
+| --- | --- | --- |
+| Runs | your process | the kernel |
+| Memory | only pages marked user-accessible in its page table ([page 3](/linux-docker/virtual-memory)) | everything |
+| Privileged instructions (talk to devices, change page tables, mask interrupts, halt) | **fault** — the CPU traps into the kernel | allowed |
+
+Nothing in user mode can set the bit. The **only** way into kernel mode is a jump the hardware performs to an
+address the kernel chose in advance. There are three triggers:
+
+| Entry | Triggered by | When | Examples |
+| --- | --- | --- | --- |
+| **Hardware interrupt** | a device or timer | any moment — unrelated to the running code | timer tick, NIC got a packet, disk finished a read, key pressed |
+| **Trap / exception** | the running instruction, by accident | synchronously, on that instruction | page fault, divide by zero, invalid instruction, privileged instruction |
+| **System call** (a "software interrupt") | the running code, on purpose | synchronously, when it asks | `read`, `write`, `fork`, `mmap` |
+
+## The common mechanism
+
+At boot the kernel fills an **interrupt descriptor table** (IDT): one entry per interrupt or exception number, each
+holding the address of a kernel handler. The CPU register pointing at it can only be set in kernel mode.
+
+<Flow title="What the CPU does on any interrupt or exception">
+  <Step actor="CPU" title="Finish the current instruction (or, for a fault, stop just before completing it)">
+  </Step>
+  <Step actor="CPU" title="Switch to kernel mode and to this thread's kernel stack">
+    Every thread has a small stack in kernel memory, so kernel code never runs on the untrusted user stack.
+  </Step>
+  <Step actor="CPU" title="Push the user program counter, stack pointer and flags onto the kernel stack">
+    Just enough to resume exactly where it was.
+  </Step>
+  <Step actor="CPU" title="Look up the vector number in the IDT and jump to that handler">
+  </Step>
+  <Step actor="Kernel" title="Save the remaining registers, handle the event">
+  </Step>
+  <Step actor="Kernel" title="Restore registers, return instruction (iret): back to user mode at the saved program counter">
+    Or to a <em>different</em> process, if the scheduler decided to switch (below).
+  </Step>
+</Flow>
+
+## Hardware interrupts
+
+<Flow title="A packet arrives while your code is computing">
+  <Step actor="NIC" title="Write the packet into RAM by DMA, then raise its interrupt line">
+  </Step>
+  <Step actor="Interrupt controller (APIC)" title="Pick a core, deliver vector number N">
+  </Step>
+  <Step actor="Core" title="Between two instructions of your code: the common mechanism above">
+  </Step>
+  <Step actor="Kernel" title="Top half: acknowledge the device, queue the work, return quickly">
+    Interrupts are short; the heavy protocol work runs shortly after in a <em>softirq</em> or kernel thread
+    (<a href="/networking/tcp">networking page 6</a>).
+  </Step>
+  <Step actor="Core" title="Resume your code — it never noticed, except for lost time">
+  </Step>
+</Flow>
+
+**The timer interrupt** is the one that matters most. Each core has a timer the kernel programs to fire every few
+milliseconds (or exactly when the next task's time slice ends). That's how the kernel takes a core back from a
+process that would otherwise loop forever — the basis of preemptive scheduling ([page 6](/linux-docker/scheduling)).
+
+## Traps and exceptions
+
+| Exception | Kernel's response |
+| --- | --- |
+| **Page fault** — address not present or not allowed | if the address is valid but not loaded: bring the page in, re-run the instruction ([page 3](/linux-docker/virtual-memory)). If invalid: send **SIGSEGV** |
+| Divide by zero | send **SIGFPE** |
+| Invalid or privileged instruction | send **SIGILL** / **SIGSEGV** |
+| Breakpoint (`int3`) | stop the process for the debugger |
+
+That's why a bad pointer kills only its own process: the access traps, and the kernel's response stays inside that
+process.
+
+## System calls, step by step
+
+A system call is not a function call into the kernel — your code has no way to jump there. It puts a request in
+**registers** and executes the one instruction that enters kernel mode at the kernel's chosen address:
+
+<Flow title="read(fd, buf, 4096) on x86-64 Linux">
+  <Step actor="Your code / libc / Go runtime" title="Load registers">
+    <code>rax = 0</code> (system call number for read), <code>rdi = fd</code>, <code>rsi = buf</code> address,
+    <code>rdx = 4096</code>. Nothing is "put in RAM" for the kernel — the request is these registers.
+  </Step>
+  <Step actor="CPU" title="syscall instruction">
+    Saves the return address, sets the mode bit to kernel, jumps to the entry address the kernel stored in a special
+    register at boot. (Older 32-bit Linux used <code>int 0x80</code> — a literal software interrupt through the IDT,
+    hence the name.)
+  </Step>
+  <Step actor="Kernel" title="Switch to the kernel stack, save user registers, index the system call table with rax">
+    About 450 entries; entry 0 is the read handler.
+  </Step>
+  <Step actor="Kernel" title="Validate: is fd open in this process? Is buf inside this process's user memory?">
+    <Breaks>Bad fd → returns −EBADF; bad pointer → −EFAULT. libc turns the negative number into errno.</Breaks>
+  </Step>
+  <Step actor="Kernel" title="Do the work — or put the thread to sleep">
+    Data ready: copy it to <code>buf</code>. Not ready: mark the thread waiting and call the scheduler — another
+    thread runs, and an interrupt wakes this one later.
+  </Step>
+  <Step actor="CPU" title="sysret: result in rax, mode bit back to user, continue after the syscall instruction">
+  </Step>
+</Flow>
+
+| Your Go code | System calls it ends in |
+| --- | --- |
+| `fmt.Println("hi")` | `write(1, "hi\n", 3)` |
+| `os.ReadFile` | `openat`, `read`, `close` ([page 9](/linux-docker/files)) |
+| big `make([]byte, n)` | `mmap` ([page 4](/linux-docker/allocators)) |
+| `exec.Command(...).Run()` | `clone`, `execve`, `wait4` ([page 2](/linux-docker/processes)) |
+| `net.Dial`, `http.Get` | `socket`, `connect`, `epoll_wait` ([page 10](/linux-docker/io-models)) |
+| arithmetic, loops, your own functions | **none** — pure user mode |
+
+- **Cost:** ~0.1–1 µs of overhead per call (mode switch, register save, security mitigations). Buffered I/O exists
+  to make fewer calls.
+- **vDSO:** `clock_gettime` reads the time from a kernel page mapped into every process — no mode switch.
+
+## The context switch
+
+When the kernel is already running (because of any of the three entries) it may decide another thread should have
+the core — on a timer interrupt when the time slice is used up, or when the current thread blocks in a system call:
+
+1. The current thread's registers are already saved on its kernel stack; the kernel records its stack pointer in its
+   `task_struct`.
+2. The scheduler picks the next thread ([page 6](/linux-docker/scheduling)).
+3. If it belongs to another process, load that process's page-table root into the MMU (`CR3`) — its address space
+   becomes the visible one ([page 3](/linux-docker/virtual-memory)).
+4. Switch to the next thread's kernel stack, restore its registers, return to user mode — it continues exactly
+   where it was interrupted.
+
+Cost: a few microseconds directly, more indirectly — the new thread finds caches and TLB full of the old one's data.
+
+## Signals: interrupts for a process
+
+A **signal** is the kernel interrupting a *process* the way hardware interrupts a core.
+
+<Flow title="Delivering SIGTERM">
+  <Step actor="Sender" title="kill(pid, SIGTERM) — or the kernel itself (SIGSEGV on a bad access, SIGCHLD when a child exits)">
+  </Step>
+  <Step actor="Kernel" title="Set the bit for that signal in the target's pending set; wake it if it's sleeping">
+  </Step>
+  <Step actor="Kernel" title="Next time the target returns from kernel to user mode: check pending signals">
+  </Step>
+  <Step actor="Kernel" title="Run the action: default (terminate, core dump, stop, ignore) — or make the thread jump into its handler">
+    After the handler returns, the interrupted code resumes.
+  </Step>
+</Flow>
+
+| Signal | Default | Sent by |
+| --- | --- | --- |
+| SIGINT (2) | terminate | Ctrl-C |
+| SIGTERM (15) | terminate | `kill`, Docker/Kubernetes stop — catchable, so the program can shut down cleanly |
+| SIGKILL (9) | terminate | `kill -9`, OOM killer — **cannot** be caught or ignored |
+| SIGSEGV (11) | terminate + core dump | page fault on an invalid address |
+| SIGCHLD | ignore | a child exited ([page 2](/linux-docker/processes)) |
+| SIGPIPE | terminate | write to a closed pipe or socket |
+
+## The kernel as a whole
+
+Everything the kernel does runs in one of these entries: handling a system call, an interrupt or an exception. Linux
+is a **monolithic** kernel — scheduler, memory manager, file systems, network stack and drivers all run in kernel
+mode in one address space: fast, but a driver bug crashes the machine. A **microkernel** keeps only scheduling,
+memory and message passing in kernel mode and runs drivers as processes — safer, slower. Linux loads drivers at run
+time as **modules**, still in kernel mode.

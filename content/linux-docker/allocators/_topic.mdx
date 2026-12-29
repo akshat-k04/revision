@@ -1,0 +1,164 @@
+---
+title: 4. Heap Allocators — malloc, new, jemalloc
+slug: allocators
+part: run
+order: 4
+itemsLabel: Questions
+oneLiner: "The kernel hands out memory only in pages. A library inside your process — malloc, jemalloc, the Go runtime — carves those pages into objects, and its choices decide speed and fragmentation."
+---
+
+[Page 3](/linux-docker/virtual-memory) ended with the kernel giving out memory in whole pages, lazily. A program wants
+a 40-byte struct, then a 3 KB buffer, then frees the struct. Something must turn pages into objects.
+
+## Is the allocator part of the OS?
+
+**No.** The allocator is ordinary code **inside your process**, in user mode:
+
+| Layer | Who | Gives out | Calls |
+| --- | --- | --- | --- |
+| Your code | you | objects | `malloc(40)`, `new Node`, `&T{}` in Go |
+| **Allocator** | a library (glibc malloc, jemalloc, tcmalloc) or the language runtime (Go, JVM) | bytes, any size | `brk`, `mmap`, `munmap`, `madvise` — rarely |
+| **Kernel** | the OS | **page-aligned ranges** of virtual memory | — |
+
+- **`brk` / `sbrk`** moves the end of the heap region up or down.
+- **`mmap`** maps a new anonymous region anywhere; **`munmap`** removes it.
+- **`madvise(MADV_DONTNEED / MADV_FREE)`** tells the kernel "these pages' contents aren't needed" — it can take the
+  frames back while the address range stays reserved.
+
+A system call costs ~0.1–1 µs ([page 5](/linux-docker/interrupts)); `malloc` must take ~20 ns. So the allocator asks the
+kernel for big chunks rarely and serves almost every request from memory it already holds.
+
+C's `malloc` is in **libc**; C++'s `new` uses it underneath; Redis links **jemalloc**; Go and Java don't use `malloc`
+at all for their objects — their runtimes have their own allocators.
+
+## How malloc works (glibc's ptmalloc)
+
+The heap is a sequence of **chunks**. Each chunk starts with a small header (its size, plus flag bits such as
+"previous chunk in use") followed by the user's bytes. `malloc` returns a pointer just past the header; `free` reads
+the header back to learn the size.
+
+Free chunks are kept in **bins** — linked lists sorted by size:
+
+| Bin | Holds | Behaviour |
+| --- | --- | --- |
+| **tcache** (per thread) | up to 7 recent free chunks per small size | no locking — the fast path |
+| **fast bins** | small sizes (≤ 128 bytes by default) | LIFO, not merged with neighbours |
+| **small bins** | one exact size each, up to ~1 KB | |
+| **large bins** | ranges of sizes, kept sorted | best fit inside the bin |
+| **unsorted bin** | freshly freed chunks | sorted into the others lazily |
+
+<Flow title="malloc(40) in a C program">
+  <Step actor="malloc" title="Round up: 40 bytes + 8-byte header → a 48-byte chunk (16-byte alignment)">
+    The 8 extra bytes are internal fragmentation.
+  </Step>
+  <Step actor="malloc" title="This thread's tcache has a free 48-byte chunk? Pop it, return — no lock, ~20 ns">
+  </Step>
+  <Step actor="malloc" title="Else: look in the arena's bins for an exact fit, then a larger chunk to split">
+    Splitting a 200-byte free chunk gives 48 to the caller and leaves a 152-byte free remainder.
+  </Step>
+  <Step actor="malloc" title="Else: cut from the top chunk at the end of the heap">
+  </Step>
+  <Step actor="malloc → kernel" title="Top chunk too small: brk to grow the heap (or mmap a new region for a thread arena)">
+    Only now is there a system call — and the new pages get frames only when first touched (<a href="/linux-docker/virtual-memory">page 3</a>).
+  </Step>
+</Flow>
+
+- **free(p)** puts the chunk back — into the tcache if there's room, otherwise into a bin. Freeing a chunk next to
+  another free chunk **coalesces** them into one bigger chunk, fighting fragmentation.
+- **Large requests** (≥ 128 KB by default, adjusted dynamically) skip the heap: each gets its own `mmap`, and `free`
+  `munmap`s it straight back to the kernel.
+- **Arenas:** one heap with one lock would serialise all threads. glibc creates extra **arenas** (separate heaps, up to
+  8 × number of cores) and spreads threads across them.
+
+**Why free doesn't shrink the process:** freed chunks stay in the bins for reuse. The heap can only shrink from the
+top with `brk`, so one live chunk near the end pins everything below it. RSS stays high after a burst of
+allocations, even though most of it is free inside the allocator.
+
+## C++ new and delete
+
+| Expression | Does |
+| --- | --- |
+| `new T(args)` | `operator new(sizeof(T))` → usually `malloc`; then runs the constructor on that memory |
+| `delete p` | runs the destructor; then `operator delete(p)` → usually `free` |
+| `new T[n]` / `delete[] p` | stores the element count so `delete[]` can run *n* destructors |
+| `std::vector`, `std::string` | go through an `std::allocator`, which uses `operator new` |
+
+So C++ adds construction and destruction on top; the memory management underneath is malloc's. Programs can replace
+`operator new` globally — or link jemalloc/tcmalloc to replace `malloc` itself.
+
+## jemalloc and tcmalloc
+
+Both were built for many threads and long-running servers:
+
+- **Size classes:** a request is rounded up to one of a fixed set of sizes (8, 16, 32, 48, 64, 80… with ~25% steps
+  further up). Objects of one class live together in a **slab** (a run of pages holding only that size), tracked with
+  a bitmap — no per-object header.
+- **Thread caches:** each thread keeps a small stash per size class; most `malloc`/`free` calls touch no shared
+  state and take no lock.
+- **Many arenas**, and pages returned to the kernel in the background with `madvise` when unused for a while.
+
+The result is steadier memory use and less fragmentation in long-lived processes, at the cost of some rounding
+waste. Firefox, Redis, Rust (formerly) and many databases use jemalloc; Google's servers use tcmalloc.
+
+## Fragmentation inside the heap
+
+The same two kinds as page 3, one level up:
+
+| Kind | Cause | Example |
+| --- | --- | --- |
+| **Internal** | the request is rounded up — headers, alignment, size classes | 33 bytes asked, a 48-byte class used: 15 wasted |
+| **External** | free space exists but in pieces separated by live objects | 1 GB of small objects, every second one freed: 500 MB free, but no 4 KB page entirely empty, so nothing can go back to the kernel |
+
+External fragmentation grows when objects of mixed sizes and lifetimes are interleaved — exactly what a cache that
+keeps overwriting values of different sizes does.
+
+## Redis: watching the allocator
+
+Redis calls its allocator through a thin wrapper, `zmalloc`, which counts every byte it hands out. By default it is
+built with **jemalloc**.
+
+| Metric | Means |
+| --- | --- |
+| `used_memory` | bytes Redis asked for (counted by zmalloc) |
+| `used_memory_rss` | frames the kernel has given the process — what the OS sees |
+| `mem_fragmentation_ratio` | RSS ÷ used. ~1.0–1.5 normal; well above → fragmentation; **below 1** → part of Redis is **swapped out** |
+
+After deleting many keys, `used_memory` drops but RSS stays: the freed slots are scattered across slabs that still
+hold live keys. **Active defragmentation** (`activedefrag`) fixes this using jemalloc hooks: it finds values in
+sparsely used slabs, copies them into fuller ones, and frees the emptied slabs so jemalloc can return their pages.
+More on Redis memory: [expiry and eviction](/redis/expiry-eviction).
+
+## Go: a runtime allocator with a garbage collector
+
+Go programs never call `malloc`. The runtime reserves large regions with `mmap` and runs its own tcmalloc-style
+allocator:
+
+| Level | Scope | Holds |
+| --- | --- | --- |
+| **mcache** | one per P (logical processor, [page 6](/linux-docker/scheduling)) | one span per size class — no locks |
+| **mcentral** | one per size class | spans with free slots, shared by all Ps |
+| **mheap** | whole process | all pages; gets more from the OS with `mmap` |
+
+- A **span** is a run of pages holding objects of one size class (about 68 classes, up to 32 KB). Larger objects get
+  their own span straight from the mheap.
+- A **tiny allocator** packs pointer-free objects under 16 bytes together into one 16-byte block.
+- **Escape analysis:** the compiler puts a value on the goroutine's **stack** if it can prove the value doesn't outlive
+  the function — no allocator, no garbage collection, freed by just moving the stack pointer. Values that escape (returned
+  pointers, stored in the heap, captured by goroutines) go to the heap.
+- **No free:** the garbage collector finds unreachable objects concurrently and marks their slots reusable. A
+  background **scavenger** returns unused pages to the kernel with `madvise`.
+- `GOMEMLIMIT` makes the GC work harder as the heap nears a limit — useful under a container memory limit
+  ([page 13](/linux-docker/cgroups)).
+
+## Stack vs heap
+
+| | Stack | Heap |
+| --- | --- | --- |
+| Allocate | move the stack pointer — one instruction | allocator call — ~20 ns plus bookkeeping |
+| Free | automatic when the function returns | `free` / `delete`, or the garbage collector |
+| Size | fixed per thread (8 MB main thread in C; Go stacks start at 8 KB and grow) | as much as virtual memory and RAM allow |
+| Lifetime | ends with the function | until freed |
+| Locality | hot in cache | scattered |
+
+Memory is now handed out to every process and every object. But one core still runs only one instruction stream —
+how the kernel takes the CPU back from a running process is [page 5](/linux-docker/interrupts).

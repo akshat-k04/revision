@@ -1,0 +1,12 @@
+---
+title: Why doesn't O_NONBLOCK make reads from a regular file non-blocking?
+order: 3
+---
+
+An event loop sets `O_NONBLOCK` on a file, yet a slow disk still freezes the loop.
+
+<Crux label="Answer">
+Readiness means "no waiting for another party" — and a file has none, so it's always "ready". A read of uncached
+pages still sleeps on the **disk**, and `O_NONBLOCK` is ignored for regular files. Event loops use a thread pool
+(Node's libuv) or **io_uring**, which is truly async for files.
+</Crux>

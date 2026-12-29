@@ -1,0 +1,496 @@
+---
+title: "Handbook: Docker"
+slug: handbook-docker
+part: handbook
+order: 3
+itemsLabel: Exercises
+oneLiner: "A Go service from a 1.44 GB naive image to a 13.6 MB distroless one — then build, run, debug, network, persist and compose it, with what each flag does in the kernel."
+---
+
+## Setup
+
+Docker Desktop (macOS/Windows) or Docker Engine (Linux), and Go 1.22+. All output below is real, from Docker 29 on
+an arm64 Mac. Concepts: [namespaces](/linux-docker/namespaces), [cgroups](/linux-docker/cgroups),
+[images and runtimes](/linux-docker/images-runtimes), [container networking](/linux-docker/container-networking).
+
+## 1. From a naive image to a production image
+
+<Template name="main.go — the service to containerise" note="PORT · /healthz · graceful SIGTERM" open>
+
+```go
+// CONCRETE — a small HTTP service to containerise. It reads PORT, answers / and /healthz,
+// `server health` probes /healthz (for HEALTHCHECK), and SIGTERM — what `docker stop` sends —
+// triggers a graceful shutdown that finishes in-flight requests.
+//   go run .          ->  listening on :8080
+//   curl localhost:8080/   ->  hello from <hostname> (pid 1 inside a container)
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+func main() {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	// `server health` — used by HEALTHCHECK, because distroless has no curl or shell.
+	if len(os.Args) > 1 && os.Args[1] == "health" {
+		client := http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Get("http://127.0.0.1:" + port + "/healthz")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	host, _ := os.Hostname()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "hello from %s (pid %d, uid %d)\n", host, os.Getpid(), os.Getuid())
+	})
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok")
+	})
+	server := &http.Server{Addr: ":" + port, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+
+	// Block until SIGTERM (docker stop) or SIGINT (Ctrl-C), then drain.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	go func() {
+		log.Printf("listening on :%s", port)
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatal(err)
+		}
+	}()
+	<-ctx.Done()
+	log.Println("signal received, shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Println("shutdown:", err)
+	}
+	log.Println("bye")
+}
+```
+
+</Template>
+
+```go
+// go.mod
+module example.com/hello
+
+go 1.24
+```
+
+<Template name="Dockerfile.naive — works, but don't ship it" note="1.44 GB · shell form">
+
+```dockerfile
+FROM golang:1.24
+WORKDIR /app
+COPY . .
+RUN go build -o server .
+CMD ./server
+```
+
+</Template>
+
+<Template name="Dockerfile — multi-stage, distroless, non-root" note="13.6 MB · cache mounts · exec form · healthcheck" open>
+
+```dockerfile
+# syntax=docker/dockerfile:1
+
+# ---- build stage: full Go toolchain, thrown away afterwards ----
+FROM golang:1.24 AS build
+WORKDIR /src
+# Dependencies first: this layer is reused until go.mod/go.sum change.
+COPY go.mod go.sum* ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+# Then the source: editing code only rebuilds from here down.
+COPY . .
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/server .
+
+# ---- runtime stage: just the binary ----
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/server /server
+USER nonroot:nonroot
+EXPOSE 8080
+# Exec form: /server is PID 1 and receives SIGTERM directly.
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 CMD ["/server", "health"]
+ENTRYPOINT ["/server"]
+```
+
+</Template>
+
+<Template name=".dockerignore" note="keeps the build context small and the cache stable">
+
+```text
+.git
+*.md
+Dockerfile*
+compose.yaml
+server
+```
+
+</Template>
+
+```bash
+$ docker build -f Dockerfile.naive -t hello:naive .
+$ docker build -t hello:prod .
+$ docker images hello
+hello:prod   13.6MB
+hello:naive  1.44GB
+```
+
+| Choice | Why |
+| --- | --- |
+| **Multi-stage** | the Go toolchain (~1.4 GB) stays in the build stage; only the binary is copied out |
+| `CGO_ENABLED=0` | a fully static binary — runs on `distroless/static` or `scratch`, which have no libc |
+| `go.mod` copied and downloaded **before** `COPY . .` | a code edit invalidates only the last two layers; dependencies stay cached |
+| `distroless/static:nonroot` | no shell, no package manager — little to exploit; has CA certs, tzdata, `/etc/passwd` with `nonroot` (65532) |
+| `USER nonroot` | a container escape lands as an unprivileged user |
+| **Exec-form `ENTRYPOINT ["/server"]`** | `/server` is PID 1 and receives SIGTERM directly |
+| `HEALTHCHECK CMD ["/server","health"]` | distroless has no curl, so the binary probes itself |
+
+**Shell form breaks graceful shutdown.** `CMD ./server` runs `/bin/sh -c ./server`: the shell is PID 1 and doesn't
+forward SIGTERM, and the kernel ignores signals sent to PID 1 that it has no handler for. `docker stop` waits out the
+grace period, then sends SIGKILL:
+
+```bash
+$ docker exec h-naive ps -o pid,cmd
+    PID CMD
+      1 /bin/sh -c ./server
+      7 ./server
+$ docker run -d --name h-naive --stop-timeout 10 hello:naive && time docker stop h-naive
+real 10.11                                     # waited the full grace period
+$ docker inspect -f '{{.State.ExitCode}}' h-naive
+137                                            # 128 + 9: SIGKILL, in-flight requests dropped
+
+$ docker stop h-prod                           # exec form: returns at once, exit 0
+$ docker logs h-prod
+listening on :8080
+signal received, shutting down
+bye
+```
+
+If you need a shell wrapper, end it with `exec ./server`, or run with `--init` (a tiny init as PID 1 that forwards
+signals and reaps zombies).
+
+## 2. Build: cache, tags, layers
+
+```bash
+$ docker build -t hello:1.4.0 -t registry.example.com/hello:1.4.0 .   # several tags, one build
+$ echo "// edit" >> main.go && docker build --progress=plain -t hello:prod .
+#11 [build 3/6] COPY go.mod go.sum* ./
+#11 CACHED
+#12 [build 4/6] RUN --mount=type=cache,target=/go/pkg/mod go mod download
+#12 CACHED
+#13 [build 5/6] COPY . .                       # rebuilt from here down
+#14 [build 6/6] RUN ... go build ...           # fast anyway: the go-build cache mount survives between builds
+```
+
+- **Layer cache:** each instruction is a layer, keyed by the instruction and its inputs. The first changed layer and
+  everything after it rebuild — so order from least to most frequently changing.
+- **Cache mounts** (`RUN --mount=type=cache`) are directories BuildKit keeps between builds but never puts in the image
+  — Go's module and build caches go here.
+- **Multi-arch:** `docker buildx build --platform linux/amd64,linux/arm64 -t registry.example.com/hello:1.4.0 --push .`
+  builds both and pushes one manifest list; each machine pulls its own architecture. Go cross-compiles, so add
+  `ARG TARGETOS TARGETARCH` and `GOOS=$TARGETOS GOARCH=$TARGETARCH` to the build step to avoid emulation.
+
+```bash
+$ docker history hello:prod --format '{{.Size}}\t{{.CreatedBy}}'
+0B      ENTRYPOINT ["/server"]
+0B      HEALTHCHECK {Test:[CMD /server health] ...
+0B      USER nonroot:nonroot
+5.71MB  COPY /out/server /server # buildkit       ← our only real layer
+319kB   bazel build //common:cacerts_debian12_arm64 ...
+4.24MB  bazel build @bookworm//tzdata/arm64 ...   ← distroless base layers
+$ docker image inspect hello:prod -f '{{len .RootFS.Layers}} layers'
+13 layers
+```
+
+Metadata instructions (`USER`, `EXPOSE`, `ENTRYPOINT`) are 0 B — config, not files. How layers stack into one root
+file system: [images and runtimes](/linux-docker/images-runtimes).
+
+## 3. Run: the flags that matter
+
+```bash
+$ docker run -d --name api \
+    -p 127.0.0.1:8080:8080 \
+    --read-only --tmpfs /tmp:size=16m \
+    --cap-drop ALL --user 65532 \
+    --memory 64m --cpus 0.5 --pids-limit 100 \
+    --restart unless-stopped \
+    -e PORT=8080 \
+    hello:prod
+$ docker ps --filter name=api --format '{{.Names}} {{.Status}}'
+api Up 12 seconds (healthy)
+$ curl localhost:8080/
+hello from 0b16b86e2d34 (pid 1, uid 65532)
+```
+
+| Flag | What it does | In the kernel |
+| --- | --- | --- |
+| `-d`, `--name`, `--rm` | detach; name it; delete it when it exits | — |
+| `-p 127.0.0.1:8080:8080` | publish container port 8080 on host loopback only | iptables DNAT rule ([networking](/linux-docker/container-networking)) |
+| `-e K=V`, `--env-file f` | environment variables | the process's environment at `execve` |
+| `-v vol:/data`, `-v /host:/data` | named volume / bind mount | a bind mount into the container's mount namespace |
+| `--mount type=tmpfs,...`, `--tmpfs` | RAM-backed directory | tmpfs mount, counted in the memory cgroup |
+| `--read-only` | root file system read-only | overlay mounted read-only |
+| `--cap-drop ALL`, `--cap-add NET_BIND_SERVICE` | remove root's powers / add one back | capability sets of PID 1 |
+| `--user 65532` | run as that UID | process credentials |
+| `--memory 64m` | hard memory limit | `memory.max` in the cgroup → OOM kill at the limit |
+| `--cpus 0.5` | half a core | `cpu.max = 50000 100000` → throttling |
+| `--pids-limit 100` | cap processes/threads | `pids.max` — stops fork bombs |
+| `--restart unless-stopped` | restart on exit unless you stopped it | done by the Docker daemon |
+| `--init` | tiny init as PID 1 | forwards signals, reaps zombies |
+
+Hitting the memory limit:
+
+```bash
+$ docker run --name h-oom --memory 32m --memory-swap 32m alpine:3.20 sh -c 'tail /dev/zero'
+$ docker inspect -f 'exit={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}}' h-oom
+exit=137 OOMKilled=true
+```
+
+Read-only root with a writable tmpfs:
+
+```bash
+$ docker run --rm --read-only --tmpfs /tmp:size=16m busybox:1.36 sh -c 'touch /tmp/ok && echo tmp ok; touch /x'
+tmp ok
+touch: /x: Read-only file system
+```
+
+## 4. Inspect and debug
+
+```bash
+$ docker logs -f --since 5m api                  # stdout/stderr of PID 1
+$ docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}} user={{.Config.User}} ro={{.HostConfig.ReadonlyRootfs}} mem={{.HostConfig.Memory}} health={{.State.Health.Status}}' api
+172.17.0.3 user=nonroot:nonroot ro=true mem=67108864 health=healthy
+$ docker stats --no-stream api
+api  0.00%  6.73MiB / 64MiB  pids=8
+$ docker top api                                 # host PIDs — the same process, seen from outside
+UID     PID    PPID   CMD
+65532   7504   7480   /server
+$ docker events --since 10m                      # start, die, oom, health_status ...
+$ docker cp api:/server ./server-from-container  # copy files out (or in)
+```
+
+**A distroless container has no shell:**
+
+```bash
+$ docker exec -it api sh
+OCI runtime exec failed: exec: "sh": executable file not found in $PATH
+```
+
+Join its namespaces from a container that has tools — same PID and network namespace, separate file system:
+
+```bash
+$ docker run --rm --pid=container:api --network=container:api busybox:1.36 sh -c 'ps; wget -qO- localhost:8080/healthz'
+PID   USER     TIME  COMMAND
+    1 65532     0:00 /server
+   23 root      0:00 sh -c ps; wget -qO- localhost:8080/healthz
+ok
+```
+
+`docker debug api` (Docker Desktop) does the same with a toolbox shell. On a Linux host, `nsenter` joins any namespace
+of a host PID directly:
+
+```bash
+$ PID=$(docker inspect -f '{{.State.Pid}}' api)
+$ sudo nsenter -t $PID -n ss -ltn          # host's ss binary, container's network namespace
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | exited normally (e.g. clean shutdown on SIGTERM) |
+| 1 | the app returned an error |
+| 125 / 126 / 127 | Docker couldn't run it / not executable / command not found |
+| 137 | 128 + 9 = **SIGKILL**: OOM kill (`OOMKilled=true`) or `docker stop` grace period ran out |
+| 139 | 128 + 11 = SIGSEGV: crashed |
+| 143 | 128 + 15 = SIGTERM: stopped and the app exited by the signal's default action |
+
+## 5. Networking
+
+The default `bridge` network has **no DNS between containers**; a user-defined network does:
+
+```bash
+$ docker run -d --name api hello:prod
+$ docker run --rm busybox:1.36 wget -qO- -T 2 api:8080/
+wget: bad address 'api:8080'
+
+$ docker network create appnet && docker network connect appnet api
+$ docker run --rm --network appnet busybox:1.36 sh -c 'nslookup api; wget -qO- api:8080/'
+Name:    api
+Address: 172.24.0.2
+hello from 0e3a35263a21 (pid 1, uid 65532)
+```
+
+| Mode | Behaviour |
+| --- | --- |
+| user-defined bridge | own subnet; containers find each other by name (Docker's DNS at 127.0.0.11) |
+| `-p 8080:8080` | published on **all** host interfaces — reachable from the network, and Docker's iptables rules bypass ufw |
+| `-p 127.0.0.1:8080:8080` | host loopback only |
+| `--network host` | no network namespace — the container binds host ports directly (Linux only) |
+| `--network container:api` | share another container's namespace (sidecars, debugging) |
+
+Inside: veth pairs, the bridge and the NAT rules — [container networking](/linux-docker/container-networking).
+
+## 6. Data: volumes and bind mounts
+
+| | Named volume `-v data:/data` | Bind mount `-v $PWD:/data` |
+| --- | --- | --- |
+| Lives in | Docker's storage area, managed by Docker | any host path you choose |
+| Use for | databases, persistent app state | source code in development, config files |
+| Initial content | copied from the image path on first use | whatever is on the host |
+| On macOS | inside the Linux VM — fast | shared from macOS — slower |
+
+**Non-root + new volume = permission denied:** a fresh volume is owned by root.
+
+```bash
+$ docker run --rm -v data:/data busybox:1.36 ls -ld /data
+drwxr-xr-x    2 root     root          4096 Dec 29 10:28 /data
+$ docker run --rm --user 65532 -v data:/data busybox:1.36 touch /data/x
+touch: /data/x: Permission denied
+$ docker run --rm -v data:/data busybox:1.36 chown 65532:65532 /data      # fix once (or chown in the image)
+$ docker run --rm --user 65532 -v data:/data busybox:1.36 sh -c 'touch /data/x && echo written as 65532'
+written as 65532
+```
+
+Back up and restore a volume with a throwaway container:
+
+```bash
+$ docker run --rm -v data:/data:ro -v "$PWD":/backup busybox:1.36 tar czf /backup/data.tgz -C /data .
+$ docker run --rm -v data:/data -v "$PWD":/backup busybox:1.36 tar xzf /backup/data.tgz -C /data
+```
+
+For a running database, prefer its own dump tool (`pg_dump`) — a file copy of a live data directory may be
+inconsistent.
+
+## 7. Compose: the app with Postgres and Redis
+
+<Template name="compose.yaml" note="healthcheck-gated depends_on · named volume · private network" open>
+
+```yaml
+services:
+  api:
+    build: .
+    image: hello:prod
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://app:app@db:5432/app?sslmode=disable   # "db" resolves via compose DNS
+      REDIS_ADDR: cache:6379
+    depends_on:
+      db:
+        condition: service_healthy     # wait for pg_isready, not just "container started"
+      cache:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [backend]
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    volumes:
+      - pgdata:/var/lib/postgresql/data    # survives `down`; removed only by `down -v`
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    networks: [backend]
+
+  cache:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    networks: [backend]
+
+volumes:
+  pgdata:
+
+networks:
+  backend:
+```
+
+</Template>
+
+```bash
+$ docker compose up -d --wait            # build if needed, start, wait until every healthcheck passes
+ Container docker-handbook-db-1 Healthy
+ Container docker-handbook-cache-1 Healthy
+ Container docker-handbook-api-1 Healthy
+$ docker compose ps
+SERVICE   STATUS                   PORTS
+api       Up 5 seconds (healthy)   127.0.0.1:8080->8080/tcp
+cache     Up 7 seconds (healthy)   6379/tcp
+db        Up 7 seconds (healthy)   5432/tcp
+$ curl localhost:8080/
+hello from f32a94ec5ff8 (pid 1, uid 65532)
+$ docker compose exec cache redis-cli ping
+PONG
+$ docker compose logs -f api
+$ docker compose down        # stop and remove containers + network; keeps pgdata
+$ docker compose down -v     # also deletes the volume — the database is gone
+```
+
+- Services reach each other by **service name** (`db:5432`, `cache:6379`) on the compose network.
+- `depends_on: condition: service_healthy` waits for the healthcheck; plain `depends_on` only waits for the container
+  to **start** — Postgres takes seconds more to accept connections. The app should still retry on its own.
+- Only `api` publishes a port; `db` and `cache` are reachable only inside the network.
+
+## 8. Cleanup and hygiene
+
+```bash
+$ docker system df                       # what's using space
+$ docker container prune                 # stopped containers
+$ docker image prune -a                  # images no container uses
+$ docker volume prune -a                 # unused volumes — check first, this deletes data
+$ docker builder prune                   # build cache
+```
+
+- **Pin base images by digest** for reproducible builds: `FROM golang:1.24@sha256:d2d2...`. Tags move; digests don't.
+- **Scan images:** `docker scout cves hello:prod` or `trivy image hello:prod`. Distroless/scratch images have few
+  packages, so few findings.
+- **Never put secrets in layers.** `ENV TOKEN=...` or `COPY .npmrc` stays in the image history even if a later layer
+  deletes it. Use a build secret, mounted for one `RUN` only:
+
+```dockerfile
+RUN --mount=type=secret,id=netrc,target=/root/.netrc go mod download
+```
+
+```bash
+$ docker build --secret id=netrc,src=$HOME/.netrc -t hello:prod .
+```
+
+  Runtime secrets come from the environment or mounted files (Kubernetes Secrets, Docker secrets), never the image.
+
+**Try this:** root without capabilities is not root.
+
+```bash
+$ docker run --rm busybox:1.36 sh -c 'touch /f && chown 1:1 /f && echo chown ok'
+chown ok
+$ docker run --rm --cap-drop ALL busybox:1.36 sh -c 'id -u; touch /f && chown 1:1 /f && echo chown ok'
+0
+chown: /f: Operation not permitted
+```
+
+UID 0, but `chown` needs `CAP_CHOWN`, which was dropped. (Binding port 80 still works without
+`NET_BIND_SERVICE`: Docker sets `net.ipv4.ip_unprivileged_port_start=0` inside containers.)

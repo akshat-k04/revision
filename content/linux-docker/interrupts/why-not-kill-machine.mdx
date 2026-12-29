@@ -1,0 +1,12 @@
+---
+title: A buggy program dereferences a random pointer. Why does only that program die, not the machine?
+order: 2
+---
+
+Its code runs on the same CPU as the kernel.
+
+<Crux label="Answer">
+It runs in **user mode** with its own page tables. The address isn't mapped (or is kernel-only), so the CPU raises a
+**page fault**; the kernel sees no valid mapping and sends **SIGSEGV** to that process. Nothing outside its address
+space was reachable. A bug in a **kernel driver** has no such guard — that's a kernel panic.
+</Crux>

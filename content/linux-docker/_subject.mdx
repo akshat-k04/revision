@@ -2,5 +2,16 @@
 title: OS
 slug: linux-docker
 order: 7
-oneLiner: "Processes, files, permissions and the kernel features containers are built from."
+oneLiner: "From code on disk to running processes — compiling, processes, virtual memory, allocators, interrupts, scheduling, locks, deadlock, files, I/O — then the isolation built on it: VMs, namespaces, cgroups and containers."
+itemsLabel: Topics
+parts:
+  - id: run
+    title: How a program runs
+    blurb: From code on disk to processes sharing a core — each page picks up where the last stopped.
+  - id: isolation
+    title: VMs and containers
+    blurb: Two ways to give a program its own machine — a virtual CPU, or kernel features that fake one.
+  - id: handbook
+    title: Handbook — build it yourself
+    blurb: Go templates for processes, signals and /proc, a container from scratch, and a Docker handbook.
 ---

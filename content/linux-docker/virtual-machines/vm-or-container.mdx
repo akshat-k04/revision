@@ -1,0 +1,12 @@
+---
+title: Why do clouds put your containers inside a VM instead of running them straight on shared hosts?
+order: 1
+---
+
+Containers are lighter. Why pay for the VM layer?
+
+<Crux label="Answer">
+Containers share the host **kernel**: one kernel bug among ~450 system calls lets a container reach every other
+tenant. A VM's guest has its own kernel and is fenced by CPU virtualisation hardware, with a far smaller hypervisor
+surface. So tenants get VMs (or microVMs like Firecracker), and their containers share only their own VM's kernel.
+</Crux>

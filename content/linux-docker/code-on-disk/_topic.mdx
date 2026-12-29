@@ -1,0 +1,103 @@
+---
+title: 0. Code on Disk
+slug: code-on-disk
+part: run
+order: 0
+itemsLabel: Questions
+oneLiner: "main.go is a run of bytes; the disk is a flat array of numbered blocks; the file system is the index that says which blocks belong to which name."
+---
+
+Where everything starts: you save `main.go`. What physically exists after that, and how does the machine find it
+again?
+
+## A source file is just bytes
+
+A file has no structure of its own — it's a sequence of bytes. Text is stored as character codes, in **UTF-8**:
+
+```text
+p    a    c    k    a    g    e   ␠    m    a    i    n   ⏎
+70   61   63   6B   61   67   65  20   6D   61   69   6E  0A     (hex)
+```
+
+ASCII characters take 1 byte each; `é` takes 2, `₹` takes 3. A 40-line Go file is about 1 KB. Nothing in those bytes
+says "this is Go" — the `.go` extension is part of the name, and only tools care about it.
+
+## What the storage device stores
+
+Both kinds of drive expose the same thing to the computer: a **flat array of numbered blocks** (logical block
+addresses, LBA 0, 1, 2…), usually 512 bytes or 4 KB each. The device reads and writes whole blocks, never single bytes.
+
+| | Hard disk (HDD) | SSD (NAND flash) |
+| --- | --- | --- |
+| A bit is | magnetic orientation of a tiny region on a spinning platter | electric charge trapped in a flash cell |
+| Smallest read/write | sector (512 B / 4 KB) | **page** (4–16 KB) |
+| Overwrite in place? | yes | **no** — a page must be erased first, and erase works only on a whole **erase block** (hundreds of pages, MBs) |
+| Random access | head must move: ~10 ms per seek | ~100 µs, no moving parts |
+| Translation layer | a sector number is a physical place | firmware (**FTL**) maps each logical block to whatever physical page holds it now |
+
+Because an SSD can't overwrite, every "overwrite" writes the new data to a **fresh page** and marks the old one
+stale. The FTL later copies live pages out of mostly-stale erase blocks and erases them (**garbage collection**), and
+spreads writes so no cell wears out early (**wear levelling**). `TRIM` tells it which blocks the file system no longer
+uses, so it doesn't copy garbage. A nearly full SSD has little free space to work with — writes slow down.
+
+## The file system: an index over the blocks
+
+The device knows nothing about files. A **file system** (ext4, XFS, APFS) is a data structure written into those
+blocks. It uses its own **block size**, usually **4 KB**, and lays out:
+
+| Area | Holds |
+| --- | --- |
+| **Superblock** | size, block size, where everything else is — the starting point |
+| **Bitmaps** | one bit per block and per inode: free or used |
+| **Inode table** | one fixed-size record (**inode**) per file |
+| **Data blocks** | the files' contents, and directories' contents |
+
+An **inode** is the file itself — everything except its name:
+
+| Inode field | Example |
+| --- | --- |
+| number | 1234 |
+| type | regular file, directory, symlink… |
+| owner, group, permission bits | 1000, 1000, `rw-r--r--` |
+| size | 1,042 bytes |
+| timestamps | modified, inode changed, accessed |
+| link count | 1 — how many names point here |
+| **where the data is** | **extents**: (first block, number of blocks) runs, e.g. (88 231, 1) |
+
+A **directory** is a file too, whose content is a list of **name → inode number** entries. The name lives in the
+directory, not in the inode — which is why one file can have two names (hard links) and why renaming never touches
+the file's data.
+
+## main.go on disk
+
+<Flow title="Reading /home/me/app/main.go">
+  <Step actor="File system" title="Start at the root directory's inode (always a known number, 2 on ext4)">
+  </Step>
+  <Step actor="File system" title="Read the root directory's data: &quot;home&quot; → inode 12">
+  </Step>
+  <Step actor="File system" title="Repeat for &quot;me&quot; → 401, &quot;app&quot; → 977, &quot;main.go&quot; → 1234">
+    Each step checks permission on the directory and is cached in memory after the first time.
+    <Breaks>A name isn't in its directory: "no such file or directory".</Breaks>
+  </Step>
+  <Step actor="File system" title="Inode 1234: size 1,042, extent (88 231, 1)">
+  </Step>
+  <Step actor="Device" title="Read block 88 231 — 4 KB, of which the first 1,042 bytes are main.go">
+    The other 3,054 bytes are unused: a file always occupies whole blocks (internal fragmentation).
+  </Step>
+</Flow>
+
+Saving the file runs this in reverse: find free blocks in the bitmap, write the data, update the inode's size and
+extents, add or update the directory entry. To keep those several writes consistent across a crash, ext4 first
+records them in a **journal** ([page 9](/linux-docker/files)).
+
+## Building: a program that reads files and writes a file
+
+`go build` is not special. The compiler is an ordinary **process** ([page 2](/linux-docker/processes)) that:
+
+1. reads `main.go` and the standard library sources through the file system, exactly as above;
+2. computes machine code in its own memory ([page 1](/linux-docker/compiling));
+3. writes a new file, `app` — a few MB, so a few hundred blocks, ideally one or two extents — and sets its
+   **execute** permission bit.
+
+The result on disk is again just bytes in blocks with an inode. What makes `app` a program is only its format and
+that execute bit; turning those bytes into a running program is the kernel's job.

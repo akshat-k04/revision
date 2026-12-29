@@ -1,0 +1,12 @@
+---
+title: containerd is upgraded and restarted. Why don't the running containers die?
+order: 3
+---
+
+containerd started them, so you'd expect them to be its children.
+
+<Crux label="Answer">
+They aren't. Each container's parent is its own **containerd-shim**; runc exited right after starting the process.
+The shim holds the stdio and exit status and keeps running while containerd restarts, then containerd reconnects to
+the shims.
+</Crux>

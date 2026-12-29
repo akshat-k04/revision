@@ -1,0 +1,12 @@
+---
+title: A container exits with code 137 and no error in its logs. What happened?
+order: 1
+---
+
+The app's last log line looks normal.
+
+<Crux label="Answer">
+137 = 128 + 9: it got **SIGKILL**, almost always the **OOM killer** after the cgroup hit `memory.max`
+(`memory.events` → `oom_kill`, Kubernetes shows `OOMKilled`). SIGKILL can't be caught, so the app never logs. Size the
+heap from the container limit, not host RAM.
+</Crux>

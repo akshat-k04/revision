@@ -1,0 +1,12 @@
+---
+title: Two containers on one host both listen on port 80. Why is there no "address already in use"?
+order: 1
+---
+
+On the host, two processes can't both bind port 80.
+
+<Crux label="Answer">
+Each container has its own **network namespace** — its own interfaces, IPs and port table. They're two separate
+network stacks, like two machines. Only publishing both to the **same host port** (`-p 80:80` twice) conflicts,
+because that port lives in the host's namespace.
+</Crux>

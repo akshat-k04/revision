@@ -1,0 +1,12 @@
+---
+title: docker stop always takes exactly 10 seconds for your container. Why?
+order: 2
+---
+
+The app exits instantly on Ctrl-C when run outside Docker.
+
+<Crux label="Answer">
+The app is **PID 1** in its PID namespace, which gets no default signal actions — with no SIGTERM handler, SIGTERM is
+ignored (or a shell-form `CMD` shell is PID 1 and doesn't forward it). Docker waits 10 s, then SIGKILLs. Use an
+exec-form CMD with a SIGTERM handler, or `--init` / tini.
+</Crux>

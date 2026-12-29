@@ -1,0 +1,12 @@
+---
+title: Across hosts on an overlay network, small requests work but large responses hang. Why?
+order: 4
+---
+
+Same containers work fine on one host.
+
+<Crux label="Answer">
+VXLAN adds **50 bytes** of headers. A container MTU of 1500 makes full-size packets 1550 on a 1500-byte physical
+network: they're dropped or fragmented, and if ICMP "too big" is blocked, nothing tells the sender. Set the overlay
+MTU to 1450 (most CNIs do it automatically).
+</Crux>

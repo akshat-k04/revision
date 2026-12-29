@@ -1,0 +1,142 @@
+---
+title: 2. Starting a Process
+slug: processes
+part: run
+order: 2
+itemsLabel: Questions
+oneLiner: "The kernel boots, starts PID 1, and every later program is born the same way: fork copies a process, execve loads a new program into it, exit and wait end it."
+---
+
+`app` is an executable file on disk ([page 1](/linux-docker/compiling)). A **process** is that program running: a
+record in the kernel plus a private memory space with the program loaded into it. Every process is made from another
+one — so it starts with the first.
+
+## The first process
+
+<Flow title="Power-on to PID 1">
+  <Step actor="Firmware (UEFI)" title="Test the hardware, find the boot loader on the disk">
+  </Step>
+  <Step actor="Boot loader (GRUB)" title="Load the kernel image and a small temporary root file system (initramfs) into RAM; jump to the kernel">
+  </Step>
+  <Step actor="Kernel" title="Set up memory management and interrupts, start the other cores, initialise drivers, mount the real root file system">
+    <Breaks>No driver for the root disk: "kernel panic — unable to mount root fs".</Breaks>
+  </Step>
+  <Step actor="Kernel" title="Create process 1 by loading /sbin/init (systemd) — the only process not made by fork">
+    systemd then starts every service; your terminal's shell descends from it.
+  </Step>
+</Flow>
+
+## What a process is, to the kernel
+
+One record per process — in Linux a `task_struct`, the textbook **PCB** (process control block):
+
+| Field | Holds |
+| --- | --- |
+| PID, parent PID | its number and its parent's |
+| State | running, ready, sleeping, stopped, zombie |
+| **Memory map** | its page tables and list of memory regions ([page 3](/linux-docker/virtual-memory)) |
+| **Saved registers** | program counter, stack pointer, all registers — where to resume ([page 5](/linux-docker/interrupts)) |
+| File descriptor table | open files and sockets ([networking page 1](/networking/kernel-sockets)) |
+| Credentials | user and group IDs, capabilities |
+| Scheduling info | priority, CPU time used ([page 6](/linux-docker/scheduling)) |
+| Signal state, namespaces, cgroup | pending signals; what it can see and use ([page 12](/linux-docker/namespaces)) |
+
+The kernel shows this record as files under `/proc/<pid>/`; `ps` and `top` just read them.
+
+## Step 1 — fork: copy the shell
+
+You type `./app`. The shell calls `fork()`. The kernel makes a **child**: a new `task_struct` and PID, a copy of the
+fd table, and a copy of the memory — but **without copying any memory**:
+
+| | Before the first write | After the child writes one variable |
+| --- | --- | --- |
+| Parent's page table | → frames 7, 8, 9 (marked **read-only**) | → frames 7, 8, 9 |
+| Child's page table | → the **same** frames 7, 8, 9 (read-only) | → 7, **12**, 9 — frame 8 was copied to 12 |
+
+This is **copy-on-write**: both processes share every physical page, read-only; the first write to a page faults,
+and the kernel copies only that 4 KB page for the writer ([page 3](/linux-docker/virtual-memory)). Forking a 10 GB
+process copies page tables, not 10 GB.
+
+`fork` returns **twice**: the PID of the child in the parent, 0 in the child. Same code, two processes, different
+branch.
+
+## Step 2 — execve: load the new program
+
+In the child, the shell code calls `execve("./app", args, env)`:
+
+<Flow title='execve("./app")'>
+  <Step actor="Kernel" title="Open the file, check the execute bit, read the ELF header">
+    <Breaks>Not ELF for this CPU/OS: "exec format error". No execute bit: "permission denied".</Breaks>
+  </Step>
+  <Step actor="Kernel" title="Throw away the child's copy of the shell's memory">
+  </Step>
+  <Step actor="Kernel" title="Map the ELF segments from the program headers">
+    .text read+execute, .data read+write, .bss as zero pages. Nothing is read from disk yet — each page is loaded on
+    first touch (demand paging, <a href="/linux-docker/virtual-memory">page 3</a>).
+  </Step>
+  <Step actor="Kernel" title="Create a stack; copy argv, environment and auxiliary info onto it">
+  </Step>
+  <Step actor="Kernel" title="Set the saved program counter to the ELF entry point and the stack pointer to the new stack; return to user mode">
+    The first instruction of <code>app</code> runs. For Go that's runtime start-up code, which sets up the heap,
+    garbage collector and threads, runs <code>init()</code>, then calls <code>main.main()</code>.
+  </Step>
+</Flow>
+
+The PID, parent, open files and credentials survive `execve`; only the program inside changed.
+
+## The process memory layout
+
+After `execve`, the process's **address space** (also called the process memory layout) looks like this, from high
+addresses to low:
+
+| Region | Holds | Comes from |
+| --- | --- | --- |
+| **Kernel** (top half) | kernel code and data — present in every process, usable only in kernel mode | the kernel |
+| **Stack** | function frames: local variables, return addresses; grows **down**; 8 MB limit for the main thread | created by execve |
+| **Memory-mapped region** | shared libraries, mapped files, large allocations, thread stacks; grows down | `mmap` |
+| *gap* | unmapped — touching it is a segmentation fault | |
+| **Heap** | dynamic allocations (`malloc`, `new`, Go objects); grows **up** | `brk` / `mmap`, managed by the allocator ([page 4](/linux-docker/allocators)) |
+| **.bss** | zero-initialised globals | ELF (size only) |
+| **.data** | initialised globals | ELF |
+| **.text** | machine code, read-only | ELF |
+
+Each region is a range with permissions and a backing (a file, or anonymous zero-filled memory). Every address here
+is **virtual**: two processes both use address `0x401000` for their code, and each sees its own. How the same
+address leads to different RAM in each process is [page 3](/linux-docker/virtual-memory).
+
+## Process states
+
+| State (Linux letter) | Meaning |
+| --- | --- |
+| **New** | being created (fork/exec in progress) |
+| **Ready** (R) | runnable, waiting in a run queue for a core |
+| **Running** (R) | on a core now |
+| **Waiting** (S, D) | sleeping until an event: data, timer, disk. **D** = inside a disk/NFS operation that can't be interrupted, not even by SIGKILL |
+| **Stopped** (T) | paused by Ctrl-Z or a debugger |
+| **Terminated** (Z) | exited; only its exit status remains — a zombie |
+
+Ready ↔ Running is decided by the scheduler on every timer interrupt ([page 6](/linux-docker/scheduling)); Running →
+Waiting happens when the process makes a system call that must wait ([page 5](/linux-docker/interrupts)).
+
+## Step 3 — exit and wait
+
+- **exit(status):** the kernel closes the process's fds, frees its memory, and keeps a tiny record with the exit
+  status. The process is now a **zombie**; the parent gets the `SIGCHLD` signal.
+- **wait():** the parent collects the status (the shell's `$?`) and the kernel deletes the record.
+- **Zombie pile-up:** a parent that never waits keeps one PID per dead child, until no PIDs are left and `fork` fails.
+  Killing a zombie does nothing — it's already dead; the parent must wait, or die.
+- **Orphan:** if the parent exits first, the child is **re-parented to PID 1**, which waits for it when it ends.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | success |
+| 1–125 | the program's own failure codes |
+| 126 / 127 | not executable / command not found |
+| 128 + n | killed by signal n: **137** = SIGKILL (often the OOM killer), **143** = SIGTERM, **139** = SIGSEGV ([page 5](/linux-docker/interrupts)) |
+
+**In a container**, the first process is PID 1 of its own PID namespace, so it inherits PID 1's duties: it must reap
+orphans, and it gets no default action for SIGTERM unless it installs a handler ([page 12](/linux-docker/namespaces)).
+That's why `docker run --init` (tini) exists.
+
+The child is now a running program in its own address space. But RAM is shared by all processes — how each one gets
+its own private memory is next: [page 3](/linux-docker/virtual-memory).

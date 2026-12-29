@@ -1,0 +1,154 @@
+---
+title: 14. Images and Runtimes
+slug: images-runtimes
+part: isolation
+order: 4
+itemsLabel: Questions
+oneLiner: "A container is a process with namespaces, cgroups and someone else's root file system. The image is that file system, stacked from read-only layers; the runtime is the chain of programs that turns it into the process."
+---
+
+A **container** is three things around one ordinary process: **namespaces** for its view
+([page 12](/linux-docker/namespaces)), **cgroups** for its limits ([page 13](/linux-docker/cgroups)), and a **root file
+system** it didn't come with. This page covers that file system (the image) and the programs that assemble all three.
+
+## What an image is
+
+An image is not a disk file. It's an **ordered list of layers plus a config**, all stored as content-addressed blobs.
+
+| Part | What it is | Addressed by |
+| --- | --- | --- |
+| **Layer** | a tar archive (usually gzip or zstd) of the files one build step added, changed or deleted | `sha256:` of the compressed blob |
+| **Config** | JSON: entrypoint, cmd, env, working dir, user, exposed ports, plus the **diff IDs** (sha256 of each *uncompressed* layer) in order | `sha256:` of the JSON |
+| **Manifest** | JSON listing the config digest and each layer's digest, size and media type | `sha256:` of the JSON = the **image digest** |
+| **Index** (manifest list) | JSON listing one manifest per platform (`linux/amd64`, `linux/arm64`, …) | `sha256:` of the JSON |
+
+```text
+index  sha256:9f1c…           ← what "nginx:1.27" points to
+ ├─ linux/amd64 → manifest sha256:a3b0…
+ │                 ├─ config  sha256:5d2e…   (entrypoint, env, diff IDs)
+ │                 ├─ layer 1 sha256:e4c1…   (debian base: /bin, /lib, /etc …)
+ │                 ├─ layer 2 sha256:77fa…   (apt install nginx)
+ │                 └─ layer 3 sha256:0b9d…   (config files)
+ └─ linux/arm64 → manifest sha256:c812…  …
+```
+
+- **Content addressing:** a digest is the hash of the bytes, so a digest can't silently point at different content.
+  `nginx@sha256:…` is immutable; `nginx:1.27` is a **tag** — a movable pointer the registry can repoint.
+- **Sharing:** two images built on the same base list the same layer digests. The registry stores the blob once; a
+  host downloads it once.
+- **Multi-arch:** the client reads the index, picks the manifest for its own platform, and never touches the others.
+
+This layout is the **OCI image spec** — Docker, Podman, containerd and every registry speak it.
+
+## Pulling from a registry
+
+<Flow title="Pull nginx:1.27">
+  <Step actor="Client" title="GET /v2/library/nginx/manifests/1.27">
+    The registry returns the index (or a single manifest). The client picks its platform's manifest and fetches it by digest.
+    <Breaks>No manifest for your platform (an amd64-only image on an ARM Mac): "no matching manifest", or it runs under slow emulation.</Breaks>
+  </Step>
+  <Step actor="Client" title="Fetch the config blob, then each layer blob it doesn't already have">
+    <code>GET /v2/…/blobs/sha256:…</code>, in parallel. Layers already in the local store are skipped — that's why a second image on the same base pulls in seconds.
+  </Step>
+  <Step actor="Client" title="Verify each blob's sha256 against the manifest">
+    <Breaks>Mismatch (corrupted download, tampered mirror): the pull fails. Integrity comes free with content addressing.</Breaks>
+  </Step>
+  <Step actor="Client" title="Unpack each layer into the local snapshot store">
+    Each layer becomes a directory on the host, stacked on its parent.
+  </Step>
+</Flow>
+
+Registry access is plain HTTPS ([page 8 of networking](/networking/app-protocols)) with a bearer token from the
+registry's auth service.
+
+## Overlayfs: many read-only layers, one writable view
+
+The container must see **one** directory tree, writable, while the image layers stay read-only and shared by every
+container started from them. Linux's **overlay file system** does this with four directories:
+
+| Directory | Role |
+| --- | --- |
+| `lowerdir` | the image layers, read-only, listed top to bottom (`l3:l2:l1`) |
+| `upperdir` | this container's private writable layer, empty at start |
+| `workdir` | scratch space overlayfs needs for atomic operations |
+| `merged` | the combined view — becomes the container's `/` |
+
+| Operation in the container | What overlayfs does |
+| --- | --- |
+| **Read** a file | search upper, then each lower from the top; the first hit wins |
+| **Create** a file | write it in upper |
+| **Modify** a file from the image | **copy-up**: copy the whole file from lower into upper, then modify the copy |
+| **Delete** a file from the image | create a **whiteout** in upper (a 0/0 character device with the same name) that hides the lower file |
+| **Delete** a directory | an **opaque** directory in upper hides everything below it |
+
+Consequences:
+
+- **Starting is instant** — nothing is copied; the mount just stacks existing directories.
+- **The first write to a big file is slow:** copy-up copies the whole file, even to change one byte. Databases keep
+  data in a **volume** (a host directory bind-mounted in), bypassing overlayfs entirely.
+- **Deleting doesn't shrink an image:** a later layer's whiteout hides the file, but the earlier layer still contains
+  its bytes. Delete in the same build step that created the file.
+- **The writable layer dies with the container.** Removing the container removes `upperdir`.
+
+Image layers are made the same way at build time: each build step runs in a container, and its `upperdir` — the
+diff, including whiteouts — is tarred up as the new layer.
+
+## Layer order and the build cache
+
+A build step's layer is reused from cache only if its **parent layer is identical** and the step itself (the command,
+or the checksums of copied files) is unchanged. The first changed step invalidates **every step after it**.
+
+So steps go from least to most frequently changing: base image → system packages → dependency manifest
+(`go.mod`, `package.json`) → dependency download → source code → build. A source edit then rebuilds only the last
+steps; dependencies come from cache. The Dockerfile patterns are in the [Docker
+handbook](/linux-docker/handbook-docker).
+
+## The runtime stack
+
+Running a container takes a chain of programs, each with one job:
+
+| Program | Runs as | Job |
+| --- | --- | --- |
+| **docker** (CLI) | your user | turns commands into REST calls to dockerd over `/var/run/docker.sock` |
+| **dockerd** | root daemon | the Docker API: builds, networks ([page 15](/linux-docker/container-networking)), volumes, logs; delegates containers to containerd |
+| **containerd** | root daemon | pulls images, manages snapshots (the overlay directories), container lifecycle |
+| **containerd-shim** | one per container | parent of the container process: holds its stdio and exit code, lets containerd restart without killing containers |
+| **runc** | short-lived | the low-level runtime: creates namespaces and cgroups, mounts the root file system, execs the entrypoint — **then exits** |
+| **your process** | PID 1 in its namespace | the container |
+
+- **Why the shim:** once runc exits, something must be the container's parent to collect its exit status and keep its
+  pipes open. If that were containerd, upgrading containerd would kill every container. The shim decouples them.
+- **OCI runtime spec:** containerd hands runc a **bundle** — a root file system directory plus a `config.json` listing
+  the process (args, env, uid), mounts, namespaces to create, cgroup limits, capabilities and seccomp filter. Any
+  OCI runtime can take that bundle: **crun** (faster, in C), **gVisor's runsc** (a user-space kernel), **Kata**
+  (a light VM, [page 11](/linux-docker/virtual-machines)).
+- **Kubernetes** skips dockerd: the **kubelet** talks to containerd (or CRI-O) through the **CRI**, a gRPC API on a Unix
+  socket. Same images, same runc underneath.
+
+## What `docker run` does
+
+<Flow title="docker run -p 8080:80 nginx:1.27">
+  <Step actor="docker CLI" title="POST /containers/create, then /start, to dockerd over the Unix socket">
+  </Step>
+  <Step actor="containerd" title="Pull the image if it's missing; prepare a snapshot">
+    The snapshot is the overlay mount: image layers as <code>lowerdir</code>, a fresh empty <code>upperdir</code>.
+  </Step>
+  <Step actor="containerd" title="Write the OCI bundle (config.json), start a shim, the shim runs runc create">
+  </Step>
+  <Step actor="runc" title="clone() a child with new PID, mount, network, UTS, IPC namespaces; put it in a new cgroup">
+    dockerd has already created the network namespace's veth and IP (<a href="/linux-docker/container-networking">page 15</a>).
+    <Breaks>Memory limit too low for the process: it starts, then the cgroup OOM killer ends it — exit code 137.</Breaks>
+  </Step>
+  <Step actor="runc (inside the child)" title="Mount /proc, /dev, /sys and volumes; pivot_root into merged; drop capabilities; apply seccomp">
+    After <code>pivot_root</code> the host's file system is unmounted from the child's view.
+  </Step>
+  <Step actor="runc (inside the child)" title="execve the entrypoint + cmd from the image config">
+    The process is now nginx, <strong>PID 1</strong> in its PID namespace. runc exits; the shim is its parent.
+    <Breaks>Entrypoint binary missing or built for another CPU: "no such file or directory" or "exec format error", and the container exits at once.</Breaks>
+  </Step>
+</Flow>
+
+**The container lives exactly as long as its PID 1.** When PID 1 exits, the kernel kills everything else in the PID
+namespace, the shim records the exit code, and the container is "Exited". `docker stop` sends **SIGTERM** to PID 1,
+waits 10 s, then **SIGKILL** — so PID 1 must handle SIGTERM ([page 2](/linux-docker/processes)), or every stop takes 10
+seconds.

@@ -1,0 +1,11 @@
+---
+title: With edge-triggered epoll, some connections stall until the client sends more data. Why?
+order: 2
+---
+
+The handler reads one 4 KB chunk per event, then goes back to `epoll_wait`.
+
+<Crux label="Answer">
+Edge-triggered reports an fd **once per new arrival**, not while data remains. Leftover bytes after one read are never
+reported again until more data comes. With `EPOLLET` you must read (or accept) in a loop **until `EAGAIN`**.
+</Crux>

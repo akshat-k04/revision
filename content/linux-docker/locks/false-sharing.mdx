@@ -1,0 +1,11 @@
+---
+title: Each thread updates only its own counter in an array, yet adding threads makes it slower. Why?
+order: 3
+---
+
+No shared variables, no locks — `counts[i]++` per thread.
+
+<Crux label="Answer">
+**False sharing.** Adjacent counters sit in the same **64-byte cache line**; every write invalidates that line in the
+other cores' caches, so it bounces between cores. Pad each counter to its own cache line.
+</Crux>
