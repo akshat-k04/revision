@@ -1,0 +1,12 @@
+---
+title: ps shows hundreds of processes in state Z. Killing them with kill -9 does nothing. Why?
+order: 1
+---
+
+They're all children of one long-running service.
+
+<Crux label="Answer">
+They're **zombies**: already dead, holding only a PID and an exit status until the parent calls `wait`. A signal to a
+dead process does nothing. Fix the parent to reap (handle SIGCHLD / wait), or kill the parent — PID 1 inherits and
+reaps them. Left alone they exhaust the PID limit and `fork` fails.
+</Crux>

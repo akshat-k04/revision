@@ -1,0 +1,12 @@
+---
+title: How can fork() of a 10 GB process take only milliseconds?
+order: 3
+---
+
+Copying 10 GB would take seconds.
+
+<Crux label="Answer">
+`fork` copies the **page tables**, not the memory. Parent and child share every frame, marked read-only; the first
+write to a page faults and copies just that page (**copy-on-write**). Redis snapshots this way — memory grows only by
+the pages written during the save.
+</Crux>

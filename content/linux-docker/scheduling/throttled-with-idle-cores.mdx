@@ -1,0 +1,12 @@
+---
+title: A Go service limited to 2 CPUs on a 64-core node has bad p99 latency while the node is mostly idle. Why?
+order: 3
+---
+
+Average CPU use is well under 2 cores.
+
+<Crux label="Answer">
+cgroup CPU quota: once the container uses 200 ms of CPU in a 100 ms period, **all its threads are throttled** until the
+period ends. Older Go set GOMAXPROCS = 64 (host cores), so bursts burn the quota in milliseconds. Set GOMAXPROCS to
+the limit (Go 1.25+ does it automatically).
+</Crux>

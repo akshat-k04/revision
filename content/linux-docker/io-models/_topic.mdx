@@ -1,0 +1,161 @@
+---
+title: 10. I/O Models
+slug: io-models
+part: run
+order: 10
+itemsLabel: Questions
+oneLiner: "Every read either waits, fails fast, or is handed to the kernel to finish later — and the choice decides how many threads a server needs."
+---
+
+Page 9 followed one `read` or `write` down to the device ([page 9](/linux-docker/files)). An I/O call asks the kernel
+to move bytes between a device (or its buffers) and your memory; the **I/O model** is what your thread does while the
+bytes aren't there yet.
+
+## Blocking I/O
+
+The default. `read` on a socket with an empty receive buffer puts the calling thread to sleep.
+
+<Flow title="Blocking read on an empty socket">
+  <Step actor="Kernel" title="Receive queue empty: add the thread to the socket's wait queue, mark it sleeping">
+    The scheduler removes it from the run queue (<a href="/linux-docker/scheduling">page 6</a>) and runs something else. A sleeping thread costs no CPU.
+  </Step>
+  <Step actor="NIC → kernel" title="Data arrives; TCP appends it to the receive queue">
+  </Step>
+  <Step actor="Kernel" title="Wake every thread on the wait queue; put them back on the run queue">
+  </Step>
+  <Step actor="Kernel" title="When scheduled, copy bytes into the user buffer and return">
+    <Breaks>A signal arrives while sleeping: the call returns <code>EINTR</code> (or is restarted, depending on the handler's flags).</Breaks>
+  </Step>
+</Flow>
+
+Simple to write, but **one thread can wait on only one thing**. 10,000 idle connections = 10,000 sleeping threads,
+each with a stack (8 MB virtual, a few KB–tens of KB touched) and a kernel task struct.
+
+## Non-blocking I/O
+
+Set `O_NONBLOCK` on the fd. Now a read that would sleep returns at once with **`EAGAIN`** (also spelled
+`EWOULDBLOCK`) instead. Writes with a full send buffer do the same, or write only part.
+
+On its own this only replaces sleeping with spinning: try every fd in a loop, burning CPU. It's useful only together
+with a way to ask **"which fds are ready?"** — multiplexing.
+
+## Multiplexing: select, poll, epoll
+
+| | `select` | `poll` | `epoll` (Linux) |
+| --- | --- | --- | --- |
+| Interest set | bitmap passed in **every call** | array passed in **every call** | kept **in the kernel**, changed with `epoll_ctl` |
+| fd limit | 1024 (`FD_SETSIZE`) | none | none |
+| Kernel work per call | scan all n fds | scan all n fds | return items already on the ready list |
+| Cost per call | **O(n)** | **O(n)** | **O(ready)** |
+
+### How epoll works
+
+<Flow title="epoll inside the kernel">
+  <Step actor="epoll_create1()" title="Create an epoll instance — itself an fd">
+    It holds an <strong>interest list</strong> (a red-black tree of watched fds) and a <strong>ready list</strong> (a linked list).
+  </Step>
+  <Step actor="epoll_ctl(ADD, fd)" title="Add fd to the tree and hook a callback onto that fd's wait queue">
+    Done once per fd, not once per wait.
+  </Step>
+  <Step actor="Kernel" title="Data arrives on the socket → its wait queue fires the callback → fd appended to the ready list">
+    This happens in the packet's receive path, not when you ask.
+  </Step>
+  <Step actor="epoll_wait()" title="Ready list empty → sleep; otherwise copy up to N ready events to user space">
+    With 10,000 watched fds and 3 ready, the call touches 3.
+  </Step>
+</Flow>
+
+### Level-triggered vs edge-triggered
+
+| Mode | `epoll_wait` reports the fd | You must |
+| --- | --- | --- |
+| **Level-triggered** (default) | every call, **as long as** data remains | read some; leftovers are reported again |
+| **Edge-triggered** (`EPOLLET`) | **once**, when new data arrives | read until `EAGAIN`, or the rest sits unreported until more data comes |
+
+Edge-triggered means fewer wakeups but a classic bug: read one chunk, stop, and the connection stalls. `EPOLLONESHOT`
+disables the fd after one event so only one thread of a pool handles it; `EPOLLEXCLUSIVE` stops many waiters all
+waking for one new connection (the *thundering herd*).
+
+**kqueue** (macOS, BSD) is the same idea with one call (`kevent`) for both changes and waits, and it also watches
+processes, signals, timers and file changes. **Signal-driven I/O** (`O_ASYNC`, a `SIGIO` per ready fd) exists but
+signals are a poor event channel and it's rarely used.
+
+## Regular files are always "ready"
+
+`epoll` refuses regular files (`EPERM`), and `select`/`poll` report them as always readable. Readiness means "a
+read won't wait for **another party**", and a file has none — but a read can still wait for the **disk**:
+
+| Case | What `read` does |
+| --- | --- |
+| Pages in the page cache ([page 3](/linux-docker/virtual-memory)) | copy from RAM, microseconds |
+| Pages not cached | thread sleeps until the disk completes — **O_NONBLOCK has no effect** |
+
+So event loops can't wait on files. They push file I/O to a **thread pool**: Node's libuv runs `fs` calls on 4
+worker threads by default; Go parks the goroutine and lets its OS thread block in the syscall, while the scheduler
+starts or reuses another thread to keep running goroutines. The real fix is io_uring.
+
+## io_uring: submit now, collect later
+
+Two ring buffers **shared between user space and the kernel** (mapped into both):
+
+```text
+user space (shared memory)                    kernel
+Submission Queue  SQE {op=READ, fd=7, buf, len, offset, tag=1}  ──▶  reads SQEs, starts the I/O
+Completion Queue  CQE {res=4096, tag=1}                         ◀──  writes a CQE when it finishes
+```
+
+- You write SQEs (submission entries) into the ring and call `io_uring_enter` once for many of them — or, with
+  **SQPOLL**, a kernel thread polls the ring and you make **no system call at all**.
+- Results come back as CQEs you read straight from memory.
+- It's truly asynchronous **for files too** (reads, writes, fsync, open, stat), plus sockets, accept, timeouts.
+- **Completion model:** you're told "done, here's the result", not "ready, now go do it" — one step instead of two.
+
+Used by newer databases and storage engines (TigerBeetle, ScyllaDB's Seastar, Postgres 18's async reads). Many
+container platforms disable it by default in their seccomp profiles because of its history of kernel
+vulnerabilities.
+
+## Buffered vs direct I/O
+
+| | Buffered (default) | Direct (`O_DIRECT`) |
+| --- | --- | --- |
+| Path | disk ↔ page cache ↔ your buffer | disk ↔ your buffer (DMA) |
+| Read of hot data | from RAM | always from disk |
+| `write` returns | after copying into the page cache (dirty pages flushed later) | after the device accepts it |
+| Requirements | none | buffer, offset and length aligned (usually 512 B or 4 KB) |
+| Used by | almost everything | databases with their own cache (MySQL InnoDB, ScyllaDB) to avoid caching twice |
+
+Neither guarantees durability on its own — that needs `fsync` ([page 9](/linux-docker/files)).
+
+## Zero-copy
+
+Serving a file over a socket the naive way:
+
+| Step | `read` + `write` | `sendfile(sock, file)` |
+| --- | --- | --- |
+| disk → page cache | DMA | DMA |
+| page cache → user buffer | **CPU copy** | — |
+| user buffer → socket buffer | **CPU copy** | — (socket references the cached pages) |
+| socket buffer → NIC | DMA | DMA (gather from the pages) |
+| System calls | 2 per chunk | 1 |
+| CPU copies | 2 | **0** with NIC scatter-gather |
+
+- **`sendfile`**: file → socket inside the kernel. Kafka serves consumers this way; Nginx serves static files this way.
+  Doesn't help if bytes must be changed — or encrypted, unless **kTLS** does the encryption in the kernel or NIC.
+- **`splice`**: moves pages between any fd and a pipe without copying (proxying socket → socket via a pipe).
+- **`mmap`**: map the file into your address space; reading it reads the page cache directly, no copy, at the cost
+  of page faults and TLB work ([page 3](/linux-docker/virtual-memory)).
+- **`MSG_ZEROCOPY`**: send from user memory without copying; the kernel tells you later when the buffer is free.
+
+## Who uses what
+
+| System | Model |
+| --- | --- |
+| **Go** | goroutine per connection on non-blocking fds; the runtime's **netpoller** (epoll/kqueue) parks goroutines and wakes them when ready; file I/O blocks an OS thread |
+| **Node.js** | one event loop on epoll/kqueue (libuv); file, DNS (`getaddrinfo`) and crypto work on a 4-thread pool |
+| **Nginx** | one worker process per core, each an epoll loop; `sendfile` for static files; optional thread pool for slow disk reads |
+| **Redis** | single-threaded epoll loop for commands; I/O threads (optional) only parse and write sockets |
+| **Classic Java (servlets), Apache prefork** | thread or process per connection, blocking I/O |
+| **Java 21 virtual threads** | blocking-style code on non-blocking sockets, like Go |
+
+That completes one program running on one machine. Giving each program the illusion of its own machine — a whole
+virtual one, or kernel features that fake it — starts with [page 11](/linux-docker/virtual-machines).

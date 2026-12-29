@@ -1,0 +1,12 @@
+---
+title: SJF gives the lowest average waiting time. Why doesn't every OS just use it?
+order: 1
+---
+
+It's provably optimal for average waiting.
+
+<Crux label="Answer">
+The OS doesn't know burst lengths — it can only predict them from past bursts (exponential averaging). And long jobs
+**starve** while short ones keep arriving. Real schedulers (MLFQ, Linux's virtual runtime) get SJF's benefit for
+short interactive tasks without needing the numbers, and with no starvation.
+</Crux>

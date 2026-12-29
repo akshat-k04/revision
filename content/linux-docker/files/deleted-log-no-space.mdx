@@ -1,0 +1,12 @@
+---
+title: You deleted a 50 GB log file, but the disk is still full. Why?
+order: 1
+---
+
+`rm` succeeded and the file is gone from `ls`.
+
+<Crux label="Answer">
+`rm` only removes the **directory entry** (`unlink`). The inode and its blocks are freed when the link count is 0
+**and no process has it open** — the app still holds an fd and keeps writing. Restart or signal it to reopen its logs;
+truncating the open file also frees the space.
+</Crux>

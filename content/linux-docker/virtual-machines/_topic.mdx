@@ -1,0 +1,129 @@
+---
+title: 11. Virtual Machines
+slug: virtual-machines
+part: isolation
+order: 1
+itemsLabel: Questions
+oneLiner: "Give a whole operating system a fake machine: the CPU runs guest code directly, and traps to a hypervisor whenever the guest touches something it doesn't own."
+---
+
+A **virtual machine** runs a complete operating system — its own kernel included — as if it owned the hardware,
+while a **hypervisor** underneath shares the real CPU, memory and devices between many such guests.
+
+## Type 1 and type 2 hypervisors
+
+| | Type 1 ("bare metal") | Type 2 ("hosted") |
+| --- | --- | --- |
+| Runs on | the hardware directly | an ordinary OS, as an application |
+| Examples | Xen, VMware ESXi, Hyper-V, **KVM** (Linux itself becomes the hypervisor) | VirtualBox, VMware Workstation, Parallels |
+| Used for | clouds and data centres | laptops, testing |
+
+KVM blurs the line: it's a Linux kernel module, so the host is a normal Linux, but guests run with hardware support
+directly on the CPU — it behaves as type 1.
+
+## Running guest code: trap and emulate
+
+The guest kernel expects to run in kernel mode ([page 5](/linux-docker/interrupts)) — to change page tables, talk to
+devices and disable interrupts. The hypervisor can't allow that on the real hardware.
+
+- **Trap and emulate:** run the guest kernel in user mode. Every privileged instruction faults to the hypervisor,
+  which performs the effect on the guest's *virtual* hardware and resumes it. Ordinary instructions (arithmetic,
+  loads, stores) run at full speed.
+- **The x86 hole:** some x86 instructions behaved differently in user mode **without faulting** (e.g. `popf` silently
+  ignored the interrupt flag). Trap and emulate couldn't catch them.
+- **Binary translation (VMware, 1999):** scan guest kernel code before it runs and rewrite those instructions into
+  safe sequences. Worked, but complex.
+- **Paravirtualisation (Xen, 2003):** modify the guest kernel to call the hypervisor (*hypercalls*) instead of using
+  privileged instructions. Fast, but needs a modified guest.
+
+## Hardware virtualisation: VT-x and AMD-V
+
+Since ~2006 the CPU has a third dimension of modes: **root** (hypervisor) and **non-root / guest** mode, each with its
+own rings 0–3. The guest kernel runs in **guest ring 0** — it believes it's privileged, and most of the time it is,
+on its own state.
+
+<Flow title="One VM exit">
+  <Step actor="Hypervisor (KVM)" title="VMLAUNCH / VMRESUME — load guest state from the VMCS and enter guest mode">
+    The VMCS (VM control structure) holds guest registers and the list of events that must exit.
+  </Step>
+  <Step actor="Guest" title="Runs natively — user code and kernel code — at full speed">
+  </Step>
+  <Step actor="CPU" title="A configured event happens → VM exit to the hypervisor">
+    I/O port access, some MSR writes, <code>cpuid</code>, <code>hlt</code>, an external interrupt, a fault in nested paging.
+  </Step>
+  <Step actor="Hypervisor" title="Handle it (emulate the device, inject an interrupt), then resume">
+    <Breaks>Exits cost ~1 µs each. A workload causing hundreds of thousands per second (chatty emulated I/O) runs far slower than native.</Breaks>
+  </Step>
+</Flow>
+
+Performance of a VM is mostly a question of **how often it exits**. CPU-bound code barely exits and runs at ~native
+speed.
+
+## Memory: two layers of translation
+
+The guest kernel manages page tables mapping **guest virtual → guest physical** addresses. But guest physical memory
+is itself just host memory the hypervisor allocated, so there is a second mapping: **guest physical → host physical**.
+
+| Technique | How | Cost |
+| --- | --- | --- |
+| **Shadow page tables** (before hardware support) | hypervisor keeps a combined table guest-virtual → host-physical and traps every guest page-table write to update it | many exits |
+| **Nested paging** (Intel EPT, AMD NPT) | the CPU walks **both** tables in hardware | no exits; but a TLB miss is expensive |
+
+With 4-level tables in both layers, one TLB miss can need up to **24 memory reads** instead of 4 (each of the guest's
+5 lookups, including the final address, goes through a 4-step host walk). That's why VMs benefit hugely from **huge
+pages** (2 MB / 1 GB): fewer levels, fewer misses ([page 3](/linux-docker/virtual-memory)).
+
+The hypervisor can also **overcommit**: give guests more memory in total than exists, reclaiming with a *balloon
+driver* in the guest (it allocates memory and hands those pages back) or by merging identical pages.
+
+## Devices: emulated, paravirtual, passthrough
+
+| Model | How the guest sees the device | Speed |
+| --- | --- | --- |
+| **Emulated** | a real old device (e1000 NIC, IDE disk). The hypervisor (QEMU) emulates every register access — each one a VM exit | slow; works with any guest driver |
+| **Paravirtual — virtio** | the guest has a virtio driver; it puts requests in **shared-memory ring buffers** and notifies the host once per batch | near native; needs virtio drivers (every modern Linux has them) |
+| **Passthrough / SR-IOV** | a real device (or one *virtual function* of an SR-IOV NIC) is handed to the guest; the IOMMU restricts its DMA to that guest's memory | native; the device is tied to one VM (live migration is hard) |
+
+## KVM + QEMU
+
+| Part | Runs | Does |
+| --- | --- | --- |
+| **KVM** | Linux kernel module | VT-x/AMD-V setup, entering guest mode, handling fast exits, nested paging |
+| **QEMU** | user-space process, one per VM | emulates devices and firmware; each guest CPU is a host **thread** |
+
+So on the host a VM is just a process: `top` shows it, the scheduler schedules its vCPU threads, cgroups can limit it.
+
+## Cloud VMs and microVMs
+
+- **AWS Nitro:** the hypervisor is a thin KVM-based layer; networking, storage and management are moved off the main
+  CPU onto dedicated **Nitro cards** that present themselves to the guest as SR-IOV devices. The guest gets nearly
+  all the host CPU, and "bare metal" instances drop the hypervisor entirely.
+- **Firecracker** (AWS, used by Lambda and Fargate): a VMM replacing QEMU, written in Rust, with a **minimal device
+  model** — virtio net, virtio block, a serial console, a one-button keyboard for shutdown — and no BIOS, USB or PCI
+  emulation. Boots a Linux guest in **~125 ms** with ~5 MB of overhead, so a host can run thousands. VM-strength
+  isolation at nearly container speed.
+- **gVisor** (Google): not a VM. A **user-space kernel** (the *Sentry*, in Go) that intercepts the container's system
+  calls and implements them itself, making only a small set of host calls. Smaller attack surface on the host kernel;
+  slower system calls.
+
+## VM vs container
+
+| | Virtual machine | Container |
+| --- | --- | --- |
+| Kernel | **its own** guest kernel | **shares** the host kernel |
+| What isolates it | CPU virtualisation hardware + hypervisor | kernel features: namespaces ([12](/linux-docker/namespaces)), cgroups ([13](/linux-docker/cgroups)) |
+| Start-up | seconds (microVM ~125 ms) | milliseconds — it's starting a process |
+| Overhead | guest kernel memory, device emulation, nested paging | almost none |
+| Density per host | tens to hundreds | hundreds to thousands |
+| Can run another OS | yes (Windows on Linux) | no — Linux containers need a Linux kernel |
+| Escape requires | a hypervisor bug (small surface) | a kernel bug (~450 system calls of surface) |
+
+That's why clouds give each customer **VMs** and run that customer's containers inside them, and why serverless
+platforms put each tenant in a microVM.
+
+## Containers on macOS and Windows
+
+A Linux container needs a Linux kernel. **Docker Desktop** on macOS starts a small Linux VM (Apple's
+Virtualization.framework, or HyperKit before it) and runs the Docker engine inside it; the `docker` CLI on the Mac
+talks to that engine over a socket. Published ports and shared folders are forwarded across the VM boundary — the
+reason file-heavy bind mounts are slower on a Mac. On Windows, Docker Desktop uses the WSL 2 Linux VM.

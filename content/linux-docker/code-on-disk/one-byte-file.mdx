@@ -1,0 +1,12 @@
+---
+title: A file containing one byte uses 4 KB of disk. Why?
+order: 1
+---
+
+`ls -l` says 1 byte; the disk usage tool says 4 KB.
+
+<Crux label="Answer">
+The file system hands out space in whole **blocks** (4 KB). The inode records size = 1, but one full block is
+allocated for the data. The 4,095 unused bytes are **internal fragmentation** — the same trade-off as memory pages
+([page 3](/linux-docker/virtual-memory)).
+</Crux>

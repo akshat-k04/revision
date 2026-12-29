@@ -1,0 +1,11 @@
+---
+title: In Kubernetes, what does a CPU request do that a CPU limit doesn't?
+order: 3
+---
+
+Both are "CPU" in the pod spec.
+
+<Crux label="Answer">
+The **request** is used to place the pod on a node and becomes `cpu.weight` — a guaranteed share under contention, free
+to use idle cores beyond it. The **limit** becomes `cpu.max` — a hard cap enforced by throttling even on an idle node.
+</Crux>

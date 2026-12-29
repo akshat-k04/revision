@@ -1,0 +1,12 @@
+---
+title: write() returned success, then the machine lost power. Is the data on disk?
+order: 2
+---
+
+The file was closed normally before the crash.
+
+<Crux label="Answer">
+Not necessarily. `write` (and `close`) only put data in the **page cache**; writeback happens ~30 s later. Only
+`fsync`/`fdatasync` returning means the data — including the disk's own write cache — reached stable storage. For a
+new file, `fsync` the directory too.
+</Crux>

@@ -1,0 +1,11 @@
+---
+title: The Banker's algorithm says the state is unsafe. Is the system deadlocked?
+order: 2
+---
+
+Resources are free, yet a request is refused.
+
+<Crux label="Answer">
+**Not yet.** Unsafe means there's **no guaranteed order** in which everyone can finish if each asks for its maximum —
+deadlock *may* follow. Safe states can never deadlock, so the algorithm refuses any grant that would leave a safe state.
+</Crux>

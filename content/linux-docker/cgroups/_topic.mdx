@@ -1,0 +1,151 @@
+---
+title: 13. cgroups
+slug: cgroups
+part: isolation
+order: 3
+itemsLabel: Questions
+oneLiner: "Namespaces decide what a container can see; cgroups decide how much it can use — CPU time per period, bytes of memory, I/O, number of processes."
+---
+
+A **control group** is a set of processes that the kernel accounts for and limits **together**: CPU time, memory,
+block I/O, process count. Every container, systemd service and Kubernetes pod is one.
+
+## The tree under /sys/fs/cgroup
+
+cgroup **v2** (default on current distributions, Kubernetes 1.25+) is a single hierarchy exposed as a file system:
+
+```text
+/sys/fs/cgroup/                         root: the whole machine
+├── system.slice/                       systemd services
+│   └── nginx.service/
+└── kubepods.slice/
+    └── kubepods-burstable.slice/
+        └── pod<uid>/
+            └── <container-id>/          one container
+                ├── cgroup.procs          PIDs in this group (write a PID to move it here)
+                ├── cpu.max               "50000 100000"
+                ├── cpu.weight            100
+                ├── cpu.stat              usage_usec, nr_throttled, throttled_usec
+                ├── memory.max            536870912
+                ├── memory.current        bytes in use now
+                ├── memory.events         high, max, oom, oom_kill counters
+                └── pids.max              4096
+```
+
+- **Directory = group, files = settings and statistics.** A runtime creates a directory, writes limits into its files,
+  and writes the container's PID into `cgroup.procs`. Children of that process are born in the same group.
+- **Limits nest:** a child can never use more than its parent allows.
+- **Controllers** are enabled per subtree via `cgroup.subtree_control`.
+
+| Controller | Limits |
+| --- | --- |
+| **cpu** | share of CPU under contention (`cpu.weight`) and a hard cap (`cpu.max`) |
+| **memory** | bytes of RAM incl. page cache (`memory.max`, `memory.high`) |
+| **io** | bytes / operations per second per block device (`io.max`), weight |
+| **pids** | number of processes and threads (`pids.max`) |
+| **cpuset** | which CPU cores and NUMA nodes may be used |
+
+cgroup **v1** had a separate tree per controller (`/sys/fs/cgroup/memory/…`, `/sys/fs/cgroup/cpu/…`); the ideas
+are the same, the file names differ (`cpu.cfs_quota_us`, `memory.limit_in_bytes`).
+
+## CPU: weight vs quota
+
+Two very different mechanisms:
+
+| | `cpu.weight` (shares) | `cpu.max` (quota / period) |
+| --- | --- | --- |
+| Means | relative share **when CPUs are contended** | absolute cap: at most *quota* µs of CPU per *period* µs |
+| Idle host | the group may use **every** core | still capped |
+| Effect | slower under contention, never throttled | **throttled** once the quota is spent |
+| From Kubernetes | `requests.cpu` | `limits.cpu` |
+
+### How throttling produces latency spikes
+
+`cpu.max = 50000 100000` → 50 ms of CPU per 100 ms period = **0.5 CPU**. The quota is **CPU time summed across all
+threads**, not wall time.
+
+<Flow title="A request on a 0.5-CPU container with 8 busy threads">
+  <Step actor="t = 0 ms" title="Period starts; quota = 50 ms of CPU">
+  </Step>
+  <Step actor="t = 0–6.25 ms" title="8 threads run in parallel on 8 cores">
+    8 × 6.25 ms = 50 ms of CPU — quota spent in 6.25 ms of wall time.
+  </Step>
+  <Step actor="t = 6.25–100 ms" title="Every thread in the group is throttled — not scheduled at all">
+    <Breaks>A request that needed 10 ms of CPU now takes ~100 ms of wall time. p99 latency jumps although average CPU use looks low.</Breaks>
+  </Step>
+  <Step actor="t = 100 ms" title="New period, quota refilled">
+  </Step>
+</Flow>
+
+The evidence is in `cpu.stat`: `nr_throttled` and `throttled_usec` rising. Many teams therefore set CPU **requests**
+but no CPU **limits** for latency-sensitive services, relying on weights.
+
+### Runtimes that count the host's cores
+
+A Go or JVM process asks how many CPUs exist and sizes its thread pools to that. Inside a container it may see all 64
+host cores (namespaces don't hide `/proc/cpuinfo`) while `cpu.max` allows 2. 64 threads compete for 2 CPUs' worth of
+quota and burn it in a fraction of each period — heavy throttling. Fixes: set `GOMAXPROCS` to the limit (Go 1.25
+reads the cgroup limit by itself; before that, the `automaxprocs` library), and JDK 10+ is container-aware
+(`-XX:ActiveProcessorCount` to override).
+
+## Memory
+
+| File | Means |
+| --- | --- |
+| `memory.max` | hard limit. Above it the kernel reclaims; if it can't, the **OOM killer runs inside this cgroup** |
+| `memory.high` | soft limit: above it, the group's allocations are slowed and reclaimed aggressively, but nothing is killed |
+| `memory.current` | usage now: anonymous memory (heap, stacks) **plus page cache** of files the group read or wrote, plus kernel memory (socket buffers, etc.) |
+| `memory.events` | counters: how often `high`, `max`, `oom`, `oom_kill` were hit |
+
+<Flow title="Allocating past memory.max">
+  <Step actor="Process" title="Touches a new page (page fault)">
+  </Step>
+  <Step actor="Kernel" title="Charge the page to the cgroup; over memory.max → reclaim from this group">
+    Drop clean page cache first, write back dirty pages, swap anonymous pages if swap is allowed.
+  </Step>
+  <Step actor="Kernel" title="Still over → OOM killer picks the largest process in this cgroup and sends SIGKILL">
+    <Breaks>Exit code <strong>137</strong> (128 + 9). Kubernetes shows <code>OOMKilled</code>. No stack trace, no log line from the app — SIGKILL can't be caught.</Breaks>
+  </Step>
+</Flow>
+
+- **Page cache counts.** A service reading big files can sit near its limit with a small heap; that cache is
+  reclaimed first, so it rarely causes kills — but it makes `memory.current` look alarming.
+- **The limit is invisible to the app:** `/proc/meminfo` shows host memory. A JVM sizing its heap from host RAM gets
+  killed; set the heap from the container limit (`-XX:MaxRAMPercentage`, Go's `GOMEMLIMIT`).
+- **Kubernetes:** `limits.memory` → `memory.max`. `requests.memory` is used for **scheduling** (which node has room)
+  and eviction ranking, not written as a hard limit.
+
+## pids, io, cpuset
+
+- **pids.max** caps processes *and threads* in the group. A fork bomb inside a container hits `fork: Resource
+  temporarily unavailable` instead of exhausting the host's PID table.
+- **io.max** limits read/write bytes and IOPS per device — e.g. a noisy batch job's disk bandwidth. Buffered writes
+  are attributed to the cgroup when written back (v2 got this right; v1 couldn't).
+- **cpuset** pins a group to specific cores (latency-critical workloads, Kubernetes' static CPU manager).
+
+## Pressure: how close to the limit
+
+Usage alone doesn't say whether a group is *suffering*. cgroup v2 adds **pressure stall information** (PSI) files —
+`cpu.pressure`, `memory.pressure`, `io.pressure` — each reporting the share of wall time in which tasks in the group
+were **stalled waiting** for that resource, averaged over 10 s, 60 s and 300 s:
+
+```text
+some avg10=12.50 avg60=4.10 avg300=1.02 total=93841022
+full avg10=3.20  avg60=0.90 avg300=0.21 total=18234011
+```
+
+- **some** = at least one task was waiting; **full** = all non-idle tasks were waiting at once (no progress at all).
+- Memory pressure rising before any OOM kill means the group is spending its time in reclaim — slow, not yet dead.
+  Tools like systemd-oomd and Kubernetes' node-pressure eviction act on these numbers.
+
+## Who writes these files
+
+| You set | Docker writes | Kubernetes writes |
+| --- | --- | --- |
+| 0.5 CPU cap | `--cpus=0.5` → `cpu.max = 50000 100000` | `limits.cpu: 500m` → same |
+| CPU share | `--cpu-shares` → `cpu.weight` | `requests.cpu` → `cpu.weight` (proportional) |
+| 512 MB cap | `--memory=512m` → `memory.max` | `limits.memory: 512Mi` → `memory.max` |
+| process cap | `--pids-limit` → `pids.max` | kubelet `podPidsLimit` |
+
+The runtime (runc) does the writing through systemd or directly, the moment it creates the container — before the
+container's first instruction runs ([page 14](/linux-docker/images-runtimes)).

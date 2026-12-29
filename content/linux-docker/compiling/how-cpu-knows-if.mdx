@@ -1,0 +1,12 @@
+---
+title: The CPU has no idea what an `if` or a `for` loop is. How do they run?
+order: 2
+---
+
+Machine code has no blocks, no scopes, no loops.
+
+<Crux label="Answer">
+The compiler turns them into **compare + conditional jump**: compare two registers, set flags, and if the condition
+holds, load a new address into the program counter. A loop is a jump backwards; a function call pushes the return
+address on the stack and jumps; `return` pops it back into the program counter.
+</Crux>

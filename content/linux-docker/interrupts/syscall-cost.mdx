@@ -1,0 +1,12 @@
+---
+title: Why does writing a file one byte at a time take so much longer than writing it in 4 KB chunks?
+order: 1
+---
+
+Same data, same disk. Byte-by-byte is 100× slower.
+
+<Crux label="Answer">
+Each unbuffered `write` is a **system call**: a mode switch, register save and checks, about 0.1–1 µs before any work.
+One million 1-byte writes pay that a million times; 4 KB chunks pay it 250 times. Buffered writers (`bufio.Writer`)
+collect bytes in user space and make one call per buffer.
+</Crux>

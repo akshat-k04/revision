@@ -1,0 +1,12 @@
+---
+title: How do you replace a config file so a reader never sees half of it, even across a crash?
+order: 4
+---
+
+Writing in place can be read mid-write or torn by a crash.
+
+<Crux label="Answer">
+Write a temp file in the same directory, `fsync` it, **`rename`** it over the target, then `fsync` the directory.
+`rename` within one file system swaps the directory entry atomically: readers see the old file or the new one, never
+a mix.
+</Crux>

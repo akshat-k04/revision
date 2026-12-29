@@ -1,0 +1,11 @@
+---
+title: Where is a file's name stored — and why is renaming a 10 GB file instant?
+order: 2
+---
+
+`mv big.iso movie.iso` on the same disk finishes immediately.
+
+<Crux label="Answer">
+The name lives in the **directory's** entries (name → inode number), not in the file. Rename rewrites one directory
+entry; the inode and its 10 GB of data blocks are untouched. Moving to another file system has to copy the data.
+</Crux>

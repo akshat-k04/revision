@@ -1,0 +1,12 @@
+---
+title: Two nodes run "myapp:1.4" but behave differently. How can the same tag be two images?
+order: 2
+---
+
+Both pulled the same tag a few hours apart.
+
+<Crux label="Answer">
+A tag is a **movable pointer**; someone pushed a new image to `1.4` in between. Each node got whatever the tag pointed
+to at pull time. A **digest** (`myapp@sha256:…`) is the hash of the manifest and can't change — pin digests in
+deployments.
+</Crux>

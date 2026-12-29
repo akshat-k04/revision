@@ -1,0 +1,11 @@
+---
+title: Load average is 60 on an 8-core machine, but CPU usage is 5%. What's going on?
+order: 2
+---
+
+The box feels sluggish but top shows idle CPUs.
+
+<Crux label="Answer">
+Load counts tasks in **R and D**. Idle CPUs mean they're in **D** — uninterruptible sleep on I/O, typically a stalled
+disk or NFS mount. Look at I/O wait and processes in state D, not at the CPU.
+</Crux>

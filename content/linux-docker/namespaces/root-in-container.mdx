@@ -1,0 +1,12 @@
+---
+title: Is root inside a container root on the host?
+order: 1
+---
+
+The process runs as uid 0 in the container.
+
+<Crux label="Answer">
+**By default in Docker, yes** — same uid 0, restricted only by dropped capabilities, seccomp and AppArmor/SELinux.
+With a **user namespace** (rootless Podman/Docker, `userns-remap`), container uid 0 maps to an unprivileged host uid,
+so an escape lands as a nobody.
+</Crux>

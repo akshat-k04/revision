@@ -1,0 +1,11 @@
+---
+title: Two threads keep releasing their locks and retrying, CPU is at 100%, and nothing finishes. Deadlock?
+order: 4
+---
+
+Both use `trylock`: on failure they release what they hold and immediately try again.
+
+<Crux label="Answer">
+**Livelock.** Neither is blocked — they act in lockstep, each yielding to the other forever. Deadlock means waiting
+with no CPU use. Randomised back-off breaks the symmetry; a global lock order removes the conflict entirely.
+</Crux>

@@ -1,0 +1,12 @@
+---
+title: Why can a Go server run 100,000 goroutines when 100,000 OS threads would sink the machine?
+order: 4
+---
+
+Both look like "one blocking flow per connection".
+
+<Crux label="Answer">
+A goroutine is a few-KB growable stack scheduled by the Go runtime in user space; switching is ~100 ns with no kernel
+involvement. Goroutines waiting on sockets are parked on the **netpoller** (epoll), so only GOMAXPROCS threads run Go
+code. An OS thread costs a kernel task, an 8 MB stack reservation and a kernel context switch.
+</Crux>

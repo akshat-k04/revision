@@ -1,0 +1,12 @@
+---
+title: A build step deletes a 500 MB installer downloaded in the previous step. Why is the image still 500 MB bigger?
+order: 1
+---
+
+The final container doesn't contain the file, yet the image size didn't drop.
+
+<Crux label="Answer">
+Layers are immutable diffs. The download's layer still holds the 500 MB; the later step only adds a **whiteout** that
+hides it in the merged view. Download, use and delete in **one** step (or use a multi-stage build) so the bytes never
+land in any layer.
+</Crux>

@@ -1,0 +1,119 @@
+---
+title: 12. Namespaces
+slug: namespaces
+part: isolation
+order: 2
+itemsLabel: Questions
+oneLiner: "A container is an ordinary process whose kernel lookups — PIDs, mounts, interfaces, hostname, users — are answered from its own private copy of each table."
+---
+
+A **namespace** wraps one global kernel resource so that the processes inside it see their **own instance** of it —
+their own PID numbers, their own mount table, their own network interfaces. A container is a process placed in a
+fresh set of them.
+
+## One kernel, many views
+
+Every process points at one namespace of each type. When it asks the kernel "what is PID 1?", "what's mounted at
+`/`?", or "which interfaces exist?", the kernel answers from the namespace that process belongs to.
+
+| Namespace | Isolates | Inside a container you see |
+| --- | --- | --- |
+| **mnt** | the mount table | the image's root file system, not the host's |
+| **pid** | process ID numbers | your app as PID 1; no host processes |
+| **net** | interfaces, IP addresses, routes, iptables rules, sockets and ports | one `eth0` and `lo`; port 80 free even if the host uses it |
+| **uts** | hostname and domain name | the container ID as hostname |
+| **ipc** | System V IPC objects, POSIX message queues | no shared memory segments of other apps |
+| **user** | user and group ID numbers, capabilities | uid 0 that maps to an unprivileged uid on the host |
+| **cgroup** | the view of the cgroup tree | your own cgroup as the root of `/sys/fs/cgroup` |
+| **time** (Linux 5.6) | the boot-time and monotonic clocks' offsets | uptime starting from container start (rarely used) |
+
+What is **not** namespaced: the kernel itself, the system clock (wall time), kernel modules, most of `/proc/sys`, and
+resource *usage* — CPU and memory are limited by cgroups ([page 13](/linux-docker/cgroups)), not namespaces.
+
+## Entering and creating namespaces
+
+Three system calls:
+
+| Call | Does |
+| --- | --- |
+| `clone(flags)` | create a child process **in new namespaces** — flags `CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWNET`, `CLONE_NEWUTS`, `CLONE_NEWIPC`, `CLONE_NEWUSER`, `CLONE_NEWCGROUP` |
+| `unshare(flags)` | move the **calling** process into new namespaces |
+| `setns(fd)` | join an **existing** namespace, given a file descriptor for it |
+
+Each process's namespaces appear as special links in `/proc/<pid>/ns/` (`pid`, `net`, `mnt`, …). Two processes are in
+the same namespace when their links point at the same inode number. Opening one of those links gives the fd that
+`setns` takes — that's how `docker exec` and `nsenter` put a new process **inside** a running container: they open
+the container process's `ns/*` links and `setns` into each, then `exec` the command.
+
+A namespace lives as long as some process is in it, or something holds it open (an open fd, or a bind mount of the
+`ns` file — how tools keep a named network namespace alive with no process in it).
+
+## PID namespace
+
+<Flow title="clone(CLONE_NEWPID) — the first process">
+  <Step actor="Runtime (runc)" title="clone with CLONE_NEWPID">
+    The child gets a new PID namespace. Inside it, the child is <strong>PID 1</strong>; on the host it's an ordinary PID, say 48213.
+  </Step>
+  <Step actor="Container PID 1" title="Forks workers: PIDs 2, 3, … inside; 48214, 48215 … on the host">
+    Every process has one PID <em>per level</em> of nesting. The parent namespace sees all of its children's processes; a child namespace sees none of its parent's.
+  </Step>
+  <Step actor="Container PID 1" title="Takes on init's duties">
+    Orphans inside the namespace are re-parented to it, and it must <code>wait()</code> for them or they stay zombies (<a href="/linux-docker/processes">page 2</a>).
+    The kernel also ignores signals sent to PID 1 that it has no handler for — so <code>SIGTERM</code> does nothing to an app that never installed one.
+    <Breaks>PID 1 exits → the kernel kills every other process in the namespace with SIGKILL. The container is over.</Breaks>
+  </Step>
+</Flow>
+
+That's why images use a tiny init (`tini`, `docker run --init`) as PID 1: it forwards signals to the app and reaps
+zombies. Tools like `ps` read `/proc`, so the container needs its own `/proc` mounted (the mount namespace's job) to
+show only its processes.
+
+## Mount namespace and pivot_root
+
+A new mount namespace starts as a **copy** of the parent's mount table; changes afterwards are private (with mount
+propagation set to private, so host mounts don't leak in and container mounts don't leak out).
+
+To give a container its own root, the runtime:
+
+1. Prepares the image's file system — an overlayfs mount of the image layers plus a writable layer ([page 14](/linux-docker/images-runtimes)).
+2. Mounts `/proc`, `/sys`, `/dev` (a minimal set), and any volumes, inside it.
+3. Calls **`pivot_root(new_root, put_old)`**: the new directory becomes `/`, the old root moves to `put_old`.
+4. **Unmounts `put_old`.** The host's file system is now not just hidden — it's gone from this namespace's mount table.
+
+| | `chroot` | mount namespace + `pivot_root` |
+| --- | --- | --- |
+| Changes | only the process's idea of `/` for path lookups | the namespace's actual root mount |
+| Old root | still mounted, reachable by a root process (`chroot` escape with a directory fd) | unmounted — nothing to escape to |
+| Used by | build tools, old jails | every container runtime |
+
+## Network namespace
+
+A new network namespace has **nothing** but a down loopback interface: no `eth0`, no routes, empty iptables, an
+empty socket table. So port 80 inside it is free even when the host or another container uses port 80 — ports are
+per namespace.
+
+To connect it, the runtime creates a **veth pair** (two virtual interfaces joined like a cable), moves one end into
+the namespace as `eth0`, attaches the other to a host bridge, assigns an IP and a default route, and adds NAT rules
+on the host. Details: [page 15](/linux-docker/container-networking). Kubernetes puts all containers of a **pod** in one
+network namespace — that's why they share `localhost` and can't both bind the same port.
+
+## User namespace
+
+A user namespace has its own uid/gid numbering plus a **mapping** to the parent's: e.g. container uid 0–65535 →
+host uid 100000–165535.
+
+- Root inside (uid 0) has **all capabilities — but only over resources owned by its user namespace.** On the host it
+  is uid 100000: a file it creates on a bind mount belongs to 100000, and it can't touch host-root files.
+- An unprivileged user can create a user namespace, and inside it create the other namespace types. That's how
+  **rootless containers** (Podman, rootless Docker) work with no root daemon.
+- Docker by default does **not** use a user namespace: root in a default container is uid 0 on the host, limited
+  only by dropped capabilities, seccomp and AppArmor/SELinux. Escape from such a container lands as real root.
+
+## What namespaces don't protect
+
+| Gap | Why |
+| --- | --- |
+| **Shared kernel** | every container calls the same kernel; a kernel exploit from any container owns the host. Mitigated by seccomp (blocks ~44 rarely-needed syscalls by default), capabilities, or a VM/gVisor ([page 11](/linux-docker/virtual-machines)) |
+| **/proc and /sys leaks** | `/proc/meminfo`, `/proc/cpuinfo` show the **host's** totals — the cause of apps sizing themselves to the host (LXCFS papers over it) |
+| **Resource usage** | a container can still eat all CPU, memory or PIDs unless cgroups limit it |
+| **Privileged flags** | `--privileged`, `--net=host`, `--pid=host`, or mounting `docker.sock` hand host resources back to the container |

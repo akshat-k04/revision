@@ -1,0 +1,12 @@
+---
+title: A server watches 50,000 mostly idle connections. Why is epoll fast here when poll is not?
+order: 1
+---
+
+Both report which sockets are readable.
+
+<Crux label="Answer">
+`poll` passes all 50,000 fds in **every call** and the kernel scans them all — O(n) even if 2 are ready. `epoll`
+keeps the interest list in the kernel, and each socket's wait-queue callback appends it to a **ready list** when data
+arrives, so `epoll_wait` only returns what's ready — O(ready).
+</Crux>

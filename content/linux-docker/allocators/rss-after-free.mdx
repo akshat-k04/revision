@@ -1,0 +1,12 @@
+---
+title: A service frees almost everything after a traffic spike, but its RSS stays at the peak. Leak?
+order: 2
+---
+
+The heap profile shows little live data; the OS still reports gigabytes.
+
+<Crux label="Answer">
+Usually not a leak. Freed chunks go back to the **allocator's** free lists, not to the kernel; a few live objects
+scattered across pages keep those pages resident (external fragmentation), and glibc can only shrink the heap from the
+top. jemalloc/Go return idle pages later with `madvise`.
+</Crux>

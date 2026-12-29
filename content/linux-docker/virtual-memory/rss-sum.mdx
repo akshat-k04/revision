@@ -1,0 +1,12 @@
+---
+title: Ten worker processes each show 500 MB RSS on a 4 GB box, yet memory is fine. How?
+order: 2
+---
+
+10 × 500 MB = 5 GB, more than the machine has.
+
+<Crux label="Answer">
+RSS counts **shared** pages in every process that maps them: shared libraries, and pages still shared
+**copy-on-write** after `fork` from the same parent. **PSS** divides each shared page among its sharers — sum PSS
+for the real total.
+</Crux>

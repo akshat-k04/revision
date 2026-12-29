@@ -22,6 +22,9 @@ import { TcpDemo } from "@/components/tcp-demo";
 import { CertChainDemo } from "@/components/cert-chain-demo";
 import { RouteLookupDemo } from "@/components/route-lookup-demo";
 import { LoadBalancerDemo } from "@/components/load-balancer-demo";
+import { AddressTranslationDemo } from "@/components/address-translation-demo";
+import { SchedulerDemo } from "@/components/scheduler-demo";
+import { PageReplacementDemo } from "@/components/page-replacement-demo";
 import { Flow, Step, Breaks, Sequence, Msg, Event, Cluster, Broker, R } from "@/components/diagrams";
 
 /* ------------------------------------------------------------------ *
@@ -323,6 +326,9 @@ export const mdxComponents: MDXComponents = {
   CertChainDemo,
   RouteLookupDemo,
   LoadBalancerDemo,
+  AddressTranslationDemo,
+  SchedulerDemo,
+  PageReplacementDemo,
   EncodingDemo,
   HashSlotDemo,
   PersistenceCrashDemo,

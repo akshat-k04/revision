@@ -1,0 +1,12 @@
+---
+title: malloc(64 GB) succeeds on a 16 GB machine. Why — and when does it fail?
+order: 1
+---
+
+No error, a valid pointer comes back.
+
+<Crux label="Answer">
+`malloc` only reserves **virtual** addresses; no frame is used until a page is touched (demand paging), and Linux
+**overcommits** by default. The failure comes later: as you write to the pages and RAM + swap run out, the
+**OOM killer** SIGKILLs a process — not a NULL return.
+</Crux>

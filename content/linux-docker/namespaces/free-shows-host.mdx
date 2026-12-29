@@ -1,0 +1,12 @@
+---
+title: Inside a container limited to 512 MB, free and top show the host's 64 GB. Why?
+order: 2
+---
+
+The limit works — the container is OOM-killed at 512 MB — yet the tools report the whole machine.
+
+<Crux label="Answer">
+There is no memory namespace. `free` and `top` read `/proc/meminfo` and `/proc/stat`, which describe the **host
+kernel**. The limit lives in the container's cgroup (`memory.max`), so read that. The JVM does so automatically; for Go, set
+`GOMEMLIMIT` from it. LXCFS can fake per-container `/proc` files.
+</Crux>

@@ -1,0 +1,12 @@
+---
+title: An atomic increment "locks" memory. Does it stop every other core while it runs?
+order: 4
+---
+
+Thousands of `atomic.AddInt64` calls per second on a 64-core machine.
+
+<Crux label="Answer">
+**No.** The core takes **one 64-byte cache line** in exclusive (M/E) state and holds it for the read-modify-write,
+delaying other cores' requests for that line only. Every other line, and every other core, keeps working. Only an
+operand split across two lines falls back to a bus lock.
+</Crux>

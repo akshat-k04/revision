@@ -1,0 +1,11 @@
+---
+title: transfer(a, b) locks a then b. Under load the service freezes. What happened, and what's the fix?
+order: 1
+---
+
+One request transfers A→B while another transfers B→A.
+
+<Crux label="Answer">
+**Circular wait:** the first holds A and waits for B; the second holds B and waits for A — a deadlock. Impose a
+**global lock order**: always lock the lower account ID first, whichever direction the transfer goes.
+</Crux>

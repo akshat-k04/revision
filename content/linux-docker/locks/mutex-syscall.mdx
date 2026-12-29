@@ -1,0 +1,11 @@
+---
+title: Does locking a mutex always cost a system call?
+order: 2
+---
+
+A hot path takes and releases a lock millions of times per second.
+
+<Crux label="Answer">
+**No.** A Linux mutex is a **futex**: the uncontended lock and unlock are one atomic CAS/exchange in user space (~20 ns).
+The `futex` system call happens only on contention — to sleep a waiter or wake one.
+</Crux>

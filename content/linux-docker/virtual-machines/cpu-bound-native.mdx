@@ -1,0 +1,12 @@
+---
+title: A CPU-heavy job runs at nearly native speed in a VM, but a disk-heavy one is much slower. Why?
+order: 2
+---
+
+Same VM, same host.
+
+<Crux label="Answer">
+Guest code runs **directly on the CPU** in guest mode; only certain events cause a **VM exit**. Pure computation
+almost never exits. I/O through **emulated** devices exits on every register access (~1 µs each). Paravirtual
+**virtio** drivers batch requests in shared rings and close most of the gap.
+</Crux>

@@ -1,0 +1,162 @@
+---
+title: 9. Files and the I/O Path
+slug: files
+part: run
+order: 9
+itemsLabel: Questions
+oneLiner: "One kernel layer, the VFS, turns a path into an open file. Writes land in the page cache and reach the disk later — durable only after fsync — and permissions decide who may do any of it."
+---
+
+Page 0 showed how a file sits on disk as an inode plus data blocks ([page 0](/linux-docker/code-on-disk)). This page
+follows a running process's `open`, `read` and `write` calls from the system call ([page 5](/linux-docker/interrupts))
+down to the device, and covers who is allowed to make them.
+
+## The VFS
+
+Every file system call first reaches the **VFS** (virtual file system), which hides whether the bytes live on ext4,
+XFS, a network share or nowhere at all. Every file system implements four objects:
+
+| Object | Represents | Lives |
+| --- | --- | --- |
+| **Superblock** | one mounted file system | on disk + in memory |
+| **Inode** | one file: metadata + where its data is | on disk + inode cache |
+| **Dentry** | one name in one directory → an inode | dentry cache (memory only) |
+| **File** | one *open* of a file: offset, mode, flags | memory only, referenced by fds |
+
+A call goes: fd → **file** → **inode** → the file system's code (ext4, XFS…) → block layer → device.
+
+## open: from a path to a file descriptor
+
+Path lookup walks the directories one name at a time, exactly as on [page 0](/linux-docker/code-on-disk), with two
+additions:
+
+- **Dentry cache.** Every (directory, name) → inode result — including "this name doesn't exist" — is cached in
+  memory, so repeated lookups never touch the disk.
+- **Mount points.** Crossing into a directory where another file system is mounted switches to that file system's
+  root inode.
+
+At each directory the kernel checks **search (x)** permission; at the end it checks the requested access on the final
+inode, creates a **file** object (offset 0), and installs a pointer to it in the lowest free slot of the process's fd
+table. The fd table, sharing across `fork` and reference counts: [networking page 1](/networking/kernel-sockets).
+
+| Failure | Error |
+| --- | --- |
+| a component doesn't exist | `ENOENT` |
+| no search permission on a directory, or no read/write permission on the file | `EACCES` |
+| process at its fd limit | `EMFILE` ("too many open files") |
+
+## Links, deleting an open file, rename
+
+- **Hard link:** a second directory entry for the **same inode**; link count becomes 2 and neither name is "the
+  original". Same file system only; not for directories.
+- **Symbolic link:** its own inode whose content is a **path**, followed during lookup. Can cross file systems; can
+  dangle.
+- **`rm` = `unlink`:** removes one directory entry and decrements the link count. The inode and its blocks are freed
+  only when **link count = 0 and no process has it open**. Deleting a log file a process still writes to frees
+  nothing until that process closes it.
+- **Rename** within one file system replaces one directory entry in a single atomic step. Write a temp file, `fsync`
+  it, rename it over the target: readers see the old file or the new one, never half.
+
+## read and write: through the page cache
+
+All ordinary file I/O goes through the **page cache** — file pages kept in RAM ([page 3](/linux-docker/virtual-memory)).
+
+- **read:** page in cache → copy into your buffer. Miss → the kernel reads it from the device first, plus the next
+  pages if access looks sequential (**readahead**). The thread sleeps meanwhile ([page 10](/linux-docker/io-models)).
+
+<Flow title="write(fd, data) to a regular file">
+  <Step actor="Kernel" title="Copy the bytes into page-cache pages, mark them dirty, return">
+    <strong>The call returns here</strong> — the data is in RAM only.
+  </Step>
+  <Step actor="Writeback threads" title="Later (~30 s, or when dirty memory passes a threshold): allocate blocks, submit writes">
+    Writers that produce dirty pages faster than the disk absorbs them are throttled.
+  </Step>
+  <Step actor="Block layer" title="Merge and order requests per device, send to the driver">
+  </Step>
+  <Step actor="Device" title="Acknowledges — possibly while the data sits in its own volatile write cache">
+    <Breaks>Power loss now: the device cache is lost unless the kernel asked it to flush.</Breaks>
+  </Step>
+</Flow>
+
+## Durability: fsync
+
+| Call | Guarantees on return |
+| --- | --- |
+| `write` | in the page cache; lost on crash |
+| `fdatasync(fd)` | the file's data plus metadata needed to read it (size) on stable storage — includes a device cache flush |
+| `fsync(fd)` | data + all inode metadata on stable storage |
+| `fsync` on the **directory** | a newly created or renamed **name** is durable |
+| `O_DSYNC` / `O_SYNC` | every write behaves as write + fdatasync / fsync |
+| `O_DIRECT` | bypass the page cache; the application caches itself (databases) |
+
+**Durable** means it survives power loss — only after `fsync` returns. A database commit is "append to the log +
+fsync", so fsync latency (~0.1 ms on NVMe, several ms on network disks) is the floor on commit latency. If `fsync`
+fails, the dirty pages may already be dropped: the safe reaction is to crash and recover from the log.
+
+## Journaling
+
+Creating a file updates several on-disk structures — bitmap, inode, directory block. A crash between those writes
+leaves them inconsistent. A **journal** fixes it: the file system writes the whole change to a log area, commits it,
+then applies it in place. After a crash it replays committed entries and discards incomplete ones — seconds instead
+of a full disk scan.
+
+ext4's default **ordered** mode journals only metadata, but writes a file's data blocks before committing the
+metadata that points to them — after a crash a file never points at garbage, though recent data can be missing.
+Copy-on-write file systems (Btrfs, ZFS) never overwrite in place and need no separate journal.
+
+## The block layer
+
+Below the file system, devices are **block devices** read and written in blocks. The block layer keeps request
+queues per device; the **I/O scheduler** merges adjacent requests and orders them. NVMe drives have deep hardware
+queues, so Linux usually uses `none` there; `mq-deadline` and `bfq` help slower and rotating disks. When the request
+completes, the device raises an interrupt and the sleeping thread is woken ([page 5](/linux-docker/interrupts)).
+
+## Permissions
+
+Every process runs with a **uid** and **gid** (plus supplementary groups); every inode has an owner uid, a gid and
+**mode bits** — three triplets of read (4), write (2), execute (1) for owner, group and others. `rwxr-x---` = 750.
+
+| Bit | On a file | On a directory |
+| --- | --- | --- |
+| **r** | read content | list names |
+| **w** | modify content | create, delete, rename entries — regardless of the files' own bits |
+| **x** | execute | **search**: use it in a path |
+
+The kernel checks **one** triplet: owner if uids match, else group if any gid matches, else others. **umask** strips
+bits from new files (022 → files 644, directories 755).
+
+| Special bit | Effect |
+| --- | --- |
+| **setuid** on an executable | runs with the **file owner's** uid (`passwd` runs as root to edit `/etc/shadow`) |
+| **setgid** on a directory | new files inherit the directory's group |
+| **sticky** on a directory | only a file's owner may delete it (`/tmp`) |
+
+## Root and capabilities
+
+uid 0 bypasses permission checks, but Linux splits root's power into about 40 **capabilities**, each grantable alone:
+
+| Capability | Allows |
+| --- | --- |
+| `CAP_NET_BIND_SERVICE` | bind ports below 1024 |
+| `CAP_NET_ADMIN` | configure interfaces, routes, iptables |
+| `CAP_SYS_ADMIN` | mount, namespaces and much more — "the new root" |
+| `CAP_CHOWN`, `CAP_DAC_OVERRIDE` | change owners; ignore permission bits |
+| `CAP_KILL` | signal any process |
+| `CAP_SYS_PTRACE` | trace and inspect other processes |
+
+A web server can get `CAP_NET_BIND_SERVICE` instead of running as root. Docker starts containers as root but drops
+most capabilities ([page 12](/linux-docker/namespaces)).
+
+## Everything is a file
+
+The same VFS calls reach things that aren't stored anywhere:
+
+| Path | Backed by | Example |
+| --- | --- | --- |
+| `/dev` | device drivers | `/dev/null`, `/dev/urandom`, `/dev/nvme0n1` (the raw disk) |
+| `/proc` | the kernel, generated on read | `/proc/<pid>/status`, `/proc/meminfo`, `/proc/sys/...` tunables |
+| `/sys` | the kernel's device and driver model | `/sys/fs/cgroup` — cgroup limits are files ([page 13](/linux-docker/cgroups)) |
+| `tmpfs` (`/tmp`, `/dev/shm`) | page cache only, no disk | fast scratch space that counts as memory |
+
+Every one of these calls can make the thread wait — for the device, for the network, for a pipe. How a program
+waits on many of them at once is [page 10](/linux-docker/io-models).

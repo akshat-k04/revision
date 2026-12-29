@@ -1,0 +1,233 @@
+---
+title: 6. Sharing One Core — Scheduling
+slug: scheduling
+part: run
+order: 6
+itemsLabel: Questions
+oneLiner: "The timer interrupt takes the core back; the scheduler decides who gets it next. Textbook algorithms trade waiting time against fairness — Linux settles it with virtual runtime, and Go adds its own scheduler on top."
+---
+
+[Page 5](/linux-docker/interrupts) showed how the kernel gets the core back — a timer interrupt or a blocking system
+call. This page is the decision it makes at that moment: **which ready task runs next, and for how long?**
+
+## One core, many ready processes
+
+A core runs exactly one instruction stream at a time. With 300 processes alive, most are **waiting** (sleeping on
+I/O or a timer — they cost no CPU), and a few are **ready**. The kernel keeps the ready ones in a **ready queue**
+(Linux: a **run queue** per core).
+
+| Piece | Job |
+| --- | --- |
+| **Ready queue / run queue** | tasks in state R that want the core ([page 2](/linux-docker/processes)) |
+| **Scheduler** (short-term scheduler) | picks the next task from the ready queue — runs on every timer tick, block, wake-up and exit |
+| **Dispatcher** | performs the switch: save the old task's registers, load the new one's, switch page tables if it's another process, return to user mode ([page 5](/linux-docker/interrupts)) |
+| **Long-term scheduler** (textbook) | decides which jobs are admitted into memory at all — batch systems; on Linux, effectively you and `systemd` |
+| **Medium-term scheduler** (textbook) | swaps whole processes out of memory and back ([page 3](/linux-docker/virtual-memory)) |
+
+**Dispatch latency** — the cost of one switch — is a few microseconds directly, plus cold caches and TLB afterwards.
+Every scheduling policy pays it on every switch, so switching too often wastes the core.
+
+## Preemptive vs non-preemptive
+
+| | Non-preemptive (cooperative) | Preemptive |
+| --- | --- | --- |
+| A running task leaves the core when | it blocks, yields or exits | that, **or** the scheduler takes it away on a timer interrupt or when a more urgent task wakes |
+| Risk | one `for {}` freezes everything | more switches, and shared data can be interrupted mid-update ([page 7](/linux-docker/locks)) |
+| Used by | early Windows/Mac OS, batch systems | every modern OS |
+
+## Measuring a schedule
+
+| Metric | Definition |
+| --- | --- |
+| **Arrival time** | when the task became ready |
+| **Burst time** | CPU time it needs before it blocks or exits |
+| **Completion time** | when it finished |
+| **Turnaround** | completion − arrival |
+| **Waiting** | turnaround − burst: time spent ready but not running |
+| **Response** | first time on the core − arrival: what an interactive user feels |
+| **Throughput** | tasks finished per unit of time |
+
+No policy wins on all of them: short average waiting, quick response, fairness, and few switches pull in different
+directions.
+
+## The classic algorithms
+
+### FCFS — first come, first served
+
+A plain FIFO queue, non-preemptive. Simple and fair in order, but a long job at the front makes every short job
+behind it wait — the **convoy effect** (one CPU-heavy task holding the core while I/O-bound tasks pile up, leaving the
+disks idle).
+
+### SJF — shortest job first
+
+When the core frees up, run the ready task with the **shortest next burst**. Provably gives the **minimum average
+waiting time** for a fixed set of jobs. Two problems:
+
+- **Burst lengths aren't known.** They're predicted from history by **exponential averaging**:
+  τ<sub>n+1</sub> = α·t<sub>n</sub> + (1 − α)·τ<sub>n</sub> — the next guess blends the last actual burst t with the
+  last guess τ (α ≈ 0.5).
+- **Long jobs can starve** while short ones keep arriving.
+
+### SRTF — shortest remaining time first
+
+Preemptive SJF: when a new task arrives with a burst shorter than what the running task has **left**, it takes the
+core at once. Lower average waiting still, more switches, same starvation risk.
+
+### Priority scheduling
+
+Each task has a priority (here: lower number = more important); the highest-priority ready task runs, preemptively or
+not. SJF is the special case priority = predicted burst.
+
+- **Starvation:** a low-priority task may never run.
+- **Aging** fixes it: raise a task's priority the longer it waits, until it wins.
+- **Priority inversion:** a high-priority task waits on a lock held by a low-priority one, which a medium-priority
+  task keeps preempting ([page 7](/linux-docker/locks)); fixed by temporarily lending the lock holder the waiter's
+  priority (priority inheritance).
+
+### Round robin
+
+FCFS plus a **time quantum** q: a task runs for at most q, then goes to the back of the queue. Each of n ready tasks
+waits at most (n − 1)·q for its next turn — good response time.
+
+| Quantum | Effect |
+| --- | --- |
+| very large | becomes FCFS |
+| very small | constant switching; the dispatch cost eats the core |
+| sensible | larger than most bursts (most tasks block before it expires) and ≫ switch cost — typically 1–100 ms |
+
+### Multilevel queue (MLQ)
+
+Separate ready queues per class — e.g. system, interactive, batch — each with its own algorithm (RR for interactive,
+FCFS for batch), and a fixed priority between queues. A task stays in its queue forever; lower queues can starve.
+
+### Multilevel feedback queue (MLFQ)
+
+Queues of decreasing priority and increasing quantum, and tasks **move** between them based on behaviour:
+
+1. A new task starts in the top queue (short quantum).
+2. A task that **uses its whole quantum** is CPU-bound → move it down one queue.
+3. A task that blocks before its quantum ends stays (it's interactive/I/O-bound).
+4. Always run the highest non-empty queue; RR within a queue.
+5. **Periodically boost** every task back to the top — prevents starvation and lets a task that changed behaviour
+   climb back.
+
+MLFQ learns burst lengths without being told them: interactive tasks float up and get fast response, batch jobs sink
+and get long slices. Most real schedulers descend from it.
+
+## Worked example
+
+Four tasks (the demo below starts with them):
+
+| Task | Arrival | Burst | Priority |
+| --- | --- | --- | --- |
+| P1 | 0 | 8 | 3 |
+| P2 | 1 | 4 | 1 |
+| P3 | 2 | 9 | 4 |
+| P4 | 3 | 5 | 2 |
+
+| Algorithm | Order on the core | Average waiting | Average turnaround |
+| --- | --- | --- | --- |
+| **FCFS** | P1 0–8 · P2 8–12 · P3 12–21 · P4 21–26 | (0 + 7 + 10 + 18) / 4 = **8.75** | 15.25 |
+| **SJF** | P1 0–8 · P2 8–12 · P4 12–17 · P3 17–26 | (0 + 7 + 9 + 15) / 4 = **7.75** | 14.25 |
+| **SRTF** | P1 0–1 · P2 1–5 · P4 5–10 · P1 10–17 · P3 17–26 | (9 + 0 + 2 + 15) / 4 = **6.5** | 13.0 |
+
+SJF can't help P1: it's alone at time 0, and non-preemptive SJF can't take the core back when P2 arrives. SRTF can — P2
+preempts P1 at time 1 — so waiting drops again, at the price of one more switch. (Non-preemptive priority gives the
+same order as SJF here, because P2 and P4 are also the most important.)
+
+Edit the tasks, switch algorithms, and watch the Gantt chart and averages. Try round robin with quantum 1 and then 10,
+and give P3 a long burst under SJF to see the long job pushed back.
+
+<SchedulerDemo />
+
+## Threads: what the scheduler actually schedules
+
+A process from [page 2](/linux-docker/processes) runs as one or more **threads**, and the scheduler hands cores to
+threads, not processes.
+
+| Shared by all threads of a process | Private to each thread |
+| --- | --- |
+| address space: code, heap, globals, mapped files | its **stack** |
+| fd table, current directory, signal handlers, credentials | registers, program counter, signal mask, thread ID |
+
+In Linux both processes and threads are **tasks** (`task_struct`), created by one call, `clone`. Its flags decide what
+is shared instead of copied: `CLONE_VM` (address space), `CLONE_FILES` (fd table), `CLONE_SIGHAND`, `CLONE_THREAD`.
+`fork` is clone sharing nothing; `pthread_create` is clone sharing everything; `CLONE_NEW*` flags create namespaces
+instead — how containers start ([page 12](/linux-docker/namespaces)).
+
+- Switching between two threads of one process skips the page-table switch — cheaper than a process switch.
+- Threads share memory at memory speed — and need locks to do it safely ([page 7](/linux-docker/locks)).
+- One thread's crash (SIGSEGV) kills the whole process.
+- **Voluntary** switches (the thread blocked) are normal for I/O work; many **involuntary** ones (preempted while
+  still wanting the core) mean CPU contention.
+
+## What Linux actually does
+
+Linux's normal scheduler — **CFS** (Completely Fair Scheduler), replaced in kernel 6.6 by **EEVDF** on the same
+foundation — is neither SJF nor round robin. It tracks each task's **virtual runtime**: CPU time used, divided by its
+weight.
+
+1. Run the runnable task with the **smallest virtual runtime** — the one that has had least.
+2. While it runs, its virtual runtime grows.
+3. When another task is owed the core by enough (its slice — a few ms, shrinking as more tasks compete — is up),
+   preempt at the next timer tick.
+4. A task that slept wakes with a low virtual runtime, so it runs soon: interactive and I/O-bound tasks get quick
+   response without being labelled — the same effect MLFQ aims for.
+5. EEVDF adds a **virtual deadline** per task: among tasks owed CPU, run the earliest deadline, so a task asking for
+   short slices gets better latency.
+
+| Knob | Effect |
+| --- | --- |
+| **nice** −20 … +19 | weight: each step ≈ 1.25×. Two busy tasks at nice 0 and 5 split a core ≈ 75 / 25. A lone task at +19 still gets the whole core |
+| **Real-time classes** `SCHED_FIFO`, `SCHED_RR` | strict priorities 1–99, always ahead of normal tasks — textbook priority scheduling (RR adds a quantum). A runaway real-time task can starve a core |
+| **cgroup CPU weight / quota** | per-container share and hard caps on top ([page 13](/linux-docker/cgroups)) |
+
+## Many cores
+
+- **Per-core run queues:** no global lock on every decision.
+- **Load balancing:** periodically, and whenever a core goes idle, tasks are pulled from busy queues — preferring to
+  leave a task where its cache is warm unless the imbalance is worth a **migration** (cold L1/L2 on the new core).
+- **CPU affinity:** a task can be pinned to a set of cores (`sched_setaffinity`); containers get it via the cpuset
+  cgroup. Used for latency-critical work and NIC interrupt handling.
+
+### Load average
+
+The three numbers (1, 5, 15 min) are decaying averages of tasks in **R plus D**. On 4 cores, load 4 = fully busy, no
+queue; load 8 = on average 4 tasks waiting. Because **D** (uninterruptible disk/NFS wait) counts, load can be 100 with
+idle CPUs — check I/O wait before blaming the CPU.
+
+## Go: a scheduler on top of the scheduler
+
+Go runs its own lightweight **goroutines** on a few OS threads — an M:N scheduler in user space.
+
+| Piece | Is |
+| --- | --- |
+| **G** | a goroutine: function, small growable stack (a few KB), saved registers |
+| **M** | an OS thread — a kernel task the kernel schedules as above |
+| **P** | a "processor": a local run queue of Gs plus the right to run Go code; **GOMAXPROCS** of them |
+
+<Flow title="How the Go runtime runs goroutines">
+  <Step actor="Runtime" title="Each M holds a P and runs Gs from that P's local queue">
+    Empty queue → take from the global queue, or steal half of another P's queue.
+  </Step>
+  <Step actor="G" title="Blocks on a channel, mutex or time.Sleep">
+    The runtime parks the G and runs another on the same M — no kernel switch, ~100 ns.
+  </Step>
+  <Step actor="G" title="Reads a socket with no data">
+    The fd goes to the <strong>netpoller</strong> (epoll, <a href="/linux-docker/io-models">page 10</a>); the G is parked and resumed when the socket is ready.
+  </Step>
+  <Step actor="G" title="Enters a blocking system call (file read, cgo)">
+    The M blocks in the kernel; its P is handed to another M so Go code keeps running.
+  </Step>
+  <Step actor="Runtime" title="A G runs longer than 10 ms">
+    Preempted with a signal — Go's own time quantum, so a busy loop can't starve the others.
+  </Step>
+</Flow>
+
+**GOMAXPROCS in containers:** it defaults to the cores the runtime sees. Before Go 1.25 that was the **host's** count,
+so a container capped at 2 CPUs on a 64-core node ran 64 Ps, burned its quota early in each period and was throttled
+([page 13](/linux-docker/cgroups)). Go 1.25+ reads the cgroup limit; older versions need GOMAXPROCS set (or
+`automaxprocs`).
+
+Preemption means a thread can be stopped between any two instructions — even halfway through updating shared data.
+Keeping that safe is [page 7](/linux-docker/locks).

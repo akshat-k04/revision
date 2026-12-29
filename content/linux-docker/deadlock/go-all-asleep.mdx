@@ -1,0 +1,12 @@
+---
+title: Go crashed with "all goroutines are asleep - deadlock!". Why doesn't it catch every deadlock?
+order: 3
+---
+
+A different service hangs forever with two goroutines stuck, and Go says nothing.
+
+<Crux label="Answer">
+The runtime only notices when **every** goroutine is blocked — nothing could ever wake any of them. If even one
+goroutine is still runnable (an HTTP server waiting on the network, a ticker), a cycle between two others looks like
+ordinary waiting. Use lock ordering, timeouts and goroutine dumps (`SIGQUIT`, pprof).
+</Crux>

@@ -1,0 +1,12 @@
+---
+title: Docker on a Mac — where does the container's kernel come from?
+order: 3
+---
+
+macOS's kernel isn't Linux, yet `docker run ubuntu` works.
+
+<Crux label="Answer">
+Docker Desktop runs a small **Linux VM**; the engine and every container live inside it, sharing that VM's kernel.
+The Mac CLI talks to the engine over a socket, and ports and folders are forwarded across the VM boundary — which is
+why bind mounts are slower on a Mac.
+</Crux>

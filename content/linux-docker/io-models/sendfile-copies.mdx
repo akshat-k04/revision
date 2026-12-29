@@ -1,0 +1,12 @@
+---
+title: How does Kafka send log data to consumers without copying it through the JVM?
+order: 4
+---
+
+Brokers serve gigabytes per second from disk to sockets with little CPU.
+
+<Crux label="Answer">
+**`sendfile`**: the kernel sends straight from the page cache to the socket. The naive `read` + `write` does two CPU
+copies (page cache → user buffer → socket buffer) and two syscalls; `sendfile` does one syscall and, with NIC
+scatter-gather, zero CPU copies. Hot data never leaves the page cache.
+</Crux>

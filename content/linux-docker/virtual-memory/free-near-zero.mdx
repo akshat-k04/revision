@@ -1,0 +1,11 @@
+---
+title: A server shows almost no "free" memory. Is it about to run out?
+order: 3
+---
+
+Usually not.
+
+<Crux label="Answer">
+Idle RAM is filled with the **page cache**, which is dropped instantly when a process needs memory. Watch
+**available** (free + reclaimable cache) and the major-fault / swap-in rate, not "free".
+</Crux>

@@ -1,0 +1,12 @@
+---
+title: In Go, `p := &User{}` — is that object on the stack or the heap?
+order: 4
+---
+
+There's no `new` or `malloc` in sight.
+
+<Crux label="Answer">
+The compiler decides by **escape analysis**. If `p` never outlives the function, the object goes on the goroutine's
+stack — free to allocate and free. If it's returned, stored somewhere long-lived or captured by a goroutine, it
+"escapes" to the heap and the GC frees it later. `go build -gcflags=-m` prints the decisions.
+</Crux>

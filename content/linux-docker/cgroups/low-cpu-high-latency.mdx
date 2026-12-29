@@ -1,0 +1,12 @@
+---
+title: The service uses 30% of its CPU limit on average, yet p99 latency is terrible. Why?
+order: 2
+---
+
+Plenty of headroom on the dashboard.
+
+<Crux label="Answer">
+**CFS throttling.** The quota is CPU time per 100 ms period summed over all threads; a burst of many threads spends it
+in a few ms and the whole group waits for the next period. Averages hide it; `cpu.stat` `nr_throttled` shows it. Fix:
+right-size `GOMAXPROCS`/thread pools, raise or remove the CPU limit.
+</Crux>

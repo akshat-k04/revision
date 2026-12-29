@@ -1,0 +1,11 @@
+---
+title: Why can a container reach "db" by name on a compose network but not on the default bridge?
+order: 3
+---
+
+Same two containers; only the network differs.
+
+<Crux label="Answer">
+On user-defined networks dockerd runs an **embedded DNS server** at 127.0.0.11 that maps container and service names
+to their current IPs. The default `docker0` network has no such resolver, so names don't resolve there.
+</Crux>

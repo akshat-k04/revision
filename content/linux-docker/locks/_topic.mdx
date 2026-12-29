@@ -1,0 +1,242 @@
+---
+title: 7. Locks and Cache Lines
+slug: locks
+part: run
+order: 7
+itemsLabel: Questions
+oneLiner: "x++ is three instructions, and every core has its own cache. A lock works because the CPU can make one read-modify-write on one 64-byte cache line indivisible — everything else is built on that."
+---
+
+The scheduler ([page 6](/linux-docker/scheduling)) runs threads of one process at the same time on different cores, or
+interleaved on one core, and they all share the same memory. This page is what keeps them from corrupting it.
+
+## A race at the instruction level
+
+`counter++` compiles to three instructions ([page 1](/linux-docker/compiling)):
+
+```text
+mov  rax, [counter]   ; load from memory into a register
+add  rax, 1           ; add, in the register
+mov  [counter], rax   ; store back
+```
+
+Two threads, `counter = 5`:
+
+| Time | Thread A | Thread B | `counter` in memory |
+| --- | --- | --- | --- |
+| 1 | load → 5 | | 5 |
+| 2 | | load → 5 | 5 |
+| 3 | add → 6 | add → 6 | 5 |
+| 4 | store 6 | | 6 |
+| 5 | | store 6 | **6** — one increment lost |
+
+It happens on two cores running truly in parallel, and on **one** core too: a timer interrupt ([page 5](/linux-docker/interrupts))
+can switch threads between A's load and A's store. A **race condition** is any outcome that depends on this timing.
+
+The instructions touching shared data form a **critical section**. A correct solution needs:
+
+| Requirement | Meaning |
+| --- | --- |
+| **Mutual exclusion** | at most one thread inside the critical section |
+| **Progress** | if nobody is inside, one of the threads that want in gets in — no deciding forever |
+| **Bounded waiting** | a waiting thread gets in after a bounded number of others — no starvation |
+
+## Software-only attempts
+
+**A boolean flag fails.** `while locked {}; locked = true` is itself load → test → store: two threads can both see
+`false` and both enter. Checking and setting must be one indivisible step.
+
+**Peterson's solution** (two threads) works with ordinary loads and stores:
+
+```go
+// thread i (0 or 1); j = 1 - i
+flag[i] = true   // I want to enter
+turn = j         // but you go first if you also want to
+for flag[j] && turn == j { } // wait while you want in and it's your turn
+// critical section
+flag[i] = false
+```
+
+It satisfies all three requirements — **assuming every core sees loads and stores in program order**. Real CPUs don't
+guarantee that: x86 lets a load move ahead of an earlier store (`flag[i] = true` may not be visible to the other core
+when this core reads `flag[j]`), and ARM reorders far more. Both threads can enter. Peterson's is correct theory and
+broken practice without memory barriers — which is why real locks come from the hardware.
+
+## The hardware: cache lines and coherence
+
+Each core reads and writes through its own L1 and L2 caches ([page 1](/linux-docker/compiling)). Memory moves between
+RAM and caches, and between caches, in fixed blocks: **cache lines of 64 bytes**. Reading one `int64` brings its whole
+64-byte line into the core's L1.
+
+With many cores, the same line can sit in several caches. A **coherence protocol** keeps them consistent. In **MESI**
+each core's copy of a line is in one of four states:
+
+| State | Meaning | This core may |
+| --- | --- | --- |
+| **M**odified | only copy, changed, RAM is stale | read and write freely |
+| **E**xclusive | only copy, same as RAM | read; write (silently becomes M) |
+| **S**hared | other cores may hold copies too | read only |
+| **I**nvalid | not valid | nothing — must fetch the line first |
+
+<Flow title="Core 1 writes a line that core 2 also has cached">
+  <Step actor="Core 1" title="Line is in S state: may not write yet; broadcast &quot;invalidate this line&quot;">
+  </Step>
+  <Step actor="Core 2" title="Mark its copy I, acknowledge">
+  </Step>
+  <Step actor="Core 1" title="Line is now M: write it">
+  </Step>
+  <Step actor="Core 2" title="Later reads the variable: miss → fetches the line from core 1's cache; both end in S">
+  </Step>
+</Flow>
+
+**Rule that follows:** only one core at a time can hold a line in a writable state (M or E). Coherence makes each single
+load and store consistent — but it does not make load-add-store one step: between them, another core can take the line
+away.
+
+## Atomic instructions: holding one line through a read-modify-write
+
+The CPU offers instructions that read, modify and write a memory location **as one indivisible step**:
+
+| Operation | x86-64 | ARM64 | Does |
+| --- | --- | --- | --- |
+| Atomic add | `lock xadd` | `ldadd` (v8.1) | add, return the old value |
+| Test-and-set / exchange | `xchg` | `swp` | write a value, return the old one |
+| **Compare-and-swap (CAS)** | `lock cmpxchg` | `cas` | if `*addr == expected` then `*addr = new`; report success |
+| Load-linked / store-conditional | — | `ldxr` / `stxr` | store succeeds only if nobody touched the line since the load |
+
+**How `lock` actually works today:**
+
+1. The core fetches the line in **E/M state** — every other copy is invalidated.
+2. It **holds** the line: requests from other cores for that line are delayed until the instruction finishes.
+3. Read, modify, write happen inside the core's own cache, then the line is released.
+
+So an atomic **locks one 64-byte cache line for a few dozen cycles** — not the bus, not RAM, not other lines. Other
+cores keep running on everything else. (Old CPUs did assert a bus lock that stalled the whole machine; modern ones still
+do if an atomic operand **straddles two cache lines** — a *split lock*, which Linux can detect and penalise.)
+
+ARM's `ldxr`/`stxr` reach the same result differently: `ldxr` marks the line in an *exclusive monitor*; if any other core
+writes the line before `stxr`, the store fails and the code loops to retry.
+
+`atomic.AddInt64(&counter, 1)` is exactly one such instruction — the race table above can't happen.
+
+## Spinlocks: a lock out of one atomic
+
+```go
+// 0 = free, 1 = held
+for !CompareAndSwap(&lock, 0, 1) { } // try to change 0 → 1 until it works
+// critical section
+Store(&lock, 0)                       // release
+```
+
+**Cache-line ping-pong:** while the lock is held, every waiting core keeps issuing CAS — each one demands the line in
+M state, invalidating everyone else. The line bounces between cores, flooding the interconnect and slowing the holder
+too.
+
+**Test-and-test-and-set** fixes most of it: spin with a **plain load** (the line sits in S state in every waiter's
+cache; spinning on it costs no traffic), and try the CAS only when the load sees 0. Release then causes one
+invalidation and one burst of attempts.
+
+## False sharing
+
+Two **unrelated** variables in the same 64-byte line, written by different cores: each write invalidates the line in
+the other core, so it ping-pongs exactly as if they shared a variable — 10× slowdowns with no logical sharing at all.
+Per-thread counters in one array are the classic case. Fix: pad each hot per-thread field to its own 64-byte line.
+
+## Memory ordering and barriers
+
+Compilers and CPUs **reorder** loads and stores whenever a single thread can't tell the difference. Another thread can:
+it may see `ready = true` before the `data` that `ready` was meant to announce. Atomics and locks carry ordering:
+
+| Ordering | Guarantee |
+| --- | --- |
+| **Acquire** (taking a lock) | no later load/store moves **before** it |
+| **Release** (releasing a lock) | no earlier load/store moves **after** it |
+| **Sequentially consistent** | one global order of all such operations |
+| **Barrier/fence** (`mfence`, `dmb`) | an explicit wall for reordering |
+
+Code that only touches shared data under a lock never has to think about this — lock and unlock are the barriers.
+x86 reorders little, ARM much more, so racy code that "works" on x86 breaks on ARM servers.
+
+## Mutex: spin briefly, then sleep
+
+A spinlock wastes a whole core while waiting, and if the holder is preempted, waiters spin for its entire time slice.
+A **mutex** puts the waiter to **sleep** so the scheduler runs something else. In Linux the mutex is a **futex** (fast
+user-space mutex): an ordinary integer, plus a kernel wait queue that exists only while someone waits.
+
+<Flow title="futex lock/unlock (0 = free, 1 = locked, 2 = locked with waiters)">
+  <Step actor="Thread A" title="CAS 0 → 1 succeeds: lock taken">
+    <strong>No system call.</strong> The uncontended path is one atomic instruction, ~20 ns.
+  </Step>
+  <Step actor="Thread B" title="CAS fails (value is 1); spin a few times, then set the value to 2">
+  </Step>
+  <Step actor="Thread B" title="futex(addr, FUTEX_WAIT, 2): the kernel sleeps B on the queue for addr — only if the value is still 2">
+    That re-check inside the kernel closes the race where A unlocks just before B sleeps
+    (<a href="/linux-docker/interrupts">system calls, page 5</a>).
+  </Step>
+  <Step actor="Thread A" title="Unlock: atomic exchange to 0; old value 2 → futex(addr, FUTEX_WAKE, 1)">
+    Old value 1 means nobody waited: unlock costs no system call either.
+  </Step>
+  <Step actor="Kernel" title="Wake B (Running ← Ready); B retries the CAS">
+  </Step>
+</Flow>
+
+| | Spinlock | Mutex (futex) |
+| --- | --- | --- |
+| Waiting costs | a busy core | two context switches (~µs) |
+| Use when | hold time shorter than a context switch, holder can't be preempted | everything else |
+| Found in | the kernel (with preemption or interrupts off) | user space: pthreads, Go, Java |
+
+## Semaphores and condition variables
+
+A **semaphore** (Dijkstra) is an integer with two atomic operations:
+
+- **wait** (P, `down`): if the value is > 0, decrement and continue; otherwise sleep until it is.
+- **signal** (V, `up`): increment; wake one sleeper.
+
+A **binary** semaphore (0/1) behaves like a lock; a **counting** semaphore initialised to N admits N holders — a pool
+of N connections.
+
+A **condition variable** lets a thread sleep until some condition on shared data becomes true:
+
+- `wait(cv, mutex)` **atomically** releases the mutex and sleeps; on wake-up it re-acquires the mutex.
+- `signal(cv)` wakes one waiter, `broadcast(cv)` wakes all.
+- Always wait in a loop — `for !condition { wait(cv, m) }` — because a wake-up only means "check again" (another
+  thread may have got there first, and spurious wake-ups are allowed).
+
+## The classic problems
+
+**Producer–consumer (bounded buffer of N slots):**
+
+```go
+empty := semaphore(N) // free slots
+full  := semaphore(0) // filled slots
+mu    := mutex
+
+producer: wait(empty); lock(mu); put(item); unlock(mu); signal(full)
+consumer: wait(full);  lock(mu); item = take(); unlock(mu); signal(empty)
+```
+
+The order matters: waiting on `empty` **while holding** `mu` would deadlock — the consumer could never get `mu` to free
+a slot.
+
+**Readers–writers:** any number of readers may read together; a writer needs exclusive access. The simple solution
+(first reader locks out writers, last reader lets them in) lets a steady stream of readers **starve** writers. Fair
+read-write locks stop admitting new readers once a writer is waiting — Go's `sync.RWMutex` does this.
+
+**Dining philosophers:** five philosophers, five forks, each needs both neighbouring forks. If everyone takes the left
+fork first, all hold one and wait for the right forever — a **deadlock**. Fixes: one philosopher takes right-then-left
+(breaks the circle), allow at most four at the table (a counting semaphore), or take both forks atomically. Why these
+work is [page 8](/linux-docker/deadlock).
+
+## Go on top of all this
+
+- **`sync/atomic`** — the CPU's atomic instructions directly.
+- **`sync.Mutex`** — CAS fast path in user space; on contention it spins briefly, then **parks the goroutine** in the
+  runtime (the OS thread runs other goroutines). After 1 ms of waiting it enters starvation mode and hands the lock to
+  the oldest waiter — bounded waiting.
+- **`sync.RWMutex`, `WaitGroup`, `Once`, `Cond`** — built on the runtime's semaphores.
+- **Channels** — a buffer, a mutex and queues of parked goroutines: a bounded buffer is the producer–consumer solution
+  above, packaged.
+- **`go test -race`** — instruments every memory access and reports unsynchronised conflicting accesses.
+
+Locks bring a new failure: threads waiting on each other forever. That's [page 8: deadlock](/linux-docker/deadlock).
