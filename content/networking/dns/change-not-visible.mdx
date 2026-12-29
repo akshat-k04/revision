@@ -1,0 +1,13 @@
+---
+title: You moved a service to a new IP an hour ago. Why is some traffic still hitting the old one?
+order: 1
+---
+
+You updated the A record. Most clients moved, but the old server still gets steady traffic.
+
+<Crux label="Answer">
+**Caches and open connections are still holding the old IP.** Resolvers and OS caches keep the old answer until the
+TTL expires, and runtimes like the JVM keep their own copy. The long tail is **pooled connections**: DNS is asked
+only when a connection opens. Lower the TTL in advance, keep the old server up until traffic drains, and cap
+connection lifetime.
+</Crux>

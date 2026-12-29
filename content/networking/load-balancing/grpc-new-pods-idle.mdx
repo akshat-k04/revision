@@ -1,0 +1,10 @@
+---
+title: You scaled from 3 pods to 10, but the 7 new pods get no traffic. Why?
+order: 2
+---
+
+A gRPC service sits behind a Kubernetes Service. You scale from 3 to 10 pods; the new ones stay idle.
+
+<Crux label="Answer">
+**An L4 balancer decides once per connection, and gRPC keeps one long-lived HTTP/2 connection per client.** Existing clients stay pinned to the old pods. Balance per request (headless Service + client-side balancing, or a mesh/L7 proxy), or cap connection age so clients reconnect.
+</Crux>

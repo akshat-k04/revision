@@ -1,0 +1,12 @@
+---
+title: Could you point your laptop at your domain's name server instead of 8.8.8.8?
+order: 2
+---
+
+Both are "DNS servers": the laptop uses 8.8.8.8, and the registrar lists `ns1.dns-host.net` for your domain.
+
+<Crux label="Answer">
+**Only your own names would work.** 8.8.8.8 is a **recursive resolver**: it walks the tree for any name and caches
+the results. `ns1.dns-host.net` is **authoritative**: it answers only for the zones it hosts and never walks the
+tree, so `google.com` fails.
+</Crux>

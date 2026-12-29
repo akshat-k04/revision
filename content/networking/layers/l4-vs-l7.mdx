@@ -1,0 +1,10 @@
+---
+title: What do "L4" and "L7" mean when people say L4 load balancer?
+order: 2
+---
+
+Two balancers sit in front of the same service: one L4, one L7. What can each see and do?
+
+<Crux label="Answer">
+The number is **how far up it reads**. **L4** sees IPs and ports, picks a backend once per **connection**, and works for any TCP protocol without decrypting. **L7** terminates the connection, parses HTTP, and can route by path, add headers, retry, and balance **per request**, at the cost of decrypting TLS and holding two connections per client. Behind L4, one long-lived HTTP/2 or gRPC connection stays on one backend forever.
+</Crux>

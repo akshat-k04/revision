@@ -1,0 +1,10 @@
+---
+title: If source IPs can be forged, why can't an attacker open a TCP connection pretending to be your office IP?
+order: 2
+---
+
+Your admin panel only accepts the office IP, and IP doesn't check source addresses.
+
+<Crux label="Answer">
+The attacker can **send** a forged SYN, but the SYN-ACK with the server's random sequence number goes to the **office**. Without that number it can't produce the final ACK, so the connection never opens. Anyone *on the path* or inside the office really has that IP, though — keep real authentication on top.
+</Crux>

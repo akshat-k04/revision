@@ -1,0 +1,10 @@
+---
+title: Behind a reverse proxy, every request seems to come from 127.0.0.1. How does the app learn the real client IP?
+order: 4
+---
+
+<Crux label="Answer">
+**The proxy opened its own TCP connection, so the socket's peer really is the proxy.** The proxy passes the original
+address in `X-Forwarded-For` (or the PROXY protocol, at L4). Trust that header only from your own proxy, because any
+client can send a fake one.
+</Crux>

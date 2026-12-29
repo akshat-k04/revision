@@ -1,0 +1,10 @@
+---
+title: Why not just put all servers' IPs in DNS and skip the load balancer?
+order: 3
+---
+
+Round-robin DNS spreads users across servers for free. What does a load balancer add?
+
+<Crux label="Answer">
+DNS decides **once per lookup and then loses control**: a dead server stays in caches for the TTL, it can't see load, every server needs a public IP, and it can't route or retry requests. A balancer reacts within one health-check interval. Use DNS **between regions**, a balancer fleet inside one.
+</Crux>

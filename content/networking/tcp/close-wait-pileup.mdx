@@ -1,0 +1,11 @@
+---
+title: Your server has thousands of sockets in CLOSE_WAIT. Whose bug is it?
+order: 4
+---
+
+The count grows all day, resets on restart, and ends in "too many open files".
+
+<Crux label="Answer">
+**Yours.** The peer sent FIN; the kernel waits for **your app** to close, with no timeout. Some path — usually an
+error or early return — never closes the socket or the HTTP response body. Close on every path (`defer`, `finally`).
+</Crux>

@@ -1,0 +1,10 @@
+---
+title: A certificate is public — anyone can download it. Why can't an attacker just present yours?
+order: 2
+---
+
+An attacker intercepts your connection to `bank.com` and replies with bank.com's real certificate. What stops it?
+
+<Crux label="Answer">
+The handshake also requires **CertificateVerify**: a signature over this connection's transcript (including its fresh key shares) made with the **private** key. The attacker doesn't have it, so it can't sign, and an old signature can't be replayed. The client aborts.
+</Crux>

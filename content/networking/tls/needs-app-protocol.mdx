@@ -1,0 +1,10 @@
+---
+title: Does setting up TLS need an application-layer protocol? Which protocol carries the handshake?
+order: 4
+---
+
+Before any HTTP is sent, client and server exchange certificates and keys. What carries those messages?
+
+<Crux label="Answer">
+**TLS itself.** Its handshake protocol runs directly over TCP, in TLS records of content type 22, before any application data. HTTP only starts afterwards, inside type-23 records; ALPN in the ClientHello picks which application protocol that will be. See [TLS is its own protocol](#tls-is-its-own-protocol).
+</Crux>

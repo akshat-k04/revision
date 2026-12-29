@@ -1,0 +1,12 @@
+---
+title: The first query after a quiet period fails with "connection reset". What killed the connection?
+order: 5
+---
+
+A pooled DB connection sits idle for minutes; the first query resets or hangs; a retry works.
+
+<Crux label="Answer">
+A NAT, firewall or load balancer on the path (or the database itself) **dropped the idle connection** after its
+timeout. TCP sends nothing when idle, so the pool handed out a dead socket. Fix: pool max idle time below the
+shortest timeout on the path, validation before use, one retry for idempotent queries.
+</Crux>

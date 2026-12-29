@@ -1,0 +1,193 @@
+---
+title: 3. The Local Network — Network Card, MAC, Wi-Fi
+slug: local-network
+part: journey
+order: 3
+itemsLabel: Questions
+oneLiner: "Before a packet can cross the internet it has to cross the room: the network card, MAC addresses, Wi-Fi, DHCP, switches and ARP."
+---
+
+[DNS](/networking/dns) gave the kernel the server's IP. But the kernel can only reach devices on its **own local
+network** (LAN): machines on the same Wi-Fi or switch, plus the router that leads out of it. Every request crosses
+**two networks**: the LAN, delivered by **MAC**, and the internet beyond the router, delivered by **IP**
+([next page](/networking/ip-routing)).
+
+## The network card
+
+The **NIC** (network interface card) turns bytes into signals on a cable or radio, and back. A laptop's Wi-Fi and
+Ethernet are two separate interfaces. Each interface has:
+
+- its own **MAC address**;
+- usually its own **IP address**, from DHCP;
+- its own transmit and receive rings in RAM, which the card fills and drains by DMA ([page 6](/networking/tcp)
+  shows the read/write path).
+
+The LAN moves only **frames**: data plus a small header saying which device on this link should take it. The header
+fields are on [page 5](/networking/layers).
+
+## MAC addresses
+
+A **MAC address** is 48 bits naming one **interface**, written `3c:22:fb:10:aa:01`.
+
+| Property | Detail |
+| --- | --- |
+| Per interface | Wi-Fi + Ethernet = two MACs; VMs and containers get virtual ones |
+| Assigned by the vendor | first 3 bytes = vendor, last 3 = serial, so it says nothing about **location** |
+| Can be overridden | phones and laptops use a **random MAC per Wi-Fi network** to avoid being tracked |
+| Local to one link | rewritten at every router; nobody beyond your LAN sees it |
+| Broadcast | `ff:ff:ff:ff:ff:ff`: every device on the LAN takes it |
+
+**Why both MAC and IP:** the link hardware delivers by MAC and knows nothing about IP. MACs can't be grouped by
+location, so a router would need one route per device. IPs are assigned per network, so one route such as
+`203.0.113.0/24` covers 256 machines.
+
+**Frame filtering.** On a shared medium (one Wi-Fi channel), every card receives every frame. It keeps a frame only
+if the destination is **its own MAC**, **broadcast**, or a **multicast** group it joined, and discards the rest in
+hardware. **Promiscuous mode** keeps everything; that's how capture tools see other devices' traffic.
+
+## Wi-Fi
+
+### One box, three jobs
+
+| Job | Does | Uses |
+| --- | --- | --- |
+| **Access point (AP)** | talks to wireless devices over radio, bridges them to the wired side | MAC (LAN) |
+| **Switch** | connects wired ports and the AP | MAC (LAN) |
+| **Router** | connects the LAN to the ISP; also runs NAT, the DHCP server, often a DNS forwarder | IP (between networks) |
+
+Wi-Fi and wired devices are on **one** LAN, because the AP and the switch join them. Offices split these jobs
+into separate boxes, but the jobs stay the same.
+
+### Joining
+
+<Flow title="A laptop joins a Wi-Fi network">
+  <Step actor="Laptop" title="Scan">
+    Each AP broadcasts a <strong>beacon</strong> about 10 times a second with its SSID and security settings.
+    <Breaks>An attacker's AP can broadcast the same SSID (an "evil twin"). The name proves nothing (<a href="/networking/security">security</a>).</Breaks>
+  </Step>
+  <Step actor="Laptop ↔ AP" title="Authenticate">
+    A formality in WPA2-Personal. WPA3-Personal runs a password-based key exchange (SAE) here.
+  </Step>
+  <Step actor="Laptop ↔ AP" title="Associate">
+    The AP records the laptop's MAC as reachable over its radio.
+    <Breaks>AP client limit or MAC filter: association fails.</Breaks>
+  </Step>
+  <Step actor="Laptop ↔ AP" title="Four-way handshake">
+    From the password-derived key and two random numbers, both sides derive a <strong>per-device session key</strong>.
+    The AP also hands out a shared <strong>group key</strong> for broadcasts.
+    <Breaks>Wrong password: keys don't match, the device is disconnected.</Breaks>
+  </Step>
+</Flow>
+
+The first frame the laptop then sends is a DHCP request.
+
+### Sending on a shared radio
+
+- **One transmitter at a time.** Each device listens, waits for silence plus a random back-off, then sends. More
+  devices means more waiting, which is why crowded Wi-Fi is slow even on a fast connection.
+- **Every frame is acknowledged** at the radio level and resent if no ack comes back. Losses are repaired in a few
+  milliseconds, before [TCP](/networking/tcp) notices, so weak Wi-Fi shows up as **jittery latency** rather than lost data.
+
+### Three addresses in a Wi-Fi frame
+
+The device a frame is sent to over the air (the AP) is often not the device it's meant for (the router), so a
+Wi-Fi frame carries three MACs:
+
+| Frame | Addr 1: receiver (over the air) | Addr 2: transmitter | Addr 3 |
+| --- | --- | --- | --- |
+| laptop → router | **AP** | laptop | final LAN destination: **router** |
+| router → laptop | **laptop** | **AP** | original sender: **router** |
+
+The AP rewrites the frame as an ordinary Ethernet frame (source laptop, destination router) and back again. That
+rewrite is what "the AP **bridges**" means.
+
+### How the AP delivers to the right device
+
+The AP keeps a table: **MAC → association + that device's keys**. When a frame arrives from the wired side:
+
+1. **Associated MAC**: transmit it over radio, addressed to that device and encrypted with **its** key.
+2. **Broadcast**: transmit it once, encrypted with the **group** key.
+3. **Unknown MAC**: not one of the AP's devices, so the switch side handles it.
+
+Every device hears the radio frame. Only the addressed card keeps it, and only that device can decrypt it.
+
+### What Wi-Fi encryption protects
+
+It protects only the radio hop, and only against outsiders:
+
+- **WPA2-Personal:** a device's key comes from the shared password plus numbers sent in clear during the handshake.
+  Anyone with the password who captures your handshake can derive your key. **WPA3** closes this.
+- **Open networks** send everything in clear unless they use "enhanced open".
+- **The AP and router** see all traffic decrypted.
+
+Treat the LAN as readable by others. Privacy comes from end-to-end encryption above it, [TLS](/networking/tls).
+
+## DHCP: getting an address
+
+A new device has no IP, subnet, gateway or DNS server. The router's **DHCP server** gives it all of them. The
+messages are broadcast, because the device has no IP to be addressed by.
+
+<Sequence title="DHCP: four messages" actors="New device, DHCP server">
+  <Msg from="New device" to="DHCP server">DISCOVER (broadcast, from 0.0.0.0): is there a DHCP server?</Msg>
+  <Msg from="DHCP server" to="New device" reply>OFFER: you can have 192.168.1.20</Msg>
+  <Msg from="New device" to="DHCP server">REQUEST (broadcast): I'll take 192.168.1.20</Msg>
+  <Msg from="DHCP server" to="New device" reply>ACK: yours for 24 h — mask /24, gateway 192.168.1.1, DNS 192.168.1.1</Msg>
+</Sequence>
+
+The REQUEST is broadcast so that any other servers that sent offers learn they weren't chosen. The ACK carries:
+
+- the **IP and subnet**, which decide which addresses are local ([page 4](/networking/ip-routing));
+- the **default gateway**;
+- the **DNS servers**.
+
+- **It's a lease**, renewed about halfway through. Servers use reserved or static addresses.
+- **Anyone can answer a broadcast.** A rogue DHCP server can name itself as gateway and DNS. Managed switches block
+  DHCP replies from ports that shouldn't send them (*DHCP snooping*).
+
+## Switches
+
+A switch keeps a **MAC table** (MAC → port) and learns it from traffic:
+
+1. A frame from MAC `A` arrives on port 3, so it records **`A` → port 3**.
+2. If the destination MAC is **known**, the frame goes out of that one port.
+3. If it's **unknown or broadcast**, the frame goes out of every other port (*flooding*). The reply teaches the
+   switch where that device is.
+
+Entries expire after a few minutes of silence. A switch never reads IPs. All devices that receive each other's
+broadcasts form one **broadcast domain**, which is one LAN. **VLANs** split one physical switch into several LANs.
+A device that sends frames from thousands of fake MACs can fill the table, and then everything floods; managed
+switches limit MACs per port.
+
+## ARP: from IP to MAC
+
+The routing decision gives an **IP**: the destination itself if it's local, otherwise the **gateway's** IP. The LAN
+delivers by MAC, so **ARP** looks it up with a broadcast:
+
+<Sequence title="ARP on the local network" actors="Laptop, Other hosts, Router">
+  <Msg from="Laptop" to="Router">broadcast: who has 192.168.1.1?</Msg>
+  <Event at="Other hosts">not mine — ignore</Event>
+  <Msg from="Router" to="Laptop" reply>192.168.1.1 is at a4:2b:b0:00:00:01</Msg>
+  <Msg from="Laptop" to="Laptop">cache the answer for a while</Msg>
+</Sequence>
+
+- **Cached for minutes**, so ARP runs once per neighbour, not once per packet. Packets waiting on an answer are held
+  briefly, then dropped, and the app sees "no route to host" or a timeout.
+- **Local only.** The laptop never ARPs for an internet server. It ARPs for the **router** and sends every
+  internet-bound frame to the router's MAC.
+- **Failover.** When a virtual IP moves to a standby, neighbours still have the old MAC cached. The standby
+  broadcasts a **gratuitous ARP** ("192.168.1.50 is now at my MAC") so they update. If that broadcast is lost, no
+  traffic arrives until the caches expire.
+- **No authentication.** Any device can claim any IP, which is ARP spoofing ([security](/networking/security)).
+
+## Where things go wrong
+
+| Where | Symptom | Protection |
+| --- | --- | --- |
+| Wi-Fi radio (weak signal, crowded channel) | jittery latency, slow throughput | better channel or placement; cables for servers |
+| DHCP fails | only a self-assigned 169.254.x.x address, nothing leaves | check the server and pool; reserved addresses |
+| Rogue DHCP or ARP spoofing | traffic quietly passes through an attacker | DHCP snooping, ARP inspection; TLS above |
+| Stale ARP after failover | traffic goes to the dead machine | gratuitous ARP on takeover |
+| Switch loop or flooded MAC table | the whole LAN floods or stops | loop protection, per-port MAC limits |
+
+Next, the frame reaches the router, which drops the MAC header and routes the IP packet onward:
+[IP, routing and NAT](/networking/ip-routing).

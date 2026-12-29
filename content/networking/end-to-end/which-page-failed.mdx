@@ -1,0 +1,12 @@
+---
+title: The request fails. How do you tell which step broke from the error alone?
+order: 1
+---
+
+"no such host", "connection refused", "connection timed out", "certificate signed by unknown authority", "502".
+
+<Crux label="Answer">
+Each error belongs to one step: **no such host** → DNS. **Refused** → reached the machine, no listener (RST).
+**Timed out** → packets dropped on the path (firewall, routing, SYN lost). **Certificate** errors → TLS. **502/504**
+→ TCP and TLS worked; the proxy couldn't reach or wait for the app on 3000.
+</Crux>

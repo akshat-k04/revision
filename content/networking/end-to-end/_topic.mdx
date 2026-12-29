@@ -1,0 +1,106 @@
+---
+title: 9. One Request, End to End
+slug: end-to-end
+part: journey
+order: 9
+itemsLabel: Questions
+oneLiner: "Every page of the journey in one pass: a laptop on Wi-Fi fetches https://api.example.com/users — what happens at each step, and which page explains it."
+---
+
+The whole journey in one pass. A Go program on a laptop on home Wi-Fi runs
+`http.Get("https://api.example.com/users")`. The server runs the app on port 3000 behind a proxy on 443.
+
+```text
+laptop 192.168.1.20  ──Wi-Fi──  home router 192.168.1.1 / 49.36.x.x  ──ISP──  internet routers
+      ──  LB edge (anycast 203.0.113.10)  ──  reverse proxy :443  ──  app 127.0.0.1:3000
+```
+
+## 1. Name to address — [page 2](/networking/dns)
+
+<Flow title="Resolve api.example.com">
+  <Step actor="Go runtime" title="Check the in-process / OS cache, then ask the configured resolver">
+    One UDP datagram to the resolver from DHCP (here the home router), port 53.
+  </Step>
+  <Step actor="Recursive resolver" title="Walk root → .com → example.com's servers, or answer from cache">
+    Answer: <code>A 203.0.113.10</code>, TTL 60. Cached at every level until the TTL runs out.
+  </Step>
+</Flow>
+
+The port isn't in DNS: `https://` means **443** ([page 8](/networking/app-protocols)).
+
+## 2. Socket and route — [page 1](/networking/kernel-sockets), [page 4](/networking/ip-routing)
+
+- `socket(AF_INET, SOCK_STREAM)` → fd 3. `connect(203.0.113.10:443)`: the kernel picks ephemeral port **51544**.
+- Route lookup: 203.0.113.10 isn't on 192.168.1.0/24 → default route **via 192.168.1.1**. The routing table
+  gives a next-hop **IP**, not a MAC.
+
+## 3. Next hop's MAC — [page 3](/networking/local-network)
+
+- ARP cache has no entry for 192.168.1.1 → broadcast "who has 192.168.1.1?"; the router replies with its MAC.
+- The frame goes over Wi-Fi: the laptop is associated with the AP, encrypts with its per-device key, and the 802.11
+  frame carries three addresses — AP, laptop, router. On the router's wired side it becomes an Ethernet frame.
+
+## 4. The SYN crosses the internet — [page 4](/networking/ip-routing), [page 5](/networking/layers)
+
+The first packet is a TCP SYN inside IP inside a frame. At every hop the link header is rebuilt and the IP header
+mostly kept:
+
+| Hop | Src IP:port | Dst IP:port | Frame src → dst |
+| --- | --- | --- | --- |
+| Laptop → home router | 192.168.1.20:51544 | 203.0.113.10:443 | laptop → router |
+| Home router → ISP (**NAT**) | 49.36.x.x:62001 | 203.0.113.10:443 | router WAN → ISP router |
+| Each internet router | unchanged | unchanged | this router → next hop |
+
+Each router: longest prefix match on the destination, TTL − 1, new frame. BGP decided the paths; **anycast** sends the
+packet to the nearest site announcing 203.0.113.0/24.
+
+## 5. Into the server's site — [load balancing](/networking/load-balancing)
+
+ECMP at the edge router hashes the 5-tuple to one L4 balancer; the L4 balancer consistent-hashes to a proxy and
+**encapsulates** the packet (destination still 203.0.113.10). Every later packet of this connection hashes the same
+way.
+
+## 6. TCP handshake — [page 6](/networking/tcp)
+
+SYN → SYN-ACK → ACK. The proxy's kernel parks the connection in the accept queue; nginx calls `accept()` and gets a
+new socket, still on local port 443. One RTT spent.
+
+## 7. TLS — [page 7](/networking/tls)
+
+ClientHello (SNI `api.example.com`, ALPN `h2, http/1.1`, key share) → ServerHello + certificate chain + Finished →
+client checks chain to a trusted root, SAN covers the name, signature proves the key → Finished. One more RTT;
+keys agreed, everything after is encrypted records.
+
+## 8. HTTP, and from 443 to 3000 — [page 8](/networking/app-protocols)
+
+- Over the TLS connection the client sends `GET /users` as HTTP/2 frames.
+- The reverse proxy ends TLS, opens (or reuses) its **own** connection to `127.0.0.1:3000`, adds `X-Forwarded-For`,
+  and forwards the request.
+- The app's `read()` returns the request bytes; it writes the response; it travels back the same way, NAT translating
+  49.36.x.x:62001 back to 192.168.1.20:51544.
+
+## Costs on the clock
+
+| Step | Round trips (cold) | Skipped when |
+| --- | --- | --- |
+| DNS | 0–several | cached (TTL) |
+| ARP | ~0 (local) | cached |
+| TCP handshake | 1 | connection reused (pool / keep-alive) |
+| TLS 1.3 handshake | 1 | connection reused; 0-RTT resumption |
+| Request + response | 1 + slow start for large bodies | — |
+
+A cold request costs ~3 RTTs before the first response byte; a pooled one costs 1. That's why every client reuses
+connections.
+
+## Where each step fails
+
+| Step | Failure | What the client sees |
+| --- | --- | --- |
+| DNS | name doesn't exist, resolver down | "no such host" / lookup timeout |
+| ARP / Wi-Fi | gateway unreachable, weak signal | "no route to host", retransmits |
+| Routing / NAT | firewall or security group drops, NAT mapping expired | connect or read **timeout** |
+| MTU | ICMP "too big" blocked on a tunnel path | small responses work, large ones hang |
+| TCP | nothing listening on 443 | "connection refused" (RST) |
+| Accept queue | proxy overloaded | connects take 1 s / 3 s |
+| TLS | expired cert, missing intermediate, name not in SAN | certificate error, handshake aborted |
+| Proxy → app | app down or slow on 3000 | 502 / 504 from the proxy |
