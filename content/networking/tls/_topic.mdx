@@ -1,0 +1,159 @@
+---
+title: 7. TLS and Certificates
+slug: tls
+part: journey
+order: 7
+itemsLabel: Questions
+oneLiner: "Agree a secret key with a stranger in one round trip, prove the stranger is really the site you asked for, then encrypt and seal every byte."
+---
+
+The [TCP connection](/networking/tcp) is up, but every byte crosses networks where anyone on the path can read it, change it, or answer in the server's place. TLS sits between TCP and the application and makes every byte **encrypted**, **sealed** against changes, and from a server that **proved its identity**.
+
+| Threat | Why TCP/IP can't stop it | TLS answer |
+| --- | --- | --- |
+| Eavesdropping | payloads are plain bytes | symmetric encryption |
+| Tampering | TCP's checksum catches accidents; an attacker just recomputes it | an authentication tag on every record |
+| Impersonation | nothing in IP or TCP proves who is at the other end | certificate + signature in the handshake |
+
+## TLS is its own protocol
+
+TLS needs no application protocol to set itself up. It runs **directly over TCP**, and its handshake finishes before any application byte is sent:
+
+```text
+TCP handshake    SYN → SYN-ACK → ACK                       kernel
+TLS handshake    ClientHello → ServerHello … Finished      TLS library in your process
+Application      GET / HTTP/1.1 …                          inside TLS records, encrypted
+```
+
+It is two protocols, one on top of the other:
+
+| Part | What it does |
+| --- | --- |
+| **Record protocol** | cuts everything into records: a 5-byte header (content type 1 B, version 2 B, length 2 B) + payload, encrypted and tagged once keys exist |
+| **Handshake protocol** | ClientHello, ServerHello, Certificate, CertificateVerify, Finished — carried inside records |
+
+Record content type: **22** handshake · **23** application data (your HTTP) · **21** alert (errors, close).
+
+- **SNI** in the ClientHello names the host, so one IP can serve many certificates.
+- **ALPN** in the ClientHello lists application protocols (`h2`, `http/1.1`); the server picks one, with no extra round trip.
+- **STARTTLS** is the exception: SMTP and Postgres begin in plaintext, then upgrade the same connection to TLS.
+- **QUIC** (HTTP/3) reuses the TLS 1.3 handshake messages but carries them in QUIC frames over UDP, not in TLS records.
+
+To the kernel, TLS is just bytes in a TCP stream; it all runs in a library inside your process.
+
+## The building blocks
+
+| Block | What it does | Used for |
+| --- | --- | --- |
+| **Symmetric encryption** (AES-GCM, ChaCha20-Poly1305) | one shared key encrypts and decrypts, fast; a **tag** per record makes any changed bit fail decryption | all data after the handshake |
+| **Key exchange** (ECDHE, X25519) | each side sends a public value; from its own secret + the other's public value both compute the **same key**, which observers can't | agreeing that key over a public wire |
+| **Signatures** (RSA, ECDSA, Ed25519) | a private key signs; anyone with the public key verifies; nobody else can sign | the server proving it owns the certificate's key; CAs signing certificates |
+| **Hashes** (SHA-256) | fixed-size fingerprint of any data | transcript, signatures, key derivation |
+
+Key exchange gives a shared key, but not **with whom** — a man in the middle could run one exchange with each side. Certificates plus a signature close that gap.
+
+## The TLS 1.3 handshake
+
+<Sequence title="TLS 1.3 full handshake (after the TCP handshake)" actors="Client, Server">
+  <Msg from="Client" to="Server">ClientHello — versions, cipher suites, <strong>key share</strong>, <strong>SNI</strong> "api.example.com", ALPN</Msg>
+  <Msg from="Server" to="Server">pick the certificate for that name; combine its secret with the client's share → shared key</Msg>
+  <Msg from="Server" to="Client">ServerHello — chosen suite, server's key share</Msg>
+  <Event tone="info">from here on, everything is encrypted with handshake keys</Event>
+  <Msg from="Server" to="Client">EncryptedExtensions · Certificate (leaf + intermediates)</Msg>
+  <Msg from="Server" to="Client">CertificateVerify — signature over the transcript with the certificate's private key</Msg>
+  <Msg from="Server" to="Client">Finished — keyed hash of the transcript</Msg>
+  <Msg from="Client" to="Client">verify chain and signature; derive the same keys</Msg>
+  <Msg from="Client" to="Server">Finished + the first HTTP request, encrypted</Msg>
+  <Event tone="good">one round trip after TCP — application data flows</Event>
+</Sequence>
+
+| Piece | Why it's there |
+| --- | --- |
+| **Key shares** | the client guesses the group and sends its share in the first message — this saves a round trip over TLS 1.2 |
+| **SNI** | the server must choose a certificate before anything is encrypted, so the name goes in the clear |
+| **Certificate** | binds the hostname to a public key, signed by a CA |
+| **CertificateVerify** | signs the transcript, including both key shares. The certificate is public and can be copied; this signature can't be made without the private key. It ties "the key I exchanged" to "the name I asked for" |
+| **Finished** | both sides prove they saw the same handshake; a stripped or altered message makes the transcripts differ |
+
+**Resumption and 0-RTT.** The server can give the client a **session ticket**. On reconnect the client skips the certificate exchange and may send its request inside the first message (*0-RTT*). Early data can be **replayed** by anyone who recorded it, so it's only allowed for idempotent requests.
+
+**TLS 1.2** takes two round trips, sends the certificate unencrypted, and allowed RSA key exchange. TLS 1.3 removed RSA key exchange and the weak ciphers.
+
+## Forward secrecy
+
+With RSA key exchange the session key was encrypted with the server's long-term key: steal that key later and every **recorded past session** decrypts. With **ephemeral** ECDHE each connection's secrets are fresh and discarded after the handshake; the certificate key only **signs**. A stolen key lets an attacker impersonate the server from then on, not read yesterday's traffic. Mandatory in TLS 1.3.
+
+## Certificates
+
+A certificate (X.509) is a small signed document:
+
+| Field | Meaning |
+| --- | --- |
+| **Subject Alternative Names (SAN)** | hostnames it's valid for: `api.example.com`, `*.example.com`. Clients check this, not the common name |
+| **Public key** | the server holds the matching private key |
+| **Issuer** · **Validity** | who signed it; not-before / not-after |
+| **Extensions** | may it sign other certs? allowed key uses? where to check revocation? |
+| **Signature** | the issuer's signature over all of the above |
+
+The certificate is public. Identity is proved by the **private key**, used in CertificateVerify.
+
+### The chain of trust
+
+<Flow title="A certificate chain">
+  <Step actor="Root CA" title="Self-signed; ships in the OS or browser trust store">
+    A few hundred roots, kept offline, valid for decades.
+    <Breaks>The client's trust store lacks the root — old device, container image without CA certificates, stale Java keystore — and every chain to it fails.</Breaks>
+  </Step>
+  <Step actor="Intermediate CA" title="Signed by the root; signs site certificates">
+    Keeps the root offline; a compromised intermediate can be revoked alone.
+    <Breaks>The server sends only its leaf. Browsers often cope by caching or fetching intermediates; most API clients fail.</Breaks>
+  </Step>
+  <Step actor="Leaf" title="api.example.com — signed by the intermediate">
+    The server sends leaf + intermediates, never the root.
+  </Step>
+</Flow>
+
+### How the client verifies
+
+Each toggle fails a different check, at the step where a real client stops:
+
+<CertChainDemo />
+
+1. **Build the chain** from the leaf through the sent intermediates to a root in the local trust store.
+2. **Check each signature** up the chain.
+3. **Check validity dates** against the client's clock.
+4. **Check the hostname** against the leaf's SAN list.
+5. **Check revocation** — CRLs or OCSP (ideally stapled by the server). Online checks are rare in practice, so certificate lifetimes keep shrinking instead.
+6. **CertificateVerify** proves the server holds the leaf's private key.
+
+### How a CA decides to issue
+
+**Domain validation**: prove control of the domain by serving a token at a URL on it, or in a DNS TXT record. **ACME** automates this (Let's Encrypt: 90-day certificates, unattended renewal). Public lifetimes are being cut by industry rule — 200 days from March 2026, heading to 47 days by 2029.
+
+Validation proves control *at that moment*: a hijacked DNS account or a dangling subdomain is enough to get a valid certificate for your name. **Certificate Transparency** counters it — every public certificate must be logged in append-only public logs, browsers reject unlogged ones, and owners can watch for certificates they didn't request.
+
+## Where TLS ends
+
+| Setup | What happens | Trade-off |
+| --- | --- | --- |
+| **Terminate at the load balancer** | LB holds the certificate, decrypts, forwards plain HTTP | LB can route by URL ([load balancing](/networking/load-balancing)); the internal leg is readable |
+| **Terminate and re-encrypt** | LB decrypts, then opens new TLS to the backend | both legs encrypted; two handshakes, certs on every backend |
+| **Pass through** | an L4 balancer forwards encrypted bytes; the service terminates | end-to-end; the balancer sees only IPs, ports, SNI |
+
+### mTLS: both sides show a certificate
+
+Normal TLS authenticates only the server. **Mutual TLS** adds a client certificate: the server requests one and the client proves its private key the same way. Between services this gives each call a cryptographic **caller identity** instead of trusting the source IP. Service meshes issue short-lived certificates to every workload and do the handshakes in sidecars — at the price of running a private CA and rotating certificates constantly.
+
+## In code
+
+The TLS library runs the whole handshake. A server gives it a **certificate + private key**; a client gives it the **trusted CAs** (or uses the system's) and the **ServerName** to check against the SAN. Reads and writes then go through TLS — see the [TLS server and client templates](/networking/handbook-protocols#5-a-tls-server).
+
+## Where things go wrong
+
+| Client error | Cause | Fix |
+| --- | --- | --- |
+| certificate has expired | leaf or intermediate past not-after | automate renewal; alert early |
+| unable to get local issuer certificate | server isn't sending its intermediate, or the root isn't in this trust store | serve the full chain; add the CA — never disable verification |
+| not valid for this name | the SAN doesn't include the name used (wrong cert, or connecting by IP) | issue for every name clients use |
+| certificate is not yet valid | the **client's clock** is behind | NTP everywhere |
+| wrong certificate / handshake failure | the client sent no SNI and got the default certificate | send SNI; set a sensible default cert |

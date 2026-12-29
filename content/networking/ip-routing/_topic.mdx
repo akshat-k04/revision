@@ -1,0 +1,161 @@
+---
+title: 4. Beyond the Local Network — IP, Routing, NAT
+slug: ip-routing
+part: journey
+order: 4
+itemsLabel: Questions
+oneLiner: "Addresses that encode location, tables that pick only the next hop, a frame rebuilt at every router — and NAT, TTL and MTU."
+---
+
+The frame has reached the home router on the [local network](/networking/local-network); from here the packet crosses
+networks owned by other people. Two ideas make that work: **addresses that say where a machine is**, so one route
+covers many machines, and **every router decides only the next hop**.
+
+## IP addresses: a network part and a host part
+
+An IPv4 address is 32 bits (`192.168.1.20`): a **network prefix** plus a **host part**. **CIDR** writes the split after
+a slash. `10.0.1.0/24` = first 24 bits fixed, 8 bits for hosts → `10.0.1.0`–`10.0.1.255` (256 addresses, 254 usable;
+first = network, last = broadcast). `/16` = 65,536 addresses. Mask form: `255.255.255.0` = `/24`.
+
+One route for `10.0.1.0/24` replaces 256 routes, and an ISP announces one prefix for all its customers. That keeps the
+internet's tables at about a million routes. MACs can't do this: they're assigned by manufacturer, so neighbours share
+no prefix.
+
+| Range | Meaning |
+| --- | --- |
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | **private**: reusable inside any network, never routed on the internet |
+| `127.0.0.0/8` | **loopback**: this machine; never leaves it |
+| `0.0.0.0` | "any address" when binding; "no address yet" in DHCP |
+| `169.254.0.0/16` | link-local: self-assigned when DHCP fails; cloud metadata endpoints |
+| the rest (mostly) | **public**: unique worldwide |
+
+**IPv6**: 128 bits (`2001:db8::1`), same ideas, enough addresses that NAT isn't needed.
+
+## Routing: choosing the next hop
+
+Every machine has a **routing table**: prefix → where to send. A laptop's, from DHCP:
+
+| Destination | Send via |
+| --- | --- |
+| `192.168.1.0/24` | directly, on the Wi-Fi interface |
+| `0.0.0.0/0` | the router `192.168.1.1` (the **default gateway**) |
+
+For each packet, pick the matching entry with the **longest prefix**. `0.0.0.0/0` matches everything but is the least
+specific, so it wins only when nothing else does. The result is an **outgoing interface + next-hop IP**:
+
+- destination on my subnet → next hop is the destination itself;
+- otherwise → next hop is the gateway.
+
+The next-hop IP is never written into the packet. It's only used to find the MAC (via ARP) to put on the frame.
+
+<RouteLookupDemo />
+
+**Routers** run the same lookup with bigger tables. Inside a data center the tables are small and mostly static;
+between networks **BGP** fills them.
+
+### BGP
+
+The internet is about 75,000 independently run networks (**autonomous systems**: ISPs, clouds, large companies). Each
+tells its neighbours "these prefixes are reachable through me" and passes on what it heard, path attached. Each router
+installs the best path by length, cost and policy. Nobody configures your path to a server; it emerges from these
+announcements.
+
+BGP trusts what neighbours announce. A wrong announcement can pull someone else's traffic into a black hole;
+withdrawing your own makes you vanish. In Facebook's October 2021 outage, a maintenance error cut its backbone, its DNS
+servers withdrew their BGP announcements, and its names stopped resolving worldwide for six hours.
+
+## TTL: stopping loops
+
+Each IP packet carries a **TTL**, a hop counter (typically 64). Every router subtracts 1; at 0 the packet is dropped and
+an ICMP "time exceeded" goes back to the sender, with the router's address. A routing loop costs a few dozen hops, not
+forever. Traceroute sends TTL 1, 2, 3… so each router on the path reveals itself.
+
+## What changes at each hop
+
+Two addresses, two jobs:
+
+- **IP address**: the final destination. Stays the same end to end (except at NAT).
+- **MAC address**: the next device on the current link. **Rebuilt at every hop.**
+
+Each router, for each packet:
+
+1. Check the frame's destination MAC is its own; strip the frame.
+2. Longest prefix match on the destination IP → outgoing interface + next-hop IP.
+3. TTL − 1; recompute the IP header checksum (it covers TTL).
+4. ARP the next-hop IP → its MAC. Build a new frame: **src MAC = own outgoing interface, dst MAC = next hop**.
+
+Laptop `192.168.1.20` → server `142.250.1.1:443`:
+
+| Link | Src IP | Dst IP | Src MAC | Dst MAC | TTL |
+| --- | --- | --- | --- | --- | --- |
+| Laptop → home router | 192.168.1.20:51544 | 142.250.1.1:443 | laptop | home router (LAN) | 64 |
+| Home router → ISP (**after NAT**) | **49.36.x.x:62001** | 142.250.1.1:443 | home router (WAN) | ISP router | 63 |
+| Router → router | 49.36.x.x:62001 | 142.250.1.1:443 | this router | next router | 62, 61… |
+| Last router → server | 49.36.x.x:62001 | 142.250.1.1:443 | last router | server (via ARP) | ~50 |
+
+Step through it, and watch which layers each device never reads:
+
+<PacketJourney />
+
+- Links between core routers are often not Ethernet (point-to-point fibre, MPLS), so "MAC" means whatever link-layer
+  address that link uses. Every hop still rebuilds it.
+- **Each packet is routed on its own.** The reply may take a different path. Only the two ends (and NATs, firewalls)
+  hold per-connection state.
+- A firewall dropping the port on the last hop means no reply at all: the client sees a connect **timeout**, not
+  "refused".
+
+## NAT: private addresses at the edge
+
+Private addresses (`10.x`, `192.168.x`) are reused everywhere, so a reply addressed to one has nowhere to go. **NAT** on
+the edge router, for each outgoing connection:
+
+1. Rewrites the source IP to its **public** IP, and the source port to a free port of its own.
+2. Records `public :62001 ↔ 192.168.1.20:51544`.
+3. On replies, looks up the destination port and rewrites the destination back.
+
+Thousands of machines share one public IP, told apart by port. What follows from it:
+
+| Consequence | Why |
+| --- | --- |
+| **No inbound connections** | a packet to a port with no mapping matches nothing and is dropped; servers need a public IP, a load balancer or a port forward |
+| **Idle connections silently die** | mappings expire after silence (AWS NAT gateway: 350 s); the next packet in either direction is dropped, and neither end is told |
+| **Ports run out** | ~64,000 ports per public IP; many connections to the **same** destination IP:port each need a distinct one |
+| **Server sees the wrong client IP** | it sees the NAT's or proxy's address; proxies pass the original in a header |
+
+Docker port mapping, Kubernetes service IPs and cloud load balancers are all NAT.
+
+## Packet size: MTU
+
+Every link has a maximum packet size, the **MTU**: 1500 bytes on Ethernet, less on links that add headers (VPNs;
+Kubernetes overlays often 1450). Two ways to cope with a packet too big for the next link:
+
+- **Fragmentation**: an IPv4 router splits it; the receiver reassembles. Lose one fragment, lose the packet; many
+  firewalls drop fragments. IPv6 routers never fragment.
+- **Path MTU discovery**: the sender sets "don't fragment". The router drops the packet and returns ICMP "too big, limit
+  N"; the sender shrinks its packets.
+
+If a firewall blocks that ICMP, you get a **PMTU black hole**: the handshake and small requests work, but anything
+larger than one packet hangs forever.
+
+## What IP promises
+
+**Best effort**: each packet is delivered independently, or not. Packets can be:
+
+| Can happen | Why |
+| --- | --- |
+| **lost** | a full router queue, a flapping link, a firewall |
+| **reordered** | different paths, different queue lengths |
+| **duplicated** | a lower layer resent something that had arrived |
+| **corrupted** | IPv4 checks only its own header |
+
+No connection, acknowledgement, ordering or pacing. That is [TCP's job](/networking/tcp).
+
+## Where things go wrong
+
+| What goes wrong | Symptom | Fix |
+| --- | --- | --- |
+| no route / wrong mask | "network unreachable" immediately | the routing table, the subnet mask |
+| NAT mapping expired on an idle connection | next request on a pooled connection hangs, then resets | keepalives shorter than the NAT timeout |
+| NAT ports exhausted to one destination | new outbound connections fail under load | reuse connections; more NAT IPs |
+| ICMP "too big" blocked | handshake works, large responses hang | allow ICMP; clamp TCP MSS on tunnels |
+| bad or withdrawn BGP announcement | a whole provider unreachable | keep DNS and health checks outside the blast radius |

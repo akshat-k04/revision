@@ -1,0 +1,128 @@
+---
+title: Attacks at Every Layer
+slug: security
+part: security
+order: 1
+itemsLabel: Questions
+oneLiner: "Every layer trusts something it never checks. Each attack exploits one of those assumptions; each defence adds the missing check."
+---
+
+Each layer of the stack stays simple by trusting something it never checks. Every attack below breaks one of these assumptions; every defence adds the missing check, at some cost.
+
+| Layer | Assumes without checking |
+| --- | --- |
+| Wi-Fi / link | the access point and devices are who they say |
+| ARP | any ARP reply is true |
+| DNS | an answer matching the question came from the server asked |
+| IP | the source address is the real sender |
+| TCP | whoever sends a SYN will finish the handshake |
+| Application | an arriving request is a legitimate user |
+| The network | anything inside the private network is friendly |
+
+## Link layer: Wi-Fi
+
+### Sniffing
+
+Wi-Fi is radio: every frame reaches every device in range ([local network](/networking/local-network)), and a card in monitor mode records them all.
+
+- **Open network:** frames aren't encrypted.
+- **WPA2-Personal:** keys derive from the shared password + values in the four-way handshake, sent in the clear. Know the password, capture the handshake → decrypt that device's traffic. A captured handshake also allows offline password guessing.
+
+**Defence.** **WPA3** (SAE handshake): session keys can't be derived from password + recording, and offline guessing fails. *Enhanced Open* encrypts open networks per device. Above all, **TLS**, so a decrypted frame still holds ciphertext. Old devices force mixed modes that keep the weakness.
+
+### Evil twin
+
+The attacker broadcasts the café's or office's network name, often stronger. Devices that remember the name join, and the attacker becomes their gateway, DNS server and router. A network name proves nothing; on open and shared-password networks the device can't authenticate the AP.
+
+**Defence.** Enterprise Wi-Fi (802.1X), where the device verifies the network's certificate; TLS with certificate verification, so the attacker can carry packets but can't impersonate sites.
+
+## ARP spoofing
+
+On the local network the attacker sends unsolicited replies: "the gateway's IP is at *my* MAC". Victims update their caches and route all outbound traffic through the attacker — a silent man in the middle. ARP has no authentication, and hosts accept unsolicited replies because failover (gratuitous ARP) relies on it.
+
+**Defence.** **Dynamic ARP inspection** on managed switches (drop replies that don't match observed DHCP leases); client isolation on guest Wi-Fi; clouds ignore ARP from VMs and answer it themselves; TLS turns the attacker into a forwarder of ciphertext.
+
+## DNS spoofing and cache poisoning
+
+The goal is a false answer, `bank.com → attacker`. On the local path: answer faster than the real resolver. Against a recursive resolver: flood forged responses while it waits for the real one — an accepted fake is **cached** for every user until the TTL ends.
+
+Classic [DNS](/networking/dns) is unsigned UDP, and a resolver accepts the first response whose question and **16-bit transaction ID** match — only 65,536 guesses (the 2008 Kaminsky attack).
+
+| Defence | What it adds | Cost / limit |
+| --- | --- | --- |
+| **Source-port randomisation** | attacker must guess ID *and* port — billions of combinations | universal since 2008 |
+| **DNSSEC** | records signed; validating resolvers check the chain to the root | bigger responses, key management; an expired signature makes your domain fail to resolve |
+| **DNS over TLS / HTTPS** | encrypts machine → resolver, so the local network can't read or forge | resolver's upstream lookups unprotected; hides queries from corporate filters |
+| **TLS** | a poisoned answer leads to a server without a valid certificate | — |
+
+## IP spoofing and amplification
+
+Packets with a forged **source address**, used to hide or to **reflect**: send small UDP requests to thousands of open servers (DNS, NTP, memcached) with the *victim's* address as source. Each sends a much larger reply to the victim — tens of times bigger for DNS, tens of thousands for exposed memcached.
+
+IP never checks the source ([IP and routing](/networking/ip-routing)), and UDP has no handshake, so a server replies to whatever address is claimed. Spoofing **can't complete a TCP connection**: the SYN-ACK goes to the forged address, so the attacker never sees the sequence number.
+
+**Defence.** **Ingress filtering** (BCP 38): networks drop outbound packets whose source isn't theirs — effective only if *other* networks do it, so it's patchy. Close open UDP services, rate-limit responses, and design protocols whose replies are no bigger than requests until the client is verified (QUIC).
+
+## SYN floods
+
+A flood of SYNs, often spoofed, never completing the handshake. Each SYN costs the server a half-open entry in the **SYN queue** ([TCP](/networking/tcp)) and a reply; once the queue is full, real clients can't connect.
+
+**Defence.** **SYN cookies**: under pressure the server stores nothing and encodes the connection's details (addresses, ports, timestamp, keyed hash) in its SYN-ACK sequence number. A real client's ACK echoes it back; the server verifies the hash and only then creates the connection. On by default in Linux. Cost: little room in the cookie, so options like window scaling and SACK are reduced for those connections.
+
+## DDoS: denial of service at scale
+
+Many attacking machines — usually a botnet — exhausting one resource:
+
+| Kind | Exhausts | Example | Defence | Cost |
+| --- | --- | --- | --- | --- |
+| **Volumetric** | link bandwidth | terabit amplification floods | **anycast** spreads it across sites ([load balancing](/networking/load-balancing)); upstream **scrubbing** | only huge networks absorb it — you rent it |
+| **Protocol** | state tables in servers, firewalls, balancers | SYN floods, fragment floods | SYN cookies, stateless edge filtering | edge capacity; dropping real users |
+| **Application** | CPU, database, threads | real-looking HTTP to expensive endpoints (search, login) | **rate limits** per client/token, caching, challenges, autoscaling | false positives behind shared IPs; scaling bills |
+
+Application floods are hardest: every request is valid, complete and encrypted, so only the application can tell abuse from use.
+
+## Man in the middle and TLS stripping
+
+An attacker on the path (evil twin, ARP or DNS spoofing) can't present a valid certificate, so it attacks the **first plain-HTTP request**: the user types `bank.com`, the browser tries `http://`, and the attacker keeps the victim on HTTP while itself talking HTTPS to the bank. No TLS was attempted, so no certificate error appears.
+
+**Defence.**
+
+- **HSTS**: a header saying "HTTPS only, for N months"; the browser rewrites future `http://` requests itself.
+- **HSTS preload**: a list built into browsers, covering the first visit too. Hard to undo — if HTTPS breaks, the site is unreachable.
+- Certificate verification everywhere, including service HTTP clients — "skip verify" is the most common self-inflicted MITM hole.
+
+## Firewalls and security groups
+
+Allow or drop packets by source, destination, protocol and port.
+
+| | Stateful | Stateless |
+| --- | --- | --- |
+| Decides | tracks connections; replies to allowed connections pass automatically | each packet on its own |
+| Rules | "allow outbound 443" is enough | must also allow replies — inbound on the whole ephemeral range |
+| Cloud example | security groups | network ACLs |
+| Cost | a connection table that can fill | broad, error-prone rules |
+
+- A firewall that **drops** shows up as a connect **timeout**, not "refused".
+- A stateful table **fills** under floods or many idle connections, and **expires idle entries**, killing quiet pooled connections like NAT does.
+- Stateless rules without the ephemeral range break all return traffic.
+- Blocking all ICMP breaks path-MTU discovery ([IP and routing](/networking/ip-routing)).
+
+## Zero trust: stop trusting the network
+
+A hard perimeter trusts everything inside it, so one compromised laptop, container or VPN account can reach everything. **Zero trust** removes network location as a credential; every request proves **who** sent it:
+
+- **Service to service:** [mTLS](/networking/tls) with short-lived certificates gives each workload an identity; the receiver checks "may the orders service call me?" instead of "is the caller on 10.x?". Meshes automate certificates and checks.
+- **People:** an identity-aware proxy checks user, device and resource on every request, instead of a VPN granting the whole network.
+- **Network policy** still narrows who can reach whom — as a second layer.
+
+Cost: a CA and identity system that must never go down, policies for every service pair, and proxy latency on every call.
+
+## Summary
+
+| Attack | Assumption broken | Main defence |
+| --- | --- | --- |
+| Wi-Fi sniffing / evil twin | shared key; name = identity | WPA3, 802.1X, TLS |
+| ARP / DNS spoofing | replies are true | ARP inspection, port randomisation, DNSSEC, TLS |
+| IP spoofing, SYN flood | sources are real; SYN senders finish | ingress filtering, SYN cookies |
+| DDoS | capacity is enough; requests are legitimate | anycast, scrubbing, rate limits |
+| TLS stripping, lateral movement | first hop may be HTTP; inside = trusted | HSTS preload, zero trust + mTLS |

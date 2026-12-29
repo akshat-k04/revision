@@ -1,0 +1,10 @@
+---
+title: Does each TCP segment become exactly one IP packet, and each packet exactly one frame?
+order: 3
+---
+
+The app writes 1 MB to a TCP socket. How many segments, packets and frames is that?
+
+<Crux label="Answer">
+**Normally one segment = one packet = one frame per link**, because TCP never exceeds the MSS (1460 bytes on Ethernet): about 720 of each. The exceptions are NIC offload (TSO/GRO), IPv4 fragmentation, large UDP datagrams and tunnels. See [One segment = one packet = one frame](/networking/layers#one-segment--one-packet--one-frame).
+</Crux>

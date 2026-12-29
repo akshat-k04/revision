@@ -1,0 +1,12 @@
+---
+title: If Unix sockets need no port, why does my dev server listen on port 3000?
+order: 4
+---
+
+`pnpm dev` prints `http://localhost:3000` and `http://192.168.0.3:3000`. Why TCP and not a socket file?
+
+<Crux label="Answer">
+The client is a **browser**, which only connects to IP:port, and a Unix socket can't be reached from another machine
+(your phone on Wi-Fi). 3000 is just a free port above 1024. Production often uses both: Nginx on TCP 443, then a
+Unix socket to the app.
+</Crux>

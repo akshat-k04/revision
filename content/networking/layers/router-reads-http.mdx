@@ -1,0 +1,10 @@
+---
+title: Does a router on the path read your HTTP request?
+order: 1
+---
+
+Your request crosses fifteen routers. Can any of them see the URL, headers or body?
+
+<Crux label="Answer">
+**A plain router reads only the IP header** and forwards the rest untouched. Other boxes (firewalls, ISP inspection, corporate proxies) *can* read further, since the payload is just bytes. With **HTTPS**, they see IPs, ports and usually the hostname (SNI in the TLS hello), not the path, headers or body. With plain HTTP, they can read and change everything.
+</Crux>

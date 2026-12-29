@@ -1,0 +1,10 @@
+---
+title: Your laptop sends a packet to a server abroad. Whose MAC is on the frame?
+order: 1
+---
+
+The IP header says the server's address. What goes in the frame's destination MAC?
+
+<Crux label="Answer">
+**The default gateway's.** The server isn't on the local subnet, so the longest match is the default route; the laptop ARPs the gateway's IP and puts that MAC on the frame. Each router then rebuilds the frame for its next hop, while the IPs stay the same (except where NAT rewrites the source). See [What changes at each hop](/networking/ip-routing#what-changes-at-each-hop).
+</Crux>

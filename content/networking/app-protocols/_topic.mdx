@@ -1,0 +1,180 @@
+---
+title: 8. Application Protocols — HTTP, gRPC, and Reaching Your App
+slug: app-protocols
+part: journey
+order: 8
+itemsLabel: Questions
+oneLiner: "Every layer-7 protocol is a set of message rules on top of a byte stream — HTTP/1.1, 2 and 3, gRPC on HTTP/2, WebSockets — and how a request for port 443 reaches the app on 3000."
+---
+
+After [TLS](/networking/tls) the two sides hold an encrypted, reliable byte stream; an application protocol decides
+what those bytes mean.
+
+## Layer 7: each protocol defines its own messages
+
+TCP delivers bytes, not messages. Every application protocol answers the same three questions on top of it: **what a
+message looks like**, **where one ends** (framing), and **who speaks when**.
+
+| Protocol | Runs on | Default port | Messages | Framing |
+| --- | --- | --- | --- | --- |
+| **HTTP/1.1** | TCP | 80 / 443 (TLS) | text request line + headers + body | blank line, then `Content-Length` or chunks |
+| **HTTP/2** | TCP + TLS | 443 | binary frames on numbered streams | 9-byte frame header with a length |
+| **HTTP/3** | QUIC over UDP | 443 | HTTP/2-style frames on QUIC streams | QUIC stream + frame lengths |
+| **SMTP** | TCP | 25 (server ↔ server), 587 (submission, STARTTLS), 465 (TLS from the start) | text commands: `EHLO`, `MAIL FROM`, `RCPT TO`, `DATA` | one line per command; message ends with a line holding only `.` |
+| **DNS** | UDP (TCP for big answers) | 53 | binary query/answer | one datagram = one message; 2-byte length on TCP |
+| **Redis (RESP)** | TCP | 6379 | typed values: `*3\r\n$3\r\nSET...` | type byte + length prefix |
+| **Postgres** | TCP | 5432 | binary messages | 1-byte type + 4-byte length |
+
+These are **peers**: SMTP doesn't use HTTP, and neither depends on the other. Gmail's web page talks HTTPS to your
+browser; mail moving between servers travels over SMTP.
+
+**Where the port comes from.** DNS returns only an IP. The port comes from the URL scheme (`https://` → 443,
+`http://` → 80) or from the client's configuration (`redis://host:6379`). The newer SVCB/HTTPS DNS records can
+advertise a port and protocol, but mostly they're used to announce HTTP/3 support.
+
+## HTTP/1.1: text, one request at a time per connection
+
+```text
+GET /users/7 HTTP/1.1                 ← method, path, version
+Host: api.example.com                 ← required: one IP serves many sites
+Accept: application/json
+                                      ← blank line: headers end
+HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 30                    ← the body is exactly 30 bytes
+                                      
+{"id":7,"name":"Ada Lovelace"}
+```
+
+- **Keep-alive**: the connection stays open after the response, so the next request skips the TCP and TLS handshakes.
+- **Framing**: the body ends after `Content-Length` bytes. When the server doesn't know the length upfront, it uses
+  `Transfer-Encoding: chunked`: each chunk is prefixed with its size, and a zero-size chunk ends the body.
+- **Head-of-line blocking**: on one connection, responses come back in request order, one at a time. A slow response
+  holds up everything behind it. Browsers work around it by opening **about 6 connections per host**.
+
+## HTTP/2: binary frames, many streams on one connection
+
+Same methods, paths, headers and status codes; a different encoding on the wire. Every message is cut into
+**frames**:
+
+```text
+| length (3 bytes) | type (1) | flags (1) | R + stream id (4) |  payload ...
+  type: HEADERS, DATA, SETTINGS, WINDOW_UPDATE, RST_STREAM, PING, GOAWAY ...
+```
+
+- **Streams**: each request/response pair gets a stream id (odd numbers for client-started streams). Frames of
+  different streams interleave on **one TCP connection**, so a slow response no longer blocks the others at the HTTP
+  level. One connection per host replaces the browser's six.
+- **HPACK**: headers are compressed against a table both sides keep, so repeated headers (cookies, user agent) cost a
+  byte or two after the first request.
+- **Flow control per stream** (WINDOW_UPDATE), on top of TCP's own.
+- **Still blocked at the TCP level**: all streams share one TCP byte stream. One lost segment stalls every stream until
+  it's resent, because TCP delivers bytes in order ([page 6](/networking/tcp)).
+
+## HTTP/3: the same idea over QUIC
+
+**QUIC** moves the transport into user space on top of UDP and builds TLS 1.3 into it.
+
+- **Per-stream loss recovery**: QUIC numbers packets and tracks each stream separately. A lost packet stalls only the
+  streams whose data it carried.
+- **Fewer round trips**: the transport and TLS handshakes are one exchange — 1 RTT for a new connection, 0-RTT for a
+  resumed one (with the same replay caveat as [TLS](/networking/tls)).
+- **Connection IDs**: a connection is identified by an ID, not the 4-tuple. A phone moving from Wi-Fi to mobile data
+  changes IP and port, and the connection survives.
+- **Almost everything encrypted**, including most transport headers, so middleboxes can't depend on or tamper with
+  them.
+
+Clients learn a server speaks HTTP/3 from an `Alt-Svc` header (or an HTTPS DNS record) and switch on the next
+connection; UDP blocked somewhere falls back to HTTP/2.
+
+## gRPC: an RPC framework on HTTP/2
+
+gRPC is a **framework** — generated client stubs and server interfaces from a `.proto` file — plus a set of rules for
+carrying calls over HTTP/2. Calling `client.GetUser(ctx, req)` becomes an ordinary HTTP/2 request:
+
+```text
+HEADERS   :method POST   :path /user.v1.UserService/GetUser
+          content-type: application/grpc   grpc-timeout: 2S   te: trailers
+DATA      [1 byte: compressed?][4 bytes: message length][protobuf bytes]
+--- response ---
+HEADERS   :status 200   content-type: application/grpc
+DATA      [0][length][protobuf bytes]
+HEADERS   grpc-status: 0   grpc-message: ...        ← trailers: the call's result, AFTER the body
+```
+
+| Layer | Responsible for |
+| --- | --- |
+| **Protobuf** | turning objects into compact bytes (the default encoding; JSON is possible) |
+| **gRPC** | method naming (`/package.Service/Method`), the 5-byte length prefix per message, deadlines (`grpc-timeout`), status codes, metadata |
+| **HTTP/2** | streams, multiplexing, flow control, header compression |
+| **TCP + TLS** | reliable, encrypted bytes |
+
+- **Four call types**, all one HTTP/2 stream each: unary (one request, one response), server streaming, client
+  streaming, and bidirectional streaming. The length prefix is what lets many messages share one stream.
+- **Status in trailers**: the HTTP status is 200 even when the call fails; the real result is `grpc-status` at the end.
+  A stream can send many messages and only then report an error.
+- **gRPC-Web**: browser JavaScript can't read HTTP/2 trailers or control framing, so browsers speak a variant that a
+  proxy (Envoy) translates to real gRPC.
+- **One long-lived connection** carries every call. An L4 balancer decides once per connection, so new pods can sit
+  idle — see [load balancing](/networking/load-balancing).
+
+## WebSockets: upgrade an HTTP connection to a two-way pipe
+
+HTTP is request → response; the server can't speak first. A WebSocket starts as an HTTP/1.1 request and then turns
+the same TCP connection into a full-duplex message channel.
+
+<Flow title="Opening a WebSocket">
+  <Step actor="Client" title="Sends an HTTP request asking to upgrade">
+    <code>GET /chat</code> with <code>Upgrade: websocket</code>, <code>Connection: Upgrade</code> and a random
+    <code>Sec-WebSocket-Key</code>.
+  </Step>
+  <Step actor="Server" title="Replies 101 Switching Protocols">
+    <code>Sec-WebSocket-Accept</code> = base64(SHA-1(key + a fixed GUID)), proving it understood the WebSocket request
+    rather than being a cache replaying an old response.
+    <Breaks>A proxy that doesn't pass <code>Upgrade</code> headers through (default nginx config) turns this into a plain HTTP request; the client sees a 400 or 200 instead of 101.</Breaks>
+  </Step>
+  <Step actor="Both" title="Exchange framed messages in either direction">
+    Each frame: opcode (text, binary, ping, pong, close), length, and the payload. Client-to-server frames are masked
+    with a random key. No more HTTP on this connection.
+    <Breaks>Idle connections are cut by load balancers and NATs after their timeouts; apps send pings every 20–60 s to keep them open.</Breaks>
+  </Step>
+</Flow>
+
+## From public port 443 to your app on port 3000
+
+The client always connects to `IP:443`. The app listens on 3000 (or 8080). Something on the server side bridges them,
+in one of three ways:
+
+| Way | What happens | Connections | Who sees TLS |
+| --- | --- | --- | --- |
+| **Reverse proxy** — nginx, Envoy, a cloud L7 balancer, a Kubernetes Ingress | listens on 443, completes TLS, reads the HTTP request, opens its **own** connection to `127.0.0.1:3000`, `pod-ip:3000` or a Unix socket, and forwards | **two** TCP connections | the proxy; the app gets plain HTTP |
+| **Kernel DNAT** — Docker `-p 443:3000`, a Kubernetes Service `port: 443` → `targetPort: 3000`, an iptables `REDIRECT` | a netfilter rule rewrites the destination port 443 → 3000 as packets arrive; conntrack remembers the rewrite and reverses it on replies | **one** connection, rewritten | the app itself |
+| **App binds 443 directly** | no mapping | one | the app; ports below 1024 need root or `CAP_NET_BIND_SERVICE` |
+
+The reverse proxy is the usual production setup:
+
+<Flow title="Reverse proxy: one request, two connections">
+  <Step actor="Client" title="Connects to 203.0.113.10:443 and runs the TLS handshake">
+    The proxy holds the certificate and private key.
+    <Breaks>Certificate expired or missing a SAN for the name: the handshake fails here, and the app never sees anything.</Breaks>
+  </Step>
+  <Step actor="Proxy" title="Decrypts and reads the HTTP request">
+    It can route on <code>Host</code> and path, add headers, rate-limit, and serve static files.
+  </Step>
+  <Step actor="Proxy" title="Picks a backend and sends the request on its own connection">
+    To <code>127.0.0.1:3000</code> (usually from a pool of kept-alive connections), adding
+    <code>X-Forwarded-For: &lt;client IP&gt;</code> and <code>X-Forwarded-Proto: https</code>.
+    <Breaks>Nothing listening on 3000: the connect is refused and the proxy returns 502 Bad Gateway. App too slow: 504 Gateway Timeout.</Breaks>
+  </Step>
+  <Step actor="App" title="Handles plain HTTP and replies">
+    The TCP peer it sees is the proxy (<code>127.0.0.1</code>); the real client is in <code>X-Forwarded-For</code>.
+  </Step>
+  <Step actor="Proxy" title="Encrypts the response and sends it back to the client">
+    The client never learns port 3000 exists.
+  </Step>
+</Flow>
+
+Because the proxy opens a new connection, the backend's view of "the client" is the proxy. Apps that need the real IP
+read `X-Forwarded-For` — and trust it only when the request came from their own proxy, since any client can send that
+header. An L4 proxy that can't add headers uses the **PROXY protocol** instead: a short line with the original
+addresses sent before the first byte of the stream.

@@ -1,0 +1,10 @@
+---
+title: A new service is unreachable — connections time out instead of being refused. What does that tell you?
+order: 3
+---
+
+Clients connecting to port 9000 wait ~2 minutes and get "connection timed out", never "refused".
+
+<Crux label="Answer">
+**Something is silently dropping packets** — usually a firewall or security group with no rule for 9000. "Refused" needs a reply (a reset from a kernel with no listener); a timeout means no reply, so the client retried the SYN until it gave up. Check inbound rules (and the ephemeral range on stateless ACLs), the host firewall, then the address.
+</Crux>

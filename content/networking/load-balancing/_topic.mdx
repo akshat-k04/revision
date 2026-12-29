@@ -1,0 +1,134 @@
+---
+title: One Name, One IP, Many Machines — Load Balancing
+slug: load-balancing
+part: scale
+order: 1
+itemsLabel: Questions
+oneLiner: "No single gate: DNS spreads users across sites, anycast and ECMP spread packets across balancer machines, consistent hashing keeps every connection on one backend."
+---
+
+`api.example.com` resolves to one IP, and a thousand servers behind it share millions of requests a second. One server can't carry that, and one balancer box in front would be the new limit and single point of failure. So the load is spread by a **stack of levels**, none of which sees all the traffic. Small setups use two levels; global ones use all of them.
+
+| Level | Spreads traffic across | Decides using | Decides once per |
+| --- | --- | --- | --- |
+| DNS | regions / sites | the asking resolver, location, health | lookup (then cached) |
+| Anycast | sites announcing the same IP | BGP — the "nearest" site | route change (rare) |
+| ECMP at the edge router | balancer machines in one site | hash of addresses and ports | packet (same hash → same choice) |
+| L4 load balancer | backend servers | consistent hash of the connection | connection |
+| L7 load balancer | service instances | the HTTP request itself | request |
+| Inside the cluster | pods | kernel rules on every node, or the client | connection, or request |
+
+## Level 1: DNS — different users get different IPs
+
+The authoritative server ([DNS](/networking/dns)) can return **several A records** in rotating order (round-robin), a **different answer per asker** — the region nearest the user's resolver (GeoDNS) or with the lowest latency — and **drop** a region's IP when its health checks fail. This splits traffic **between regions**.
+
+Limits:
+
+- **Caching.** Resolvers, OSes and runtimes keep answers for the TTL or longer, so removing a dead region takes minutes. Low TTLs (30–60 s) help but multiply queries.
+- **Blind after the answer.** DNS never sees load or per-connection health; one big client behind one resolver piles onto one IP.
+- **"Nearest" is a guess** based on the resolver's address, not the user's.
+
+DNS only steers between addresses; each address still needs many machines behind it.
+
+## Level 2: Anycast — the same IP in many places
+
+Several sites **announce the same IP prefix** over BGP ([IP and routing](/networking/ip-routing)). Every internet router already picks the best path per prefix, so each sends packets to the **nearest** site — no device decides, routing does. A flood aimed at one IP ([DDoS](/networking/security#ddos-denial-of-service-at-scale)) is spread across all sites too. Public resolvers, DNS root servers and CDNs work this way.
+
+- A BGP shift **mid-connection** can send packets to a site that never saw the connection, which resets it. Rare, because routes are stable.
+- "Nearest" means best path by routing policy, not lowest latency.
+- Needs your own prefix and BGP sessions — clouds and CDNs sell it as a product.
+
+## Level 3: ECMP — many balancer machines, all active
+
+Inside the site, every L4 balancer machine **announces the same VIP** to the edge router over BGP. The router now has, say, eight equal next hops — **ECMP** (equal-cost multi-path). Per packet it hashes the **5-tuple** (src IP, src port, dst IP, dst port, protocol) to pick one.
+
+- The hash depends only on the connection, so **all packets of a connection reach the same balancer machine**, and connections spread over all eight. No standby.
+- A machine dies → its BGP session drops → the router removes it within seconds. A new machine announces the VIP and takes a share.
+- **The router doesn't rewrite anything** — destination IP and port stay the VIP; it only chooses which link to send the packet down.
+
+When the next-hop set changes, hash results change and **connections move to another balancer machine** ("resilient hashing" limits this to the removed machine's connections, but you can't count on it). The receiving machine must still pick the **same backend** — the job of level 4.
+
+## Level 4: The L4 load balancer fleet
+
+Each machine forwards each **connection** to one backend, reading only IPs and ports — no HTTP, no decryption ([layers](/networking/layers)) — so it handles millions of packets a second. Google's Maglev, Meta's Katran (on XDP) and Linux IPVS work this way; cloud "network load balancers" are the managed version.
+
+Since ECMP can move a connection between machines at any time, every machine must **compute** the same backend for the same connection:
+
+- **Hash the 5-tuple over the list of healthy backends.** Same list + same function on every machine → same choice, with no coordination.
+- **Consistent hash, not modulo.** With `hash % N`, changing N changes the answer for most connections, and each one that moves breaks. A consistent hash (Maglev's lookup table) moves only the connections that must: a removed backend's, or a fair share to a new one.
+- **Connection table.** Each machine also remembers connections it has forwarded and keeps them on their backend while the list changes. The hash is the fallback for connections it hasn't seen.
+
+Kill a balancer node, change the backend list, and switch hashing schemes:
+
+<LoadBalancerDemo />
+
+### Getting packets to the backend, and the reply back
+
+| Mode | To the backend | Reply | Trade-off |
+| --- | --- | --- | --- |
+| **NAT** | destination rewritten to the backend's IP | back through the balancer, which rewrites the source | simple; balancer carries both directions and holds per-connection state |
+| **Encapsulation** | original packet wrapped in an outer IP header to the backend, which unwraps it | straight from the backend to the client | the backend must accept the VIP as its own address |
+| **DSR** (MAC rewrite) | only the destination MAC changes | straight from the backend to the client | fastest; backend must be on the same subnet |
+
+Requests are small and responses big, so having replies skip the balancer (**direct server return**) cuts its load to a fraction. The backend replies with the VIP as source; the client never sees the balancer.
+
+**Health checks.** Every machine probes every backend every few seconds and drops failures; the consistent hash moves only that backend's connections. Each machine judges health on its own, so for a few seconds they can disagree.
+
+**Limits.** It balances **connections, not requests** — one client with one long connection lands on one backend. And it knows nothing about HTTP: no URL routing, no retries, no view of a backend that accepts connections but returns 500s.
+
+## Level 5: The L7 load balancer tier
+
+A tier of **L7 proxies** — Envoy, Nginx, HAProxy, a cloud application LB — sits behind the L4 fleet (or straight behind DNS in small setups). Each **terminates** TCP and [TLS](/networking/tls), reads every HTTP request, and opens its own connections to the services. Seeing each request, it can:
+
+- **route by content**: `/api/orders` → orders service, header `X-Canary: 1` → the new version;
+- **balance per request**, even over one client connection;
+- **retry** on another instance, time out, eject instances returning errors;
+- **add headers** such as the original client IP.
+
+| Algorithm | How | Good for | Weakness |
+| --- | --- | --- | --- |
+| Round robin | next instance in turn | identical instances, similar requests | ignores load |
+| Least connections / requests | fewest in flight | requests of varying cost | needs accurate counts |
+| Power of two choices | pick two at random, send to the less loaded | many proxies with local views | usually the best default |
+| Consistent hash on a key | hash of user ID / session / cache key | same user → same instance | hot keys |
+
+Power of two choices avoids the herd: with many proxies, "least loaded" makes them all pick the same instance at once; comparing two random ones doesn't.
+
+Costs: decrypting and parsing every request needs far more CPU than the L4 tier; there are **two connections** (client → proxy, proxy → service) whose timeouts must agree or you get sporadic 502s; and retries during overload multiply the load. A cloud application LB's DNS name resolves to **IPs that change** as it scales — point at the name, never a cached IP.
+
+## Level 6: Inside a Kubernetes cluster
+
+**Service virtual IPs.** A Service gets a virtual IP no machine owns. On **every node**, kube-proxy programs iptables or IPVS so a connection to that IP is **DNAT-ed** to one healthy pod — the choice happens in the kernel of the calling machine. No central box; every node balances its own outgoing connections. Pod lists come from the API and update as pods start, stop or fail readiness.
+
+**Headless Services.** No virtual IP: DNS returns all pod IPs and the client chooses. This enables **client-side load balancing** — gRPC clients and mesh sidecars (Envoy beside every pod) spread **requests** themselves, with no extra hop.
+
+**Long-lived connections.** HTTP/2 and gRPC send everything over one connection, and kernel-level balancing chose a pod once, when it opened. New pods get nothing until clients reconnect. Fix: balance per request (client-side or mesh), or cap connection age on the server.
+
+## Level 7: Small setups — two machines sharing one IP
+
+Two balancers (or databases) share a VIP **active–passive** with VRRP (keepalived): heartbeats several times a second; the active holds the VIP; if the passive stops hearing them it takes over and sends a **gratuitous ARP** ([local network](/networking/local-network)) so every host updates its cache to the new MAC.
+
+Half the hardware idles, failover takes seconds and drops connections, a broken heartbeat link can make **both** claim the VIP (*split brain*), and it only works within one local network.
+
+## One request through every level
+
+| Hop | Decision | What breaks |
+| --- | --- | --- |
+| DNS | region nearest the user's resolver | a failed region stays in caches until the TTL expires |
+| Internet routing | anycast → nearest site | BGP shift mid-connection → reset |
+| Edge router | ECMP hash → one L4 machine | machine dies → connections re-hashed; fine only if the next machine picks the same backend |
+| L4 balancer | consistent hash → backend; encapsulate | flapping health checks re-hash connections onto the wrong backend |
+| L7 proxy | terminate TLS, route by path, pick an instance | proxy idle timeout longer than the service's keep-alive → 502 |
+| Service | handle; reply via the proxy, skipping the L4 tier (DSR) | overload + retries from every proxy double the load |
+
+No machine sees all the traffic: DNS answers are spread over caches, anycast over the internet's routers, ECMP over the router's links, and every balancer and proxy is interchangeable and replaceable while traffic flows.
+
+## Where things go wrong
+
+| Where | Symptom | Protection |
+| --- | --- | --- |
+| DNS | users still hit a dead region after failover | low TTLs; anycast or a balancer in front |
+| L4 balancer | burst of resets when the backend list changes | consistent hashing; damped health checks; drain before removing |
+| L4 / Kubernetes | one backend hot, others idle (few long-lived connections, gRPC) | balance per request at L7 or client-side; cap connection age |
+| L7 proxy | sporadic 502s; load doubles under overload | proxy idle timeout < service keep-alive; retry budgets, idempotent-only retries |
+| VRRP pair | two machines answer for one IP | a third witness, or fencing |

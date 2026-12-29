@@ -1,0 +1,624 @@
+---
+title: "Handbook: DNS, HTTP and TLS by Hand"
+slug: handbook-protocols
+part: handbook
+order: 2
+itemsLabel: Exercises
+oneLiner: "In Go: resolve names yourself, build a DNS query byte by byte, speak HTTP/1.1 over a raw socket, then put TLS and mutual TLS on top with your own certificate authority."
+---
+
+## Setup
+
+Go 1.22+, `dig`, `curl`, `nc` and `openssl`; standard library only. One folder per program inside one module:
+
+```bash
+mkdir handbook && cd handbook && go mod init handbook
+mkdir resolve dnsquery httpserver realserver tlsserver tlsclient
+# save each program below as <folder>/main.go, then e.g.:
+go run ./resolve example.com
+```
+
+Run the TLS programs from the folder holding the certificates made in section 4.
+
+## 1. DNS from the command line
+
+```bash
+$ dig example.com                 # A record via your configured resolver; note the TTL column
+$ dig example.com AAAA            # IPv6 addresses
+$ dig www.github.com              # follow a CNAME to the real name
+$ dig example.com NS              # which servers are authoritative for the zone
+$ dig @8.8.8.8 example.com        # ask a specific recursive resolver
+$ dig @$(dig +short example.com NS | head -1) example.com
+                                  # ask the authoritative server directly (no cache in between)
+$ dig +trace example.com          # do the whole walk yourself: root → .com → example.com
+$ dig example.com | grep -A2 'ANSWER SECTION'   # run twice: the TTL counts down = it came from cache
+```
+
+<Crux label="What +trace shows">
+Root servers → `.com` servers → `example.com`'s name servers → the A record: the referral chain from the
+[DNS page](/networking/dns), with no cache.
+</Crux>
+
+## 2. DNS from code
+
+First through the OS resolver (what normal programs do), then speaking the DNS protocol directly.
+
+<Template name="Resolve a name through the OS" note="LookupIPAddr · A and AAAA · timing">
+
+```go
+// CONCRETE — ask the operating system's resolver for every address of a name, and time it.
+//   go run ./resolve example.com     ->  IPv4 and IPv6 addresses, then the time taken
+//   go run ./resolve nope.invalid    ->  "no such host": NXDOMAIN came back as an answer
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"time"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: resolve NAME")
+		os.Exit(2)
+	}
+	name := os.Args[1]
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second) // never wait forever on DNS
+	defer cancel()
+
+	start := time.Now()
+	// The same lookup net.Dial does before connecting: /etc/hosts first, then the configured resolver.
+	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, name)
+	took := time.Since(start)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lookup failed after %v: %v\n", took, err)
+		os.Exit(1)
+	}
+	for _, address := range addresses {
+		family := "IPv6 (AAAA)"
+		if address.IP.To4() != nil {
+			family = "IPv4 (A)   "
+		}
+		fmt.Printf("%s  %s\n", family, address.IP)
+	}
+	fmt.Printf("took %v\n", took)
+}
+```
+
+</Template>
+
+Go has a **pure-Go** resolver (reads `/etc/hosts`, `/etc/resolv.conf`, sends packets itself) and a **cgo** one (the
+C library's, follows every OS setting). To see or force the choice:
+
+```bash
+$ GODEBUG=netdns=go+1  go run ./resolve example.com   # "forcing use of the Go resolver"
+$ GODEBUG=netdns=cgo+1 go run ./resolve example.com   # "forcing use of the cgo resolver"
+```
+
+Neither caches in-process; only an OS cache (`systemd-resolved`, `mDNSResponder`) makes the second run faster.
+
+<Template name="A DNS query by hand, over UDP" note="12-byte header · labels · query ID · TTL">
+
+```go
+// CONCRETE — a DNS query built by hand and sent over UDP to a server you choose, skipping the OS entirely.
+//   go run ./dnsquery example.com 8.8.8.8   ->  two "A <address> ttl N" lines (TTL counts down on repeat runs)
+//   go run ./dnsquery nope.invalid 8.8.8.8  ->  rcode 3 (NXDOMAIN), 0 answers
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math/rand"
+	"net"
+	"os"
+	"strings"
+	"time"
+)
+
+// buildQuery writes the 12-byte header and one question: "type A, class IN, for this name".
+func buildQuery(id uint16, name string) []byte {
+	query := make([]byte, 12)
+	binary.BigEndian.PutUint16(query[0:], id)     // ID: the only thing that ties the reply to this question
+	binary.BigEndian.PutUint16(query[2:], 0x0100) // flags: "recursion desired" — resolver, do the walk for me
+	binary.BigEndian.PutUint16(query[4:], 1)      // 1 question; 0 answers, 0 authority, 0 additional
+	for _, label := range strings.Split(strings.TrimSuffix(name, "."), ".") {
+		query = append(query, byte(len(label))) // each label is length-prefixed: 7"example" 3"com" 0
+		query = append(query, label...)
+	}
+	query = append(query, 0)          // the empty root label ends the name
+	query = append(query, 0, 1, 0, 1) // type A (1), class IN (1)
+	return query
+}
+
+// skipName steps over a name in the reply. Names may end in a 2-byte pointer (top bits 11) to an earlier name.
+func skipName(message []byte, offset int) int {
+	for offset < len(message) {
+		length := int(message[offset])
+		if length == 0 {
+			return offset + 1
+		}
+		if length&0xC0 == 0xC0 { // compression pointer: 2 bytes, and the name ends here
+			return offset + 2
+		}
+		offset += 1 + length
+	}
+	return offset
+}
+
+func main() {
+	if len(os.Args) != 3 {
+		fmt.Fprintln(os.Stderr, "usage: dnsquery NAME SERVER_IP")
+		os.Exit(2)
+	}
+	name, server := os.Args[1], os.Args[2]
+
+	// "Dial" on UDP sends nothing: it fixes the destination so Write/Read can be used.
+	conn, err := net.Dial("udp", net.JoinHostPort(server, "53"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer conn.Close()
+
+	id := uint16(rand.Intn(65536)) // random, so a forged reply has to guess it
+	query := buildQuery(id, name)
+	fmt.Printf("query: %d bytes, id %d\n", len(query), id)
+	if _, err := conn.Write(query); err != nil { // one datagram = the whole question
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second)) // UDP never tells you it was lost
+	reply := make([]byte, 1232)
+	n, err := conn.Read(reply)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "no reply (lost, or nobody there):", err)
+		os.Exit(1)
+	}
+	reply = reply[:n]
+
+	if binary.BigEndian.Uint16(reply[0:]) != id {
+		fmt.Fprintln(os.Stderr, "reply ID doesn't match — not an answer to our question")
+		os.Exit(1)
+	}
+	flags := binary.BigEndian.Uint16(reply[2:])
+	truncated := flags&0x0200 != 0 // TC: didn't fit in UDP; a real client would retry over TCP
+	rcode := flags & 0x000F        // 0 = OK, 3 = NXDOMAIN (name doesn't exist)
+	answers := int(binary.BigEndian.Uint16(reply[6:]))
+	fmt.Printf("reply: %d bytes, rcode %d, truncated %v, %d answers\n", n, rcode, truncated, answers)
+
+	offset := skipName(reply, 12) + 4 // skip our question echoed back (name + type + class)
+	for i := 0; i < answers && offset < len(reply); i++ {
+		offset = skipName(reply, offset)
+		recordType := binary.BigEndian.Uint16(reply[offset:])
+		ttl := binary.BigEndian.Uint32(reply[offset+4:]) // seconds this answer may be cached
+		length := int(binary.BigEndian.Uint16(reply[offset+8:]))
+		data := reply[offset+10 : offset+10+length]
+		switch recordType {
+		case 1:
+			fmt.Printf("  A     %-16s ttl %d\n", net.IP(data), ttl)
+		case 5:
+			fmt.Printf("  CNAME (alias)          ttl %d\n", ttl)
+		default:
+			fmt.Printf("  type %d                ttl %d\n", recordType, ttl)
+		}
+		offset += 10 + length
+	}
+}
+```
+
+</Template>
+
+```bash
+$ go run ./dnsquery example.com 8.8.8.8       # two A records; run again — the TTL has counted down
+$ go run ./dnsquery www.github.com 1.1.1.1    # a CNAME first, then the A record of the real name
+$ go run ./dnsquery nope.invalid 8.8.8.8      # 0 answers, rcode 3 = NXDOMAIN: "doesn't exist" is an answer
+$ go run ./dnsquery example.com 10.255.255.1  # nobody there: "i/o timeout" — nothing retries for you
+```
+
+The question fits in one ~30-byte datagram; the reply is matched **only by the 16-bit ID** (what cache poisoning
+targets — [security](/networking/security)); a lost datagram is resent only if your code does it.
+
+## 3. HTTP/1.1 over a raw socket
+
+Text over TCP with two framing rules: headers end at an empty line, the body is `Content-Length` bytes. The
+`bufio.Reader` cuts requests out of the [byte stream](/networking/tcp).
+
+<Template name="HTTP/1.1 server on a raw TCP socket" note="request line · headers · Content-Length · keep-alive">
+
+```go
+// CONCRETE — HTTP/1.1 by hand on a raw TCP socket: read the request line and headers up to the empty line,
+// then exactly Content-Length bytes of body; answer; loop for the next request on the same connection.
+//   go run ./httpserver &
+//   curl -v localhost:8080/hello   ->  "hello, you asked for /hello"
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func main() {
+	listener, err := net.Listen("tcp", ":8080") // socket + bind + listen
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Println("listening on :8080")
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			continue
+		}
+		go serve(conn) // one goroutine per connection
+	}
+}
+
+func serve(conn net.Conn) {
+	defer conn.Close()
+	// TCP hands us a byte stream; the bufio.Reader buffers it so we can cut requests out of it.
+	reader := bufio.NewReader(conn)
+	for {
+		// Idle keep-alive timeout: no next request within 30 s → close.
+		conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+
+		// 1. Request line: "GET /hello HTTP/1.1"
+		requestLine, err := reader.ReadString('\n')
+		if err != nil {
+			return // client closed, or idle timeout
+		}
+		parts := strings.Fields(requestLine)
+		if len(parts) != 3 {
+			io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
+		method, path := parts[0], parts[1]
+
+		// 2. Headers, one per line, until an empty line.
+		contentLength := 0
+		closeAfter := false
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				break // end of headers
+			}
+			key, value, _ := strings.Cut(line, ":")
+			key, value = strings.ToLower(strings.TrimSpace(key)), strings.TrimSpace(value)
+			switch key {
+			case "content-length":
+				contentLength, _ = strconv.Atoi(value)
+			case "connection":
+				closeAfter = strings.EqualFold(value, "close")
+			}
+		}
+
+		// 3. Body: exactly Content-Length bytes, however many TCP reads that takes.
+		body := make([]byte, contentLength)
+		if _, err := io.ReadFull(reader, body); err != nil {
+			return
+		}
+
+		// 4. Reply. Content-Length tells the client where OUR body ends, so the connection can be reused.
+		var text string
+		if method == "POST" && path == "/echo" {
+			text = fmt.Sprintf("you sent %d bytes: %s\n", len(body), body)
+		} else {
+			text = fmt.Sprintf("hello, you asked for %s\n", path)
+		}
+		connectionHeader := "keep-alive"
+		if closeAfter {
+			connectionHeader = "close"
+		}
+		fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: %s\r\n\r\n%s",
+			len(text), connectionHeader, text)
+		log.Printf("%s %s %s (%d body bytes)", conn.RemoteAddr(), method, path, len(body))
+
+		if closeAfter {
+			return
+		}
+	}
+}
+```
+
+</Template>
+
+```bash
+$ go run ./httpserver &
+$ curl -v localhost:8080/hello                 # see the exact request and response text
+$ curl -v localhost:8080/a localhost:8080/b    # "Re-using existing connection" = keep-alive worked
+$ printf 'GET /raw HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' | nc localhost 8080   # speak HTTP yourself
+$ (printf 'POST /echo HTTP/1.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nab'; sleep 1; printf 'cde') | nc localhost 8080
+                                               # body split across two TCP sends: still "you sent 5 bytes: abcde"
+```
+
+### What a real server adds
+
+`net/http` adds full writes, chunked bodies, header limits and correct keep-alive. Its timeouts default to "wait
+forever" — set them:
+
+<Template name="The same server with net/http" note="ReadHeaderTimeout · ReadTimeout · WriteTimeout · IdleTimeout">
+
+```go
+// CONCRETE — the same server with net/http: parsing, keep-alive, chunked bodies and limits are done for you.
+// What you still must choose are the timeouts — the defaults are "wait forever".
+//   go run ./realserver &
+//   curl localhost:8081/hello   ->  "hello, you asked for /hello"
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"time"
+)
+
+func main() {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "hello, you asked for %s\n", r.URL.Path)
+	})
+	server := &http.Server{
+		Addr:              ":8081",
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,  // slowloris: headers must arrive within 5 s
+		ReadTimeout:       15 * time.Second, // whole request, body included
+		WriteTimeout:      15 * time.Second, // writing the response
+		IdleTimeout:       60 * time.Second, // keep-alive connection with no next request
+		MaxHeaderBytes:    1 << 20,          // 1 MB of headers at most
+	}
+	log.Println("listening on :8081")
+	log.Fatal(server.ListenAndServe())
+}
+```
+
+</Template>
+
+`ReadHeaderTimeout` stops *slowloris*: a client sending one header byte every 29 s to hold a connection forever.
+
+## 4. Your own certificate authority
+
+Locally you play the public CA yourself — the [TLS page](/networking/tls)'s chain of trust, every role yours.
+
+<Template name="Make a CA, a server cert and a client cert" note="openssl · SAN is what clients check" open>
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout ca.key -out ca.crt -subj "/CN=My Test CA"
+openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n" > server.ext
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -days 90 -out server.crt -extfile server.ext
+openssl req -newkey rsa:2048 -nodes -keyout client.key -out client.csr -subj "/CN=client.internal"
+printf "extendedKeyUsage=clientAuth\n" > client.ext
+openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -days 90 -out client.crt -extfile client.ext
+
+# Inspect what you made
+openssl x509 -in server.crt -noout -subject -issuer -dates -ext subjectAltName
+openssl verify -CAfile ca.crt server.crt       # → server.crt: OK
+```
+
+</Template>
+
+Shortcut: `mkcert -install && mkcert localhost 127.0.0.1` also adds the CA to your system trust store.
+
+## 5. A TLS server
+
+A TCP listener where `crypto/tls` runs the [handshake](/networking/tls) on each accepted connection. `-mtls` turns
+it into section 7's server.
+
+<Template name="TLS server with crypto/tls" note="certificate + key · TLS 1.2 minimum · -mtls">
+
+```go
+// CONCRETE — a TLS server: TCP accept -> TLS handshake -> read a request -> reply, all encrypted.
+// With -mtls it also demands a client certificate signed by our CA (mutual TLS) and listens on 9443.
+//   go run ./tlsserver &          ->  :8443
+//   go run ./tlsserver -mtls &    ->  :9443
+package main
+
+import (
+	"bufio"
+	"crypto/tls"
+	"crypto/x509"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+)
+
+func main() {
+	mutual := flag.Bool("mtls", false, "require a client certificate signed by ca.crt")
+	flag.Parse()
+
+	// The certificate chain we present, and the private key that proves we own it.
+	certificate, err := tls.LoadX509KeyPair("server.crt", "server.key")
+	if err != nil {
+		log.Fatal(err)
+	}
+	config := &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		MinVersion:   tls.VersionTLS12, // refuse anything older
+	}
+	address := ":8443"
+	if *mutual {
+		caPEM, err := os.ReadFile("ca.crt")
+		if err != nil {
+			log.Fatal(err)
+		}
+		trusted := x509.NewCertPool()
+		trusted.AppendCertsFromPEM(caPEM)
+		config.ClientCAs = trusted                         // client certs must chain to OUR CA
+		config.ClientAuth = tls.RequireAndVerifyClientCert // no valid client cert → handshake fails
+		address = ":9443"
+	}
+
+	// tls.Listen = a normal TCP listener whose accepted connections run the TLS handshake first.
+	listener, err := tls.Listen("tcp", address, config)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Println("TLS listening on", address, "mtls:", *mutual)
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			continue
+		}
+		go serve(conn.(*tls.Conn))
+	}
+}
+
+func serve(conn *tls.Conn) {
+	defer conn.Close()
+	if err := conn.Handshake(); err != nil { // keys agreed, certificates checked
+		log.Println("handshake failed:", err)
+		return
+	}
+	state := conn.ConnectionState()
+	who := "anonymous"
+	if len(state.PeerCertificates) > 0 {
+		who = state.PeerCertificates[0].Subject.CommonName // identity comes from the VERIFIED cert
+	}
+	version := tls.VersionName(state.Version)
+	cipher := tls.CipherSuiteName(state.CipherSuite)
+	log.Printf("%s: %s, %s, client %s", conn.RemoteAddr(), version, cipher, who)
+
+	// Read the request line (enough for curl and our client), then answer.
+	if _, err := bufio.NewReader(conn).ReadString('\n'); err != nil {
+		return
+	}
+	text := fmt.Sprintf("hello %s over %s (%s)\n", who, version, cipher)
+	fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(text), text)
+}
+```
+
+</Template>
+
+```bash
+$ go run ./tlsserver &
+$ curl --cacert ca.crt https://localhost:8443/       # → hello anonymous over TLS 1.3 (...)
+$ curl https://localhost:8443/                       # fails (exit 60): your CA isn't in the system trust store
+$ curl --cacert ca.crt https://127.0.0.1:8443/       # works: 127.0.0.1 is in the SAN
+$ curl --cacert ca.crt --resolve api.test:8443:127.0.0.1 https://api.test:8443/
+                                                     # fails (exit 60): "api.test" isn't in the SAN
+$ openssl s_client -connect localhost:8443 -servername localhost -CAfile ca.crt </dev/null
+                                                     # the handshake: chain, version, cipher, "Verify return code: 0 (ok)"
+$ openssl s_client -connect example.com:443 -servername example.com -showcerts </dev/null
+                                                     # a real chain: leaf → intermediate, issued by a public CA
+```
+
+`--resolve` connects to your chosen IP but sends and checks the typed name — test a certificate before DNS points
+at the server. Failed curls appear in the server log as "bad certificate" / "unknown certificate authority" alerts.
+
+## 6. A TLS client that checks the certificate
+
+Trusts only `ca.crt`, sends the wanted name as SNI, and requires the SAN to cover it.
+
+<Template name="TLS client with chain and hostname checks" note="RootCAs · ServerName · client certificate">
+
+```go
+// CONCRETE — a TLS client that does the checks from the TLS page itself: the chain up to a CA we trust,
+// and that the certificate covers the name we asked for. Optionally presents a client certificate (mTLS).
+//   go run ./tlsclient 127.0.0.1 8443 localhost                         ->  verified ... hello anonymous
+//   go run ./tlsclient 127.0.0.1 8443 api.test                          ->  hostname mismatch
+//   go run ./tlsclient 127.0.0.1 9443 localhost client.crt client.key   ->  hello client.internal
+package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"time"
+)
+
+func main() {
+	if len(os.Args) != 4 && len(os.Args) != 6 {
+		fmt.Fprintln(os.Stderr, "usage: tlsclient IP PORT EXPECTED_NAME [CLIENT_CERT CLIENT_KEY]")
+		os.Exit(2)
+	}
+	ip, port, expectedName := os.Args[1], os.Args[2], os.Args[3]
+
+	caPEM, err := os.ReadFile("ca.crt")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	trusted := x509.NewCertPool()
+	trusted.AppendCertsFromPEM(caPEM)
+
+	config := &tls.Config{
+		RootCAs:    trusted,      // trust ONLY our CA, not the system's list
+		ServerName: expectedName, // sent as SNI, and the name the certificate's SAN must contain
+		MinVersion: tls.VersionTLS12,
+	}
+	if len(os.Args) == 6 {
+		clientCert, err := tls.LoadX509KeyPair(os.Args[4], os.Args[5])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		config.Certificates = []tls.Certificate{clientCert} // shown only if the server asks
+	}
+
+	// Connect to the IP we chose, but check the certificate against expectedName.
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(ip, port), config)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "handshake failed:", err)
+		os.Exit(1)
+	}
+	defer conn.Close()
+
+	leaf := conn.ConnectionState().PeerCertificates[0]
+	fmt.Printf("verified: %s, issued by %s, valid until %s\n",
+		leaf.Subject.CommonName, leaf.Issuer.CommonName, leaf.NotAfter.Format("2006-01-02"))
+
+	fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", expectedName)
+	// In TLS 1.3 the server checks our certificate AFTER our side of the handshake is done,
+	// so a rejection shows up here, on the first read.
+	response, err := io.ReadAll(conn)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "rejected:", err)
+		os.Exit(1)
+	}
+	fmt.Print(string(response))
+}
+```
+
+</Template>
+
+```bash
+$ go run ./tlsclient 127.0.0.1 8443 localhost   # verified: localhost, issued by My Test CA ... hello anonymous
+$ go run ./tlsclient 127.0.0.1 8443 api.test
+handshake failed: tls: failed to verify certificate: x509: certificate is valid for localhost, not api.test
+```
+
+Same server and certificate; only the expected name differs. A valid certificate for *another* name proves nothing.
+
+## 7. Mutual TLS
+
+```bash
+$ go run ./tlsserver -mtls &                                              # listens on :9443
+$ go run ./tlsclient 127.0.0.1 9443 localhost client.crt client.key      # → hello client.internal over TLS 1.3
+$ go run ./tlsclient 127.0.0.1 9443 localhost                            # → rejected: remote error: tls: certificate required
+$ curl --cacert ca.crt https://localhost:9443/                           # rejected the same way (exit 56)
+$ curl --cacert ca.crt --cert client.crt --key client.key https://localhost:9443/         # → hello client.internal
+```
+
+The server learns the client's identity **from the verified certificate** (`client.internal`). In TLS 1.3 the
+server checks the client cert after the client's handshake ends, so a rejection arrives on the client's **first read**.
+
+**Try this:** sign a client cert with a second CA. The handshake fails: valid cert, untrusted CA — mTLS access control.

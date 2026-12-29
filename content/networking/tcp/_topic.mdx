@@ -1,0 +1,241 @@
+---
+title: 6. TCP and UDP — Down to the Kernel
+slug: tcp
+part: journey
+order: 6
+itemsLabel: Questions
+oneLiner: "Number every byte, acknowledge what arrived, resend what didn't — and the queues, buffers and timers the kernel keeps per socket to do it."
+---
+
+IP ([page 4](/networking/ip-routing)) delivers packets best-effort: lost, reordered, duplicated. TCP turns that into
+an ordered, complete byte stream, inside the kernels of the two end machines only. The core idea: **number every
+byte, the receiver acknowledges what arrived, the sender resends what isn't acknowledged in time.**
+
+## The three-way handshake
+
+Each side numbers its bytes from a **random initial sequence number** (so stale packets from an old connection on
+the same 4-tuple, or forged ones, don't fit). Each side must announce its number and hear it was received.
+
+<Sequence title="Three-way handshake" actors="Client, Server">
+  <Msg from="Client" to="Server">SYN — my bytes start at x</Msg>
+  <Event at="Server">half-open entry in the SYN queue</Event>
+  <Msg from="Server" to="Client">SYN-ACK — got x; my bytes start at y</Msg>
+  <Event at="Client" tone="good">client: ESTABLISHED</Event>
+  <Msg from="Client" to="Server">ACK — got y</Msg>
+  <Event at="Server" tone="good">server: ESTABLISHED, moved to the accept queue</Event>
+</Sequence>
+
+Four facts (two numbers, two acknowledgements); the middle message carries two of them, so three messages. Options
+are agreed here and fixed for the connection: MSS, window scale, SACK, timestamps.
+
+- **Cost:** one round trip before any data.
+- **Lost SYN:** the client retries after 1 s, 2, 4, 8…; Linux gives up after ~2 minutes. A sudden +1 s or +3 s on
+  some connects is a retried SYN.
+
+### The SYN queue and the accept queue
+
+The kernel completes handshakes by itself; your program collects the results with `accept` whenever it gets to it.
+
+<Flow title="From SYN to accept()">
+  <Step actor="Client" title="SYN arrives">
+    <Breaks>Nothing listens on the port: the kernel replies RST → "connection refused" in one round trip.</Breaks>
+  </Step>
+  <Step actor="Server kernel" title="Half-open entry in the SYN queue; reply SYN-ACK">
+    <Breaks>SYN flood fills it: the kernel switches to SYN cookies — state encoded in the SYN-ACK, nothing stored until a real ACK returns.</Breaks>
+  </Step>
+  <Step actor="Server kernel" title="Final ACK — full socket moves to the accept queue">
+    The client already thinks it's connected and may send; bytes wait in the new socket's receive buffer.
+    <Breaks>Accept queue full (app too slow): Linux drops the ACK, the client retries, connects take 1 s, 3 s or time out — with nothing in the server's logs.</Breaks>
+  </Step>
+  <Step actor="Server app" title="accept() returns the connected socket">
+    Accept queue size = the <strong>backlog</strong> passed to <code>listen</code>, capped by a system limit (4096 on recent Linux).
+  </Step>
+</Flow>
+
+## What the kernel keeps per TCP socket
+
+| Part | Holds |
+| --- | --- |
+| Identity | local IP:port, remote IP:port |
+| State | connection state, sequence numbers, windows, RTT estimate |
+| **Write queue — not yet sent** | bytes you wrote that the windows don't allow out yet |
+| **Retransmit queue** | segments sent but not acknowledged; resent from here |
+| **Out-of-order queue** | segments that arrived ahead of a gap |
+| **Receive queue** | in-order bytes your program hasn't read |
+| Wait queue | threads blocked until readable/writable |
+
+The two write queues count against the **send buffer** (full → `write` blocks). Receive + out-of-order count against
+the **receive buffer**; its free space is the **window** advertised in every ACK. The kernel autotunes both up to a
+system limit. Lookup tables index listening sockets by local IP:port and connected sockets by 4-tuple.
+
+| Timer | Fires when | Does |
+| --- | --- | --- |
+| Retransmission | oldest unacked segment waited past the RTT estimate (min 200 ms) | resend, double the timeout; eventually kill the connection |
+| Delayed ACK | receiver held an ACK up to ~40 ms hoping to combine it | send the ACK alone |
+| Zero-window probe | peer advertised window 0 | ask periodically if space opened |
+| Keepalive (if on) | connection silent for long (default 2 h) | probe the peer |
+| TIME_WAIT | 60 s after this side closed first | free the 4-tuple |
+
+## write() and read(), down to the wire
+
+<Flow title="Sending">
+  <Step actor="Your process" title="write(fd, bytes)">
+    System call: user mode → kernel mode.
+  </Step>
+  <Step actor="Kernel" title="Copy into the send buffer and return">
+    <strong>The call returns here.</strong> Nothing has left the machine.
+    <Breaks>Send buffer full (peer reads slowly): write blocks, or returns "try again" on a non-blocking socket — backpressure reaches your code.</Breaks>
+  </Step>
+  <Step actor="Kernel · TCP/IP" title="Cut into MSS-sized segments, add headers, route">
+    Each segment stays in the retransmit queue until acknowledged.
+  </Step>
+  <Step actor="Kernel · driver" title="Put the packet in the NIC's transmit ring">
+    A ring of slots in RAM shared with the card.
+  </Step>
+  <Step actor="NIC" title="Reads the packet from RAM by itself (DMA), sends it, raises an interrupt">
+    The CPU doesn't move the bytes.
+  </Step>
+</Flow>
+
+<Flow title="Receiving">
+  <Step actor="NIC" title="Frame arrives; card writes it into a receive ring (DMA)">
+    Keeps only frames for its own MAC or broadcast (<a href="/networking/local-network">page 3</a>).
+    <Breaks>Ring full under load: the card drops packets — seen only as retransmissions.</Breaks>
+  </Step>
+  <Step actor="Kernel" title="Interrupt (or batched polling under load), strip headers, find the socket by 4-tuple">
+    <Breaks>No socket matches: reply RST.</Breaks>
+  </Step>
+  <Step actor="Kernel · TCP" title="Check checksum and that the sequence number is inside the window">
+    <Breaks>Outside the window (old duplicate, forged): discard, re-send current ACK.</Breaks>
+  </Step>
+  <Step actor="Kernel · TCP" title="Process the ACK field: free acknowledged data from the retransmit queue">
+    Wakes a writer blocked on a full send buffer; measures RTT; adjusts the congestion window.
+  </Step>
+  <Step actor="Kernel · TCP" title="Place the data">
+    Next expected byte → receive queue, then pull in anything from the out-of-order queue that now fits. Ahead of a
+    gap → out-of-order queue, and ACK at once (duplicate ACK + SACK ranges).
+    <Breaks>Receive buffer full (app not reading): window shrinks towards zero; sender stops.</Breaks>
+  </Step>
+  <Step actor="Your process" title="read(fd) copies whatever is in the receive queue">
+    Maybe half a message, maybe three. A read of 0 = peer closed.
+  </Step>
+</Flow>
+
+- **A successful `write` proves nothing about delivery** — only an application reply does.
+- **TCP is a byte stream.** Two writes of 100 bytes can arrive as one read of 200. Protocols mark boundaries
+  themselves: a length prefix (Kafka, Redis, gRPC) or a delimiter + length (HTTP).
+- **Every hop costs CPU:** a mode switch per call, a copy each way, an interrupt per batch. Batching and zero-copy
+  (`sendfile`, used by Kafka) cut it.
+
+## Sequence numbers, ACKs and loss
+
+- Each segment carries the **sequence number** of its first byte.
+- The receiver ACKs the **next byte it expects**. "ACK 3001" = everything up to 3000. ACKs are cumulative, so a lost
+  ACK is covered by the next.
+- Bytes are handed to the app **only in order**.
+
+Loss is detected two ways:
+
+1. **Timeout** — no ACK within the retransmission timer → resend, double the timer.
+2. **Three duplicate ACKs** — later segments keep arriving, each repeating the same ACK → resend now (*fast
+   retransmit*). With **SACK** the receiver lists the ranges it has, so only holes are resent.
+
+Click segments to lose them, then step through each kernel's queues. Lose the **first** (every later one triggers a
+duplicate ACK) and the **last** (no duplicates — the timer must fire).
+
+<TcpDemo />
+
+**Head-of-line blocking:** bytes that arrived sit unreadable in the out-of-order queue until the hole is filled. One
+loss stalls everything behind it — including unrelated requests sharing the connection (HTTP/2), which is why HTTP/3
+left TCP.
+
+## Flow control
+
+Every ACK carries the **window** (free receive buffer). The sender never has more than that unacknowledged in flight.
+An app that stops reading drives the window to **zero**; the sender stops and probes.
+
+- Backpressure reaches the sender: its write queue fills and `write` blocks.
+- **Throughput ≤ window ÷ RTT.** The 16-bit field allows 64 KB (≈5 Mbit/s at 100 ms); the window-scale option raises it
+  to ~1 GB. Filling a link needs window ≥ **bandwidth × RTT**.
+
+## Congestion control
+
+Routers can't say "slow down", so each sender keeps a **congestion window** — its estimate of what the path can take —
+and sends at most min(congestion window, receive window).
+
+1. **Slow start:** begin at ~10 segments (~14 KB), double every RTT.
+2. **Congestion avoidance:** past a threshold, +1 segment per RTT.
+3. **On loss:** cut the window (CUBIC, Linux default: to 70%), grow again. **BBR** instead measures bandwidth and min
+   RTT, better on lossy Wi-Fi/mobile links.
+
+- A new connection is slow: a 1 MB response takes ~7 RTTs. Idle connections drop back to slow start.
+- 1% loss can cut throughput several times.
+- **Nagle + delayed ACK:** a request written in two pieces can wait ~40 ms. RPC and DB clients set `TCP_NODELAY`.
+
+## Closing: FIN, RST, TIME_WAIT, CLOSE_WAIT
+
+<Sequence title="Normal close — the client closes first" actors="Client, Server">
+  <Msg from="Client" to="Server">FIN — I'm done sending</Msg>
+  <Msg from="Server" to="Client" reply>ACK</Msg>
+  <Event at="Server">CLOSE_WAIT until the server app calls close</Event>
+  <Msg from="Server" to="Client">FIN</Msg>
+  <Msg from="Client" to="Server" reply>ACK</Msg>
+  <Event at="Client" tone="info">TIME_WAIT: hold the 4-tuple for 60 s</Event>
+</Sequence>
+
+- **TIME_WAIT (the side that closed first, 60 s on Linux):** someone must answer a resent FIN if the last ACK was lost,
+  and stray packets of the old connection must expire before the 4-tuple is reused. Cost: one local port per closed
+  connection for a minute — ~28,000 ports ÷ 60 s ≈ **470 new connections/s to one destination**, then
+  "cannot assign requested address".
+- **CLOSE_WAIT:** the peer closed, **your app hasn't**. The kernel can't close for you. It never times out; thousands
+  of them = a leak on an error path.
+- **RST** kills a connection at once: no such port/connection, close with unread data, a restarted peer, or a
+  firewall/LB idle timeout. The other side sees "connection reset by peer".
+- **Dead peer:** power loss or a forgetful NAT sends nothing — your side stays ESTABLISHED. A write fails after ~15
+  min of retransmits; a read without timeout waits forever; keepalive starts after 2 h. Use read timeouts, heartbeats,
+  and pools that recycle idle connections.
+
+| State | Many of them suggests |
+| --- | --- |
+| SYN_SENT | server or firewall not answering |
+| SYN_RECV | SYN flood, or clients that can't receive the SYN-ACK |
+| CLOSE_WAIT | leak in our code |
+| FIN_WAIT_2 | the peer's app isn't closing |
+| TIME_WAIT | many short outbound connections — reuse them |
+
+## UDP
+
+UDP adds only **ports and a checksum** to IP: no connection, ACKs, ordering, retransmission, flow or congestion
+control. Each send is one **datagram**, delivered whole or not at all. Used where TCP's price is wrong: DNS (one
+question, one answer), voice/video (late = useless), QUIC (new behaviour without kernel upgrades).
+
+UDP in the kernel:
+
+- **No per-peer state.** One socket bound to a port receives from anyone, matched by destination IP:port.
+- **One receive queue of whole datagrams;** each `read` returns exactly one (excess beyond your buffer is discarded).
+- **Queue full → new datagrams dropped**, counted in "receive buffer errors". No window, no signal to the sender.
+- **Send** passes straight to IP; nothing kept for retransmission. Bigger than the MTU → IP fragments; lose one,
+  lose the datagram.
+- **Nothing listening:** ICMP "port unreachable", which the sender may never see.
+
+| | TCP | UDP |
+| --- | --- | --- |
+| Setup | 1 RTT handshake | none |
+| Kernel state | queues, timers, windows per connection | one receive queue per socket |
+| Delivery | all bytes, in order, or an error | each datagram maybe, any order |
+| Boundaries | none (stream) | kept |
+| Slow receiver | sender paused | datagrams dropped |
+
+## Connection reuse and pools
+
+A new connection costs DNS + 1 RTT (TCP) + 1–2 RTT (TLS) + slow start, and leaves TIME_WAIT behind. So clients keep
+connections open: HTTP **keep-alive** and **connection pools**.
+
+- **Stale connections:** a server, LB or NAT drops an idle connection silently. Set the pool's max idle time below
+  every idle timeout on the path; retry idempotent requests once on a fresh connection.
+- **Sizing:** too small → requests queue inside your service; too large → instances × connections exhaust the
+  database's connection limit.
+- **Max lifetime:** an L4 balancer picks a backend per connection, so new backends get nothing until connections
+  recycle ([load balancing](/networking/load-balancing)).
+
+Next, anyone on the path can still read or alter these bytes: [page 7, TLS](/networking/tls).

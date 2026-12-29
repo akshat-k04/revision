@@ -1,0 +1,10 @@
+---
+title: Is gRPC an application protocol or a framework?
+order: 1
+---
+
+<Crux label="Answer">
+**A framework that defines its own wire rules on top of HTTP/2.** Protobuf encodes the messages, gRPC adds method
+paths, a 5-byte length prefix per message, deadlines and status trailers, and HTTP/2 carries it all as ordinary
+POST requests. See [gRPC](#grpc-an-rpc-framework-on-http2).
+</Crux>

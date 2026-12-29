@@ -1,0 +1,10 @@
+---
+title: TLS ends at the load balancer. Is the traffic still encrypted between the balancer and your service?
+order: 3
+---
+
+The browser shows a padlock; your service receives plain HTTP on 8080 from the balancer.
+
+<Crux label="Answer">
+**No — after the balancer it's plain text.** The padlock covers one connection, browser ↔ balancer; the balancer decrypted to route by URL and opened a separate connection. Anything on the internal path can read it. Re-encrypt, use mTLS, or pass TLS through to the service.
+</Crux>

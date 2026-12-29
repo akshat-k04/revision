@@ -1,0 +1,196 @@
+---
+title: 1. The Kernel, Sockets and Ports
+slug: kernel-sockets
+part: journey
+order: 1
+itemsLabel: Questions
+oneLiner: "A process can't touch another process or the network card. The kernel can — the socket is the handle it gives out, the file descriptor is how you hold it, the port is how arriving bytes find it."
+---
+
+Every process has its own virtual memory and no access to hardware. So all communication has one shape:
+**process → kernel → (something) → kernel → process**. Networking is the case where the "something" is another
+machine.
+
+## How processes talk on one machine
+
+| Mechanism | What the kernel does | Limit |
+| --- | --- | --- |
+| **Pipe** | keeps a byte buffer; one process writes, another reads | one direction; usually related processes |
+| **Shared memory** | maps the same physical pages into two processes | fastest; processes coordinate access themselves |
+| **Unix domain socket** | a two-way channel between any two processes, named by a file path | same machine only |
+
+Each is a **kernel-owned buffer** with a file descriptor on each side. A network connection is the same idea with
+the two buffers in two different kernels, moved between them by network cards.
+
+## The socket
+
+A **socket** is a kernel object for one end of a communication channel. The program holds a socket; the kernel
+does everything below it. Networking lives in the kernel because one card serves many processes (only the kernel
+can decide whose bytes these are), protocols must keep running while your process sleeps (TCP retransmits on a
+kernel timer), and the kernel enforces who may use which port.
+
+### Family and type, fixed at creation
+
+`socket(family, type, protocol)` fixes two things for the socket's whole life. **Family** decides what an address
+looks like; **type** decides what delivery it promises. Protocol is almost always 0 — "the usual one": TCP for an
+Internet stream, UDP for an Internet datagram.
+
+| Family | Type | You get | Addressed by | In Go |
+| --- | --- | --- | --- | --- |
+| `AF_INET` / `AF_INET6` | `SOCK_STREAM` | **TCP** | IP + port | `net.Listen("tcp", …)` |
+| `AF_INET` / `AF_INET6` | `SOCK_DGRAM` | **UDP** | IP + port | `net.ListenPacket("udp", …)` |
+| `AF_UNIX` | `SOCK_STREAM` | local stream — no IP, no TCP | file path | `net.Listen("unix", path)` |
+| `AF_UNIX` | `SOCK_DGRAM` | local messages | file path | `net.ListenPacket("unixgram", path)` |
+| `AF_INET` | `SOCK_RAW` | raw IP packets, you write headers above IP | IP only, no port | `net.ListenIP("ip4:icmp", …)` |
+
+- **Type decides what `read` returns:** a stream returns any number of bytes with no boundaries; a datagram socket
+  returns exactly one message per read ([page 6](/networking/tcp)).
+- **Family decides what `bind`/`connect` take:** IP + port, or a path.
+
+In Go the network name (`"tcp"`, `"udp"`, `"unix"`) picks both, and `net.Listen` runs `socket`, `bind` and
+`listen` in one call. Code at both levels:
+[raw system calls](/networking/handbook-sockets#1-a-server-from-raw-system-calls),
+[UDP](/networking/handbook-sockets#4-udp-datagrams-no-connection),
+[Unix sockets](/networking/handbook-sockets#5-local-sockets-no-ip-no-port).
+
+## File descriptors
+
+The socket lives in kernel memory, so the process can't hold a pointer to it. Instead the kernel keeps a
+**file descriptor table per process**, and a **file descriptor is an index into that table**. On every system call
+the kernel looks the number up in *that process's* table — a process can't name another's socket, and a made-up
+number fails with "bad file descriptor".
+
+Click a number to follow it into the kernel; try `fork()`, `close` and `accept()`.
+
+<FdTableDemo />
+
+| Level | Holds |
+| --- | --- |
+| **Descriptor slot** (one table per process) | pointer to an open file description + close-on-exec flag |
+| **Open file description** (shareable) | open mode (read/write, non-blocking), file offset, **reference count**, pointer to the object |
+| **Object** | a file's inode, a pipe buffer, or the socket with its buffers and TCP state |
+
+### Rules that follow
+
+- **Lowest free number wins.** 0, 1, 2 are stdin, stdout, stderr, so the first socket is usually 3, and a closed
+  number is handed out again on the next open.
+- **`fork` and `dup` share, not copy.** Both slots point at the same open file description; its refcount goes up.
+  That's how a shell wires pipes and how Nginx workers accept on one listening socket.
+- **`close` drops a reference.** The socket closes — and TCP sends FIN — only when the **last** reference goes.
+  A forking server whose parent forgets to close its copy never ends the client's connection. (`shutdown` acts on
+  the socket regardless of references.)
+- **Descriptors survive `exec`** unless marked close-on-exec.
+- **There's a limit** per process (soft default often **1024**). Every socket uses one; past it, `accept`,
+  `connect` and `open` fail with "too many open files". A count that only climbs is a leak — usually CLOSE_WAIT.
+- **Immediate reuse** makes double-close bugs strange: the second `close` can hit a socket another thread just got
+  with the same number.
+
+### What can be a file descriptor
+
+Anything the kernel represents as an "open file" object — an object with its own table of what `read`, `write`,
+`poll` and `close` mean. Not every kind supports every call, but all can sit in the table and be waited on.
+
+| Kind | Created by | `read` / `write` mean |
+| --- | --- | --- |
+| Regular file / directory | `open` | bytes at the offset / list entries |
+| Terminal, pseudo-terminal | login, terminal app, SSH | keyboard in, text out |
+| Pipe, named pipe (FIFO) | `pipe`, `open` on a FIFO | bytes in one end, out the other |
+| **Socket** | `socket`, `accept` | bytes or datagrams to the other end |
+| Device | `open` under `/dev` | whatever the driver says (`/dev/null`, `/dev/urandom`) |
+| Kernel-state file | `open` under `/proc`, `/sys` | kernel info generated as text |
+| Readiness watcher | `epoll_create`, `kqueue` | holds the set of fds you wait on |
+| eventfd / timerfd / signalfd | Linux calls of those names | counter / timer fired / pending signal |
+| inotify, pidfd, memfd | Linux | file-change events / process exited / RAM-only file |
+
+**Not** descriptors: threads, mutexes, plain memory. **stdin/stdout/stderr are numbers, not kinds** — `> out.txt`
+makes 1 a file, `a | b` makes them pipe ends, socket activation makes them a socket; the program's code is the same.
+Because timers, signals and wake-ups can be descriptors, one `epoll` call can wait on all of them plus thousands of
+sockets.
+
+## Ports and the 4-tuple
+
+An IP address gets bytes to a **machine** ([page 4](/networking/ip-routing)). The **port** — 16 bits in every TCP
+and UDP header — gets them to a **socket** on it.
+
+- A **server** binds a known port: 443 HTTPS, 5432 Postgres, 6379 Redis, 9092 Kafka. Ports below 1024 need
+  privileges on Linux.
+- A **client** gets an **ephemeral port** (32768–60999 on Linux) picked by the kernel at `connect`.
+
+The kernel identifies a TCP connection by its **4-tuple**: source IP, source port, destination IP, destination port.
+
+```text
+listening socket   local 10.0.0.5:8080   remote *:*                (only accepts)
+accepted socket    local 10.0.0.5:8080   remote 10.0.0.7:51544     (client A)
+accepted socket    local 10.0.0.5:8080   remote 10.0.0.9:40112     (client B)
+```
+
+- **`accept()` returns a new socket on the same local port.** Only the client side differs.
+- **Lookup order** for an arriving packet: a connected socket matching all four values; if none and it's a SYN, the
+  listening socket on that IP and port; otherwise reset.
+- So one server port serves any number of clients. The 65,535 limit only applies between **one client IP and one
+  server IP:port**, where the client port is the only thing that varies.
+
+## Unix domain sockets: no IP, no port
+
+Same calls — `socket`, `bind`, `listen`, `accept`, `connect`, `read`, `write` — with family `AF_UNIX` and a **file
+path** as the address (`/var/run/docker.sock`). `bind` creates a socket-type file; `connect` finds the listener
+through it.
+
+There's no port because nothing arrives from outside to demultiplex. Once connected, the kernel copies bytes from
+one socket straight into the other's receive buffer: no IP or TCP header, no checksum, no handshake, no
+retransmission.
+
+| Property | Why |
+| --- | --- |
+| **Faster than TCP on 127.0.0.1** | no protocol work per byte |
+| **Access by file permissions** | the socket file's owner/group/mode decides who may connect; nothing exposed on any interface |
+| **Server learns the peer's user ID** (and PID on Linux) | Postgres "peer" auth logs you in by OS account with no password |
+| **Can pass open file descriptors** (`SCM_RIGHTS`) | the kernel installs a new fd in the receiver's table; used to hand connections to workers |
+| **Same machine only** | across machines you're back to TCP; containers share one only via a common volume |
+| **The file outlives the process** | a crash leaves it behind; next `bind` fails until it's deleted |
+| **Permission = power** | write access to `docker.sock` is root on that machine |
+
+Variants without a path: **`socketpair`** (two connected sockets, no name — a two-way pipe between parent and
+child) and Linux **abstract names** (leading zero byte, kernel-only, no file).
+
+Where you meet them: `docker.sock`, `/var/run/postgresql/.s.PGSQL.5432`, `containerd.sock` (kubelet → runtime),
+Nginx → app server `.sock`, `/dev/log`, `$SSH_AUTH_SOCK`.
+
+## The system calls
+
+<Flow title="Server side">
+  <Step actor="socket()" title="Create a socket">
+    The kernel allocates a socket object and returns a file descriptor. No address, no network activity.
+  </Step>
+  <Step actor="bind()" title="Attach a local address and port">
+    <code>0.0.0.0:8080</code> = every interface; <code>127.0.0.1:8080</code> = loopback only.
+    <Breaks>Port already held by another socket: "address already in use".</Breaks>
+  </Step>
+  <Step actor="listen()" title="Mark it listening">
+    From now on the kernel completes handshakes for this port by itself and queues them
+    (<a href="/networking/tcp">page 6</a>). A listening socket never carries data.
+  </Step>
+  <Step actor="accept()" title="Take one finished connection off the queue">
+    Returns a <strong>new</strong> descriptor for one client, identified by the 4-tuple.
+    <Breaks>At the fd limit: "too many open files"; the connection is never served.</Breaks>
+  </Step>
+  <Step actor="read() / write()" title="Move bytes between your memory and the socket's kernel buffers">
+    What happens below that is on <a href="/networking/tcp">page 6</a>.
+  </Step>
+  <Step actor="close()" title="Drop the reference">
+    Last reference gone → TCP's closing exchange, then the socket is freed.
+    <Breaks>Skipped on an error path: the socket leaks and sits in CLOSE_WAIT.</Breaks>
+  </Step>
+</Flow>
+
+A **client** calls `socket()` then `connect(ip, port)`: the kernel picks an ephemeral port and runs the handshake.
+`connect` needs an **IP** — your config has a **name**. That's [page 2: DNS](/networking/dns).
+
+## Waiting on many sockets
+
+| Model | How | Cost |
+| --- | --- | --- |
+| **Thread per connection** | each thread blocks in `read` | a stack and scheduling per connection, even idle |
+| **Event loop** | one thread asks the kernel which sockets are ready (`epoll`, `kqueue`) and handles only those | one slow handler stalls the rest |
+
+Redis, Nginx and Node.js use event loops. Go gives you a goroutine per connection and runs an event loop underneath.

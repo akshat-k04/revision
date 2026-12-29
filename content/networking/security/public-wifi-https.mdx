@@ -1,0 +1,10 @@
+---
+title: You're on open café Wi-Fi, using only HTTPS sites. What can an attacker on the network still learn or do?
+order: 1
+---
+
+Anyone nearby captures every frame and may run the access point. Every site shows a padlock.
+
+<Crux label="Answer">
+Content, URLs and cookies are inside TLS. Still visible: **which sites** (DNS queries unless encrypted, SNI, destination IPs) and **timing and sizes**. It can block traffic, redirect DNS, and **TLS-strip** a site you type without `https://` that lacks HSTS — but it can't impersonate an HTTPS site without a certificate error.
+</Crux>

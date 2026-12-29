@@ -1,0 +1,12 @@
+---
+title: Why does the handshake take three messages, not two?
+order: 1
+---
+
+The client says hello, the server says hello back. Why isn't that enough?
+
+<Crux label="Answer">
+Four facts must be exchanged: each side's starting number, and each side's confirmation of the other's. The SYN-ACK
+carries two, so three messages. With two, the server never learns the client got *its* number — and it would commit
+to a connection on a single SYN that might be a stale duplicate.
+</Crux>

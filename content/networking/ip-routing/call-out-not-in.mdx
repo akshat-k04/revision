@@ -1,0 +1,10 @@
+---
+title: Why can your laptop connect to a server, but the server can't connect to your laptop?
+order: 2
+---
+
+Both have IP addresses, and traffic flows both ways once you connect.
+
+<Crux label="Answer">
+**NAT.** The home router lets traffic in only if it matches a mapping your outgoing packet created. A new connection from outside arrives at a public port with no mapping, so the router can't tell which machine is meant and drops it. Hence public IPs for servers, port forwards at home, and relays for peer-to-peer apps.
+</Crux>
