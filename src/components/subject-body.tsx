@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { getPartGroups, type Subject, type Topic } from "@/lib/content";
+import { RandomTopicButton } from "@/components/random-topic";
 
 /** "6 templates · 3 problems", dropping whichever side is zero. */
 function countLabel(topic: Topic): string {
@@ -50,6 +51,14 @@ export function SubjectBody({ subject }: { subject: Subject }) {
               </span>
             )}
             <span className="ml-auto">
+              <RandomTopicButton
+                variant="inline"
+                hrefs={subject.topics.map((t) => `/${subject.slug}/${t.slug}/`)}
+                label="Random topic"
+                title={`Open a random ${subject.title} topic`}
+              />
+            </span>
+            <span>
               <kbd className="rounded border border-border-base bg-bg-sunken px-1">⌘K</kbd> to jump
               anywhere
             </span>

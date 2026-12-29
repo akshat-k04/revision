@@ -6,6 +6,7 @@ import { Sidebar, MobileNav } from "@/components/sidebar";
 import { CommandPalette } from "@/components/command-palette";
 import { TintToggle, TINT_INIT_SCRIPT } from "@/components/tint-toggle";
 import { OpenOnHash } from "@/components/open-on-hash";
+import { RandomTopicButton } from "@/components/random-topic";
 import "./globals.css";
 
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "swap" });
@@ -59,6 +60,13 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
 
             <div className="ml-auto flex items-center gap-2">
               <CommandPalette entries={getSearchIndex()} />
+              <RandomTopicButton
+                hrefs={nav.flatMap((s) =>
+                  s.parts.flatMap((p) => p.topics.map((t) => `/${s.slug}/${t.slug}/`)),
+                )}
+                label="Random"
+                title="Open a random topic from any subject"
+              />
               <TintToggle />
               <MobileNav subjects={nav} />
             </div>
