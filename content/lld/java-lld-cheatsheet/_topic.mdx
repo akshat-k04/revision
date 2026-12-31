@@ -1,0 +1,46 @@
+---
+title: Java LLD 1-Pager
+slug: java-lld-cheatsheet
+part: cheatsheet
+order: 100
+itemsLabel: Questions
+oneLiner: "Bugs to avoid, boilerplate to cut, NPE killers and a 60-minute plan for a Java machine-coding round."
+---
+
+## Bugs and edge cases
+
+- Compare strings with `str.equals()`, never `==`.
+- Validate `payeeId` and every participant **before** mutating maps or incrementing IDs.
+- Parse money with `BigDecimal`: check `scale() <= 2`, multiply by `100`, then `.longValueExact()`.
+- Use sorted keys or a `TreeMap` so the remainder goes to the same person every time; never `HashMap.iterator().next()`.
+- Catch exceptions at the command boundary and print `e.getMessage()`, not `e.printStackTrace()`.
+- Log I/O errors in `main`; no empty `catch`.
+
+## Cut boilerplate
+
+- `record`s for DTOs (`User`, `SplitRequest`, `Transaction`).
+- A strategy returns only `Map<String, Long>` shares; `payeeId` and remainder math live in one shared helper.
+- Primitives (`long`, `int`, `boolean`), not wrappers (`Long`, `Integer`, `Boolean`).
+- Compare raw `long` (`amount > 0`); format with `String.format("%.2f", amount / 100.0)` only when printing.
+- Keep `participants` (`List<String>`) apart from `values` (`Map<String, Long>`); no dummy `0L` entries.
+- Skip write-only classes (e.g. `Transaction` history) in V1 unless something queries them.
+
+## Kill NPEs
+
+- `map.getOrDefault(key, 0L)` instead of `if (val == null)`.
+- `ledger.computeIfAbsent(a, k -> new HashMap<>()).merge(b, delta, Long::sum)`.
+
+## 60-minute flow
+
+| Time | Do |
+| --- | --- |
+| 0–10m | Enums, `record`s, empty method signatures. Compile |
+| 10–25m | One vertical slice (`ADD_USER` + `EQUAL` + `SHOW`). Run and pass |
+| 25–45m | Remaining strategies (`EXACT`, `PERCENT`) |
+| 45–60m | Validation, decimal parsing, rounding, clean errors |
+
+## Quick check
+
+- Same `No balances` output for `SHOW` and `SHOW <id>`?
+- `SHOW <id>` covers both directions (owes and is owed) unless told otherwise?
+- Invalid commands fail cleanly without mutating state?
