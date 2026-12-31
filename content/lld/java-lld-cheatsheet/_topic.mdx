@@ -30,6 +30,26 @@ oneLiner: "Bugs to avoid, boilerplate to cut, NPE killers and a 60-minute plan f
 - `map.getOrDefault(key, 0L)` instead of `if (val == null)`.
 - `ledger.computeIfAbsent(a, k -> new HashMap<>()).merge(b, delta, Long::sum)`.
 
+### Updating a nested map in one line
+
+`ledger` maps each user to the users they owe and how much: `Map<String, Map<String, Long>>`.
+`ledger.get(a).get(b)` is what `a` owes `b`.
+
+```java
+// Long way: two null checks
+Map<String, Long> inner = ledger.get(a);
+if (inner == null) { inner = new HashMap<>(); ledger.put(a, inner); }
+Long old = inner.get(b);
+inner.put(b, old == null ? delta : old + delta);
+
+// One line
+ledger.computeIfAbsent(a, k -> new HashMap<>()).merge(b, delta, Long::sum);
+```
+
+- `computeIfAbsent(a, k -> new HashMap<>())` returns `a`'s inner map, creating and storing an empty one first if it's missing.
+- `merge(b, delta, Long::sum)` puts `delta` if `b` has no entry, otherwise stores `old + delta`.
+- Neither step can hit a `null`, so there's no NPE.
+
 ## 60-minute flow
 
 | Time | Do |
