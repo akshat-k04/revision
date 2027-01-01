@@ -1,0 +1,88 @@
+---
+title: Java LLD Core Patterns
+slug: java-lld-core-patterns
+part: cheatsheet
+order: 102
+itemsLabel: Questions
+oneLiner: "Where scarce resources live, O(1) allocation with a secondary index, keeping entities pure, state side-effects in the orchestrator, and the pre-code habit."
+---
+
+## Scarce resources vs unlimited records
+
+Unlimited CRUD records (`users`, `restaurants`, `orders`) get no `XxxService` wrapper. They live directly in the top-level orchestrator / facade (`FoodOrderingService`).
+
+Limited, contended resources depend on whether each unit has its own identity:
+
+| Resource | Examples | Stored in | Mutated by |
+| --- | --- | --- | --- |
+| Identical numeric pool | Kitchen slots, table count | `maxCapacity` + `activeOrders` on the parent entity (`Restaurant`) | Orchestrator calls `res.reserveSlot()` / `res.releaseSlot()` |
+| Collection of distinct IDs | Delivery partners, parking spots, meeting rooms, cabs | A dedicated `Manager` (`PartnerManager`) owning `allPartners` + a `Strategy` | Orchestrator calls `partnerManager.assign()` / `release(id)` |
+
+```java
+// Numeric pool inside the parent entity
+void reserveSlot() {
+    if (activeOrders >= maxCapacity) throw new IllegalStateException("At max capacity");
+    activeOrders++;
+}
+
+// Distinct resource inside a dedicated Manager: acquire and index update together
+DeliveryPartner assign() {
+    if (availablePartners.isEmpty()) throw new IllegalStateException("No partner available");
+    DeliveryPartner chosen = strategy.select(availablePartners);
+    chosen.markBusy();                 // source of truth
+    availablePartners.remove(chosen);  // secondary index
+    return chosen;
+}
+```
+
+## O(N) to O(1) with a secondary index
+
+- **Source of truth:** `partner.state` (`AVAILABLE` / `BUSY`) on the entity.
+- **`Set<DeliveryPartner> availablePartners`:** an in-memory index. Picking the first free partner drops from an `O(N)` scan of `allPartners` to `O(1)`; release is `O(1)` too.
+- **Contract:** `assign()` and `release()` in `PartnerManager` always change **both** `partner.state` and `availablePartners`, so they never drift apart.
+- **Short on time:** skip the set, scan `allPartners.values()` in `O(N)`, and say out loud that the index makes it `O(1)`.
+
+## Order to partner mapping: keep Order pure
+
+`Order` gets no nullable `deliveryPartnerId`. `FoodOrderingService` holds `Map<Integer, Integer> orderToPartner` instead.
+
+| Event | Do |
+| --- | --- |
+| Order becomes `READY` | `orderToPartner.put(order.id, partner.id)` |
+| `DELIVERED` / `CANCELLED`, tracking active deliveries only | `Integer partnerId = orderToPartner.remove(order.id)`, then `partnerManager.release(partnerId)` if non-null |
+| `DELIVERED` / `CANCELLED`, keeping history ("who delivered #X?") | Keep the entry, or keep a separate `activeOrderToPartner` map |
+
+A `deliveryPartnerId` field on `Order` is fine if you'd rather have one source of truth than strict decoupling.
+
+## State transitions and side-effects
+
+No State pattern needed.
+
+- **Which transitions are valid** lives in the `enum`: `Map.of` + `Set.of` + `canTransitionTo(next)`.
+- **Side-effects on other resources** live in `FoodOrderingService.updateOrderState()` as a plain `switch`. It's checked at compile time, avoids `map.getOrDefault(wrongObj, ...)` bugs, and groups terminal states in one case.
+
+```java
+order.updateState(nextState);   // 1. guard and mutate inside Order
+
+switch (nextState) {            // 2. orchestrator side-effects
+    case READY -> {
+        DeliveryPartner p = partnerManager.assign();
+        orderToPartner.put(order.id, p.id);
+    }
+    case DELIVERED, CANCELLED -> {
+        Integer partnerId = orderToPartner.remove(order.id);
+        if (partnerId != null) partnerManager.release(partnerId);
+    }
+    default -> {}
+}
+```
+
+Move to `Map<OrderState, Consumer<Order>>` only when 8+ states have complex workflows.
+
+## Pre-code habit
+
+- Before coding, write **one comment line per class** listing the exact maps it owns:
+  - `FoodOrderingService`: `users`, `restaurants`, `orders`, `orderToPartner`
+  - `PartnerManager`: `allPartners`, `availablePartners`, `strategy`
+- **Ask upfront** whether single-threaded V1 is fine. No `ConcurrentHashMap` / `Atomic*` before the happy path runs: atomic wrappers alone don't stop check-then-act races on `availablePartners`.
+- If concurrency is asked for later, make `Order.updateState()` and `PartnerManager.assign()` / `release()` `synchronized`.
