@@ -1,0 +1,184 @@
+---
+title: Java LLD Template
+slug: java-lld-template
+part: cheatsheet
+order: 101
+itemsLabel: Questions
+oneLiner: "One reusable skeleton for a Java machine-coding round: enum state machine, map-driven filters, unchecked exceptions, one driver that prints and catches."
+---
+
+## State transitions in the enum
+
+Keep the transition graph immutable and inside the `enum`: `Map.of` + `Set.of` + `canTransitionTo`.
+
+```java
+enum State {
+    TODO, INPROGRESS, BLOCKED, DONE;
+
+    private static final Map<State, Set<State>> TRANSITIONS = Map.of(
+        TODO,       Set.of(INPROGRESS, BLOCKED),
+        INPROGRESS, Set.of(BLOCKED, DONE),
+        BLOCKED,    Set.of(INPROGRESS),
+        DONE,       Set.of()
+    );
+
+    public boolean canTransitionTo(State next) {
+        return TRANSITIONS.getOrDefault(this, Set.of()).contains(next);
+    }
+}
+```
+
+The entity only asks the enum:
+
+```java
+// inside Task
+void updateState(State next) {
+    if (!this.state.canTransitionTo(next)) {
+        throw new IllegalStateException("Invalid transition: " + this.state + " -> " + next);
+    }
+    this.state = next;
+}
+```
+
+## Extensible filtering
+
+One pattern: `Map<FilterKey, Function<String, Predicate<Task>>>`.
+
+- The function parses the raw string **once** and returns a predicate.
+- Bad input fails fast, even when the task list is empty.
+- New filter = one enum constant + one map entry. `getTasks` never changes, no `if` chains.
+
+```java
+enum FilterKey { PRIORITY, STATUS, USER }
+
+// parse string -> Predicate<Task>
+private static final Map<FilterKey, Function<String, Predicate<Task>>> FILTER_MAP = Map.of(
+    FilterKey.PRIORITY, val -> {
+        Priority p = Priority.valueOf(val);
+        return task -> task.priority == p;
+    },
+    FilterKey.STATUS, val -> {
+        State s = State.valueOf(val);
+        return task -> task.state == s;
+    },
+    FilterKey.USER, val -> {
+        Integer uid = Integer.valueOf(val);
+        return task -> Objects.equals(task.assignedUserId, uid);
+    }
+);
+
+List<Task> getTasks(Map<String, String> rawFilters) {
+    Predicate<Task> combined = task -> true;
+
+    for (var entry : rawFilters.entrySet()) {
+        FilterKey key = FilterKey.valueOf(entry.getKey());   // unknown key -> IllegalArgumentException
+        combined = combined.and(FILTER_MAP.get(key).apply(entry.getValue()));
+    }
+
+    return tasks.values().stream()
+            .filter(combined)
+            .sorted(Comparator.comparingInt((Task t) -> t.priority.ordinal()).reversed()
+                              .thenComparingInt(t -> t.id))
+            .toList();
+}
+```
+
+- `(Task t)` in the first lambda is needed: `.reversed()` stops Java inferring the type.
+- `Objects.equals` because `assignedUserId` is a nullable `Integer` (unassigned task).
+
+## Checked vs unchecked exceptions
+
+| Kind | Examples | Use for | Compiler |
+| --- | --- | --- | --- |
+| Checked | `IOException`, `SQLException` | External, recoverable failures (file missing, network down) | Every caller must `try/catch` or declare `throws` |
+| Unchecked | `RuntimeException` subclasses | Domain and contract violations | No `throws` clutter |
+
+Business logic always throws unchecked:
+
+- `IllegalArgumentException`: **bad input** (unknown ID, invalid enum, wrong arg count).
+- `IllegalStateException`: **valid input, forbidden by current state** (`DONE -> TODO`, reassigning a `DONE` task).
+
+A throw with no local `try/catch` aborts the current method and unwinds the call stack until the single `try/catch` at the top catches it.
+
+## Architecture: print and catch in one place
+
+Zero `System.out.println` and zero `try/catch` in `model/` and `service/`. All I/O, printing and exception handling live in the `Driver`.
+
+| Layer | Holds | Does |
+| --- | --- | --- |
+| Model | `User`, `Task`, `Priority`, `State`, `FilterKey` | Data + state rules |
+| Service | `TaskManagementSystem` | Returns data, throws unchecked exceptions |
+| Driver | `main`, `executeCommand` | Reads input, prints output and errors |
+
+```java
+// --- SERVICE ---
+class TaskManagementSystem {
+    User addUser(String name, String email) { ... }
+    Task addTask(String title, String desc, Priority p, Integer uid) { ... }
+    void changeTaskState(int taskId, State next) { ... }
+    void assignTask(int taskId, int userId) { ... }
+    List<Task> getTasks(Map<String, String> rawFilters) { ... }
+}
+
+// --- DRIVER ---
+public class Driver {
+    static final TaskManagementSystem system = new TaskManagementSystem();
+
+    public static void main(String[] args) {
+        try (Scanner scanner = new Scanner(new File("input.txt"))) {
+            while (scanner.hasNextLine()) {
+                String line = scanner.nextLine().strip();
+                if (line.isEmpty()) continue;
+
+                try {
+                    String output = executeCommand(line);
+                    if (output != null && !output.isEmpty()) {
+                        System.out.println(output);
+                    }
+                } catch (IllegalArgumentException | IllegalStateException e) {
+                    System.out.println("ERROR: " + e.getMessage());
+                }
+            }
+        } catch (IOException e) {
+            System.out.println("FILE ERROR: " + e.getMessage());
+        }
+    }
+
+    static String executeCommand(String line) {
+        String[] w = line.split("\\s+");
+        return switch (w[0]) {
+            case "ADD_USER" -> {
+                if (w.length != 3) throw new IllegalArgumentException("Invalid ADD_USER args");
+                yield "User created: " + system.addUser(w[1], w[2]).id();
+            }
+            case "CHANGE_STATE" -> {
+                if (w.length != 3) throw new IllegalArgumentException("Invalid CHANGE_STATE args");
+                system.changeTaskState(Integer.parseInt(w[1]), State.valueOf(w[2]));
+                yield "State updated";
+            }
+            case "FILTER" -> {
+                List<Task> result = system.getTasks(parsePairs(w));
+                yield result.isEmpty()
+                    ? "No tasks found"
+                    : result.stream().map(Task::toString).collect(Collectors.joining("\n"));
+            }
+            default -> throw new IllegalArgumentException("Unknown command: " + w[0]);
+        };
+    }
+
+    // FILTER PRIORITY=HIGH STATUS=TODO  ->  {PRIORITY=HIGH, STATUS=TODO}
+    static Map<String, String> parsePairs(String[] w) {
+        Map<String, String> pairs = new LinkedHashMap<>();
+        for (int i = 1; i < w.length; i++) {
+            String[] kv = w[i].split("=", 2);
+            if (kv.length != 2) throw new IllegalArgumentException("Bad filter: " + w[i]);
+            pairs.put(kv[0], kv[1]);
+        }
+        return pairs;
+    }
+}
+```
+
+- Every command returns a `String` or throws `IllegalArgumentException` / `IllegalStateException`.
+- `Integer.parseInt` throws `NumberFormatException`, a subclass of `IllegalArgumentException`, so the same catch handles it.
+- `main` is the only place that prints output, prints errors, and handles the checked `IOException`.
